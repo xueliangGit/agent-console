@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Console · debug-web</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%234c9aff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="conn-dot"></span>
+      <strong>Agent Console</strong>
+      <span class="muted">debug-web · 协议 v1</span>
+    </div>
+    <div class="host-meta" id="host-meta">连接中…</div>
+  </header>
+
+  <div id="notice" class="notice hidden"></div>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <section class="panel">
+        <h2>新建会话</h2>
+        <form id="new-session-form" class="form">
+          <label>Agent
+            <select id="new-agent" name="agent"></select>
+          </label>
+          <p class="hint" id="adapter-hint"></p>
+          <label>项目路径
+            <input id="new-project" name="projectPath" value="/data/shared/agent-console" required />
+          </label>
+          <label>标题（可选）
+            <input id="new-title" name="title" placeholder="留空自动命名" />
+          </label>
+          <label>首条消息（可选）
+            <input id="new-prompt" name="initialPrompt" placeholder="例如：hello no-tool" />
+          </label>
+          <button type="submit" class="primary">启动会话</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>会话</h2>
+          <button type="button" class="ghost" data-action="refresh">刷新</button>
+        </div>
+        <div id="session-list" class="session-list"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>适配器探测</h2>
+          <button type="button" class="ghost" data-action="probe">重新探测</button>
+        </div>
+        <div id="adapters" class="adapters"></div>
+      </section>
+    </aside>
+
+    <section class="content" id="detail">
+      <div class="empty">选择左侧会话查看状态与消息流</div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,719 @@
+import {
+  applyMessageEvent,
+  approvalCardHtml,
+  createThrottler,
+  escapeHtml as esc,
+  finalizeOpenMessages,
+  messageStateLabel,
+} from "./ui-logic.js";
+
+const state = {
+  ws: null,
+  connected: false,
+  hostId: null,
+  host: null,
+  sessions: new Map(),
+  approvals: new Map(),
+  adapters: [],
+  selected: null,
+  messages: new Map(),
+  tools: new Map(),
+  diffs: new Map(),
+  events: new Map(),
+  seenEvents: new Set(),
+  allowRules: [],
+  pending: new Map(),
+  drafts: new Map(),
+  reconnectDelay: 500,
+  heartbeatTimer: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function uuid() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `id_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+}
+
+function showNotice(text, isError = false) {
+  const el = $("notice");
+  if (!text) {
+    el.classList.add("hidden");
+    return;
+  }
+  el.textContent = text;
+  el.classList.toggle("error", isError);
+  el.classList.remove("hidden");
+  clearTimeout(showNotice.timer);
+  showNotice.timer = setTimeout(() => el.classList.add("hidden"), 6000);
+}
+
+function wsUrl() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}/ws`;
+}
+
+function connect() {
+  const ws = new WebSocket(wsUrl());
+  state.ws = ws;
+  ws.onopen = () => {
+    state.connected = true;
+    state.reconnectDelay = 500;
+    updateConnDot();
+    ws.send(
+      JSON.stringify({
+        v: 1,
+        type: "hello",
+        id: uuid(),
+        ts: Date.now(),
+        payload: { role: "client", lastSeq: lastSeqMap() },
+      }),
+    );
+  };
+  ws.onmessage = (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    handleMessage(msg);
+  };
+  ws.onclose = () => {
+    state.connected = false;
+    updateConnDot();
+    clearInterval(state.heartbeatTimer);
+    for (const { reject } of state.pending.values()) reject(new Error("连接已断开"));
+    state.pending.clear();
+    setTimeout(connect, state.reconnectDelay);
+    state.reconnectDelay = Math.min(5000, state.reconnectDelay * 1.5);
+  };
+  ws.onerror = () => {};
+}
+
+function lastSeqMap() {
+  const out = {};
+  for (const [id, s] of state.sessions) out[id] = s.lastSeq ?? 0;
+  return out;
+}
+
+function updateConnDot() {
+  $("conn-dot").classList.toggle("online", state.connected);
+}
+
+function sendEnvelope(type, payload) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    throw new Error("WebSocket 未连接");
+  }
+  const id = uuid();
+  state.ws.send(JSON.stringify({ v: 1, type, id, ts: Date.now(), payload }));
+  return id;
+}
+
+async function handleMessage(msg) {
+  switch (msg.type) {
+    case "hello.ok": {
+      const snap = msg.payload.snapshot;
+      if (snap) applySnapshot(snap);
+      state.heartbeatTimer = setInterval(() => {
+        if (state.ws?.readyState === WebSocket.OPEN) {
+          sendEnvelope("ping", { ts: Date.now() });
+        }
+      }, 15000);
+      await hydrateHistory();
+      await refreshProbes();
+      render();
+      break;
+    }
+    case "event": {
+      let immediate = false;
+      for (const e of msg.payload.events ?? []) {
+        applyEvent(e);
+        if (e.type !== "message.delta") immediate = true;
+      }
+      scheduleRefresh(immediate);
+      break;
+    }
+    case "ack": {
+      const cmd = msg.payload.command;
+      if (cmd) {
+        const p = state.pending.get(cmd.cmdId);
+        if (p) {
+          state.pending.delete(cmd.cmdId);
+          clearTimeout(p.timer);
+          if (cmd.status === "rejected") {
+            const err = cmd.error || msg.payload.error;
+            p.reject(new Error(`${err?.code ?? "error"}: ${err?.message ?? "命令被拒绝"}`));
+          } else {
+            p.resolve(cmd);
+          }
+        }
+      }
+      const res = msg.payload.result;
+      if (res && res.kind === "session.update" && res.session) {
+        state.sessions.set(res.session.sessionId, res.session);
+        render();
+      }
+      if (!msg.payload.ok && msg.payload.error && !cmd) {
+        showNotice(`${msg.payload.error.code}: ${msg.payload.error.message}`, true);
+      }
+      break;
+    }
+    case "error": {
+      showNotice(`${msg.payload.code}: ${msg.payload.message}`, true);
+      break;
+    }
+    case "ping": {
+      sendEnvelope("pong", { ts: Date.now(), echoTs: msg.payload.ts });
+      break;
+    }
+    case "pong":
+      break;
+  }
+}
+
+function applySnapshot(snap) {
+  state.hostId = snap.host.hostId;
+  state.host = snap.host;
+  state.sessions = new Map();
+  for (const s of snap.hosts.flatMap((h) => h.sessions ?? [])) {
+    state.sessions.set(s.sessionId, s);
+  }
+  state.approvals = new Map();
+  for (const a of snap.approvals ?? []) state.approvals.set(a.approvalId, a);
+  if (!state.selected || !state.sessions.has(state.selected)) {
+    state.selected = snap.focusSessionId || [...state.sessions.keys()][0] || null;
+  }
+  $("host-meta").innerHTML = `<span>${esc(snap.host.name)}</span> · <code>${esc(snap.host.hostId)}</code> · ${esc(snap.host.os)}/${esc(snap.host.arch)} · 在线`;
+}
+
+async function hydrateHistory() {
+  if (!state.hostId || state.sessions.size === 0) return;
+  const afterSeq = {};
+  for (const id of state.sessions.keys()) afterSeq[id] = 0;
+  try {
+    const res = await fetch("/api/resync", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hostId: state.hostId, afterSeq }),
+    });
+    const data = await res.json();
+    if (data.mode === "delta") {
+      for (const e of data.events ?? []) applyEvent(e);
+    } else if (Array.isArray(data.sessions)) {
+      for (const s of data.sessions) state.sessions.set(s.sessionId, s);
+      for (const a of data.approvals ?? []) state.approvals.set(a.approvalId, a);
+    }
+  } catch {
+    // history hydration is best effort
+  }
+}
+
+function ensureSessionMaps(sessionId) {
+  if (!state.messages.has(sessionId)) state.messages.set(sessionId, new Map());
+  if (!state.tools.has(sessionId)) state.tools.set(sessionId, new Map());
+  if (!state.diffs.has(sessionId)) state.diffs.set(sessionId, null);
+  if (!state.events.has(sessionId)) state.events.set(sessionId, []);
+}
+
+function applyEvent(e) {
+  const key = `${e.sessionId}:${e.seq}`;
+  if (state.seenEvents.has(key)) return;
+  state.seenEvents.add(key);
+  ensureSessionMaps(e.sessionId);
+  const events = state.events.get(e.sessionId);
+  events.push(e);
+  if (events.length > 200) events.shift();
+  const session = state.sessions.get(e.sessionId);
+  const messages = state.messages.get(e.sessionId);
+  const tools = state.tools.get(e.sessionId);
+
+  switch (e.type) {
+    case "message.delta": {
+      if (session && (session.status === "done" || session.status === "failed")) break;
+      applyMessageEvent(messages, e);
+      break;
+    }
+    case "message.final": {
+      applyMessageEvent(messages, e);
+      break;
+    }
+    case "tool.requested": {
+      tools.set(e.payload.toolCallId, {
+        toolCallId: e.payload.toolCallId,
+        tool: e.payload.tool,
+        command: e.payload.command,
+        input: e.payload.input,
+        status: "requested",
+        ts: e.ts,
+      });
+      break;
+    }
+    case "tool.result": {
+      const t = tools.get(e.payload.toolCallId) || {
+        toolCallId: e.payload.toolCallId,
+        tool: "unknown",
+        status: "requested",
+      };
+      t.status = "completed";
+      t.ok = e.payload.ok;
+      t.output = e.payload.output;
+      tools.set(e.payload.toolCallId, t);
+      break;
+    }
+    case "diff.updated": {
+      state.diffs.set(e.sessionId, { files: e.payload.files, summary: e.payload.summary, ts: e.ts });
+      break;
+    }
+    case "approval.requested": {
+      const a = e.payload.approval;
+      state.approvals.set(a.approvalId, a);
+      if (session) {
+        session.status = "waiting_approval";
+        session.step = { kind: "approval", label: a.command, tool: a.tool };
+        if (!session.pendingApprovals?.includes(a.approvalId)) {
+          session.pendingApprovals = [...(session.pendingApprovals || []), a.approvalId];
+        }
+      }
+      break;
+    }
+    case "approval.resolved": {
+      const a = state.approvals.get(e.payload.approvalId);
+      if (a) {
+        a.status = e.payload.status;
+        a.revision = e.payload.revision;
+        state.approvals.set(a.approvalId, a);
+      }
+      if (session) {
+        session.pendingApprovals = (session.pendingApprovals || []).filter(
+          (id) => id !== e.payload.approvalId,
+        );
+        if (session.status === "waiting_approval" && session.pendingApprovals.length === 0) {
+          session.status = "running";
+          session.step = { kind: "thinking" };
+        }
+      }
+      break;
+    }
+    case "session.status": {
+      if (session) {
+        session.status = e.payload.status;
+        if (e.payload.step !== undefined) session.step = e.payload.step;
+      }
+      if (e.payload.status === "done" || e.payload.status === "failed") {
+        finalizeOpenMessages(messages, e);
+      }
+      break;
+    }
+    case "session.ended": {
+      finalizeOpenMessages(messages, e);
+      if (session) {
+        const failed =
+          e.payload.reason === "error" ||
+          (e.payload.reason !== "stopped" && typeof e.payload.exitCode === "number" && e.payload.exitCode !== 0);
+        session.status = failed ? "failed" : "done";
+        session.step = null;
+        session.pendingApprovals = [];
+      }
+      break;
+    }
+    case "allow.list": {
+      state.allowRules = e.payload.rules || [];
+      break;
+    }
+    default:
+      break;
+  }
+  if (session) session.lastSeq = Math.max(session.lastSeq ?? 0, e.seq);
+}
+
+let bootstrapSyncTimer = null;
+
+function scheduleBootstrapSync() {
+  if (bootstrapSyncTimer) return;
+  bootstrapSyncTimer = setTimeout(() => {
+    bootstrapSyncTimer = null;
+    void refreshBootstrap();
+  }, 250);
+}
+
+const renderThrottler = createThrottler(() => {
+  render();
+  scheduleBootstrapSync();
+}, 50);
+
+function scheduleRefresh(immediate = false) {
+  renderThrottler.schedule(immediate);
+}
+
+async function refreshBootstrap() {
+  try {
+    const res = await fetch("/api/bootstrap");
+    const snap = await res.json();
+    applySnapshot(snap);
+    render();
+  } catch {
+    // ignore
+  }
+}
+
+async function refreshProbes() {
+  try {
+    const res = await fetch("/api/probes");
+    const data = await res.json();
+    state.adapters = data.adapters || [];
+    const select = $("new-agent");
+    const current = select.value;
+    select.innerHTML = state.adapters
+      .map((a) => `<option value="${esc(a.id)}">${esc(a.displayName)} (${esc(a.id)})</option>`)
+      .join("");
+    if (current && state.adapters.some((a) => a.id === current)) select.value = current;
+    updateAdapterHint();
+  } catch (err) {
+    showNotice(`探测适配器失败: ${err.message}`, true);
+  }
+}
+
+function updateAdapterHint() {
+  const id = $("new-agent").value;
+  const a = state.adapters.find((x) => x.id === id);
+  if (!a) return;
+  const p = a.probe || {};
+  $("adapter-hint").textContent = p.available
+    ? `可用 v${p.version ?? "?"} · 保真度 ${a.capabilities.fidelity} · 审批 ${a.capabilities.approval}`
+    : `不可用: ${p.reason ?? "未知原因"}（PTY 兜底请选 pty）`;
+}
+
+function sendCommand(action, sessionId, args) {
+  const cmdId = uuid();
+  const cmd = {
+    cmdId,
+    idempotencyKey: uuid(),
+    hostId: state.hostId,
+    sessionId: sessionId ?? null,
+    action,
+    args,
+    issuedBy: "debug-web",
+    issuedAt: Date.now(),
+  };
+  const promise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      state.pending.delete(cmdId);
+      reject(new Error("命令确认超时"));
+    }, 15000);
+    state.pending.set(cmdId, { resolve, reject, timer });
+  });
+  try {
+    sendEnvelope("command", cmd);
+  } catch (err) {
+    state.pending.delete(cmdId);
+    throw err;
+  }
+  return promise;
+}
+
+function render() {
+  renderSessionList();
+  renderAdapters();
+  renderDetail();
+}
+
+function renderAdapters() {
+  const el = $("adapters");
+  if (!state.adapters.length) {
+    el.innerHTML = `<span class="muted">尚未探测</span>`;
+    return;
+  }
+  el.innerHTML = state.adapters
+    .map((a) => {
+      const p = a.probe || {};
+      const caps = a.capabilities;
+      return `<div class="adapter-item">
+        <div><strong>${esc(a.id)}</strong> ${a.fallback ? '<span class="badge">兜底</span>' : ""}</div>
+        <div class="muted">${p.available ? `✅ ${esc(p.binary ?? "")} ${esc(p.version ?? "")}` : `❌ ${esc(p.reason ?? "不可用")}`}</div>
+        <div class="muted">fidelity=${esc(caps.fidelity)} · approval=${esc(caps.approval)}/${esc(caps.approvalShape)} · diff=${caps.diff} · resume=${caps.resume}</div>
+        <div class="muted">discover=${a.discovered?.length ?? 0}</div>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderSessionList() {
+  const el = $("session-list");
+  const list = [...state.sessions.values()].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  if (!list.length) {
+    el.innerHTML = `<div class="muted">暂无会话</div>`;
+    return;
+  }
+  el.innerHTML = list
+    .map(
+      (s) => `<div class="session-card ${s.sessionId === state.selected ? "selected" : ""}" data-action="select-session" data-session-id="${esc(s.sessionId)}">
+      <div class="row">
+        <span class="title">${esc(s.title)}</span>
+        <span class="badge status-${esc(s.status)}">${esc(s.status)}</span>
+      </div>
+      <div class="sub">${esc(s.agent)} · ${esc(s.sessionId)} · seq=${s.lastSeq}${s.unread ? ` · 未读 ${s.unread}` : ""}</div>
+      <div class="sub">${esc(s.projectPath)}</div>
+    </div>`,
+    )
+    .join("");
+}
+
+function renderDetail() {
+  const el = $("detail");
+  const s = state.selected ? state.sessions.get(state.selected) : null;
+  if (!s) {
+    el.innerHTML = `<div class="empty">选择左侧会话查看状态与消息流</div>`;
+    return;
+  }
+  ensureSessionMaps(s.sessionId);
+  const activeEl = document.activeElement;
+  const inputWasFocused = Boolean(activeEl && activeEl.id === "msg-input");
+  const selStart = inputWasFocused ? activeEl.selectionStart : null;
+  const selEnd = inputWasFocused ? activeEl.selectionEnd : null;
+  const draft = state.drafts.get(s.sessionId) ?? "";
+  const messages = [...state.messages.get(s.sessionId).values()].sort(
+    (a, b) => (a.firstSeq ?? 0) - (b.firstSeq ?? 0) || (a.updatedAt ?? 0) - (b.updatedAt ?? 0),
+  );
+  const tools = [...state.tools.get(s.sessionId).values()].sort((a, b) => a.ts - b.ts);
+  const diff = state.diffs.get(s.sessionId);
+  const approvals = [...state.approvals.values()].filter((a) => a.sessionId === s.sessionId);
+  const pendingApprovals = approvals.filter((a) => a.status === "pending");
+  const rules = state.allowRules.filter((r) => !r.revokedAt && r.expiresAt > Date.now());
+  const caps = s.capabilities || {};
+  const ended = s.status === "done" || s.status === "failed";
+
+  const approvalsHtml = pendingApprovals.map((a) => approvalCardHtml(a)).join("");
+
+  const historyApprovals = approvals
+    .filter((a) => a.status !== "pending")
+    .slice(-5)
+    .map(
+      (a) => `<div class="muted">${esc(a.approvalId)} · ${esc(a.tool)} · ${esc(a.status)} · rev ${a.revision} · ${esc(a.command.slice(0, 80))}</div>`,
+    )
+    .join("");
+
+  const messagesHtml = messages.length
+    ? messages
+        .map(
+          (m) => `<div class="msg ${esc(m.role)}">
+        <div class="meta"><span>${esc(m.messageId)}</span><span>${esc(m.role)}</span><span class="${m.interrupted ? "interrupted" : ""}">${esc(messageStateLabel(m))}</span></div>
+        <pre>${esc(m.content)}</pre>
+      </div>`,
+        )
+        .join("")
+    : `<div class="muted">暂无消息</div>`;
+
+  const toolsHtml = tools.length
+    ? tools
+        .map(
+          (t) => `<div class="tool-row">
+        <div><strong>${esc(t.tool)}</strong> <span class="muted">${esc(t.toolCallId)}</span> · ${esc(t.status)}${t.ok === false ? " · ❌" : ""}${t.ok === true ? " · ✅" : ""}</div>
+        ${t.command ? `<div class="cmd">${esc(t.command)}</div>` : ""}
+        ${t.output ? `<div class="muted">${esc(t.output)}</div>` : ""}
+      </div>`,
+        )
+        .join("")
+    : `<div class="muted">暂无工具调用</div>`;
+
+  const diffHtml = diff
+    ? `<div class="section"><h3>Diff</h3>${diff.files
+        .map(
+          (f) => `<div class="diff-row">${esc(f.path)} <span class="muted">+${f.additions ?? "?"} -${f.deletions ?? "?"}</span></div>`,
+        )
+        .join("")}</div>`
+    : "";
+
+  const rulesHtml = rules.length
+    ? `<div class="section"><h3>自动放行规则 (always_allow)</h3>${rules
+        .map(
+          (r) => `<div class="tool-row">
+        <div><strong>${esc(r.tool)}</strong> · <span class="cmd">${esc(r.commandPattern)}</span></div>
+        <div class="muted">${esc(r.ruleId)} · 到期 ${esc(new Date(r.expiresAt).toLocaleString())}</div>
+        <button class="danger" data-action="revoke_allow" data-rule-id="${esc(r.ruleId)}">撤销</button>
+      </div>`,
+        )
+        .join("")}</div>`
+    : "";
+
+  el.innerHTML = `
+    <div class="detail-head">
+      <div>
+        <h1 class="detail-title">${esc(s.title)}</h1>
+        <div><span class="badge status-${esc(s.status)}">${esc(s.status)}</span>
+          <span class="muted"> ${esc(s.agent)} · ${esc(s.sessionId)} · seq ${s.lastSeq}</span></div>
+      </div>
+      <div class="toolbar">
+        <button data-action="resume" ${s.status === "running" || s.status === "waiting_approval" ? "disabled" : ""}>resume</button>
+        <button class="danger" data-action="stop" ${ended ? "disabled" : ""}>stop</button>
+      </div>
+    </div>
+    ${s.dangerMode ? `<div class="banner">⚠ 危险模式：本会话已跳过权限拦截（capabilities.approval=${esc(caps.approval)}）</div>` : ""}
+    ${s.blockedReason ? `<div class="banner">阻塞原因: ${esc(s.blockedReason)}</div>` : ""}
+    <div class="section">
+      <h3>会话信息</h3>
+      <dl class="kv">
+        <dt>hostId</dt><dd>${esc(s.hostId)}</dd>
+        <dt>projectPath</dt><dd>${esc(s.projectPath)}</dd>
+        <dt>projectId</dt><dd>${esc(s.projectId)}${s.remoteOrigin ? ` · remote ${esc(s.remoteOrigin)}` : ""}</dd>
+        <dt>status / step</dt><dd>${esc(s.status)} / ${esc(JSON.stringify(s.step ?? null))}</dd>
+        <dt>model</dt><dd>${esc(s.model ?? "-")} · context ${(Number(s.contextUsage || 0) * 100).toFixed(1)}%</dd>
+        <dt>nativeKey</dt><dd>${esc(s.nativeKey ?? "-")}</dd>
+        <dt>capabilities</dt><dd>${esc(JSON.stringify(caps))}</dd>
+        <dt>usage</dt><dd>${esc(s.usage ? JSON.stringify(s.usage) : "-")}</dd>
+        <dt>pendingApprovals</dt><dd>${esc(JSON.stringify(s.pendingApprovals || []))}</dd>
+        <dt>dangerMode</dt><dd>${s.dangerMode ? "true" : "false"}</dd>
+      </dl>
+    </div>
+    ${approvalsHtml ? `<div class="section"><h3>待审批</h3>${approvalsHtml}</div>` : ""}
+    ${historyApprovals ? `<div class="section"><h3>最近审批记录</h3>${historyApprovals}</div>` : ""}
+    ${rulesHtml}
+    <div class="section">
+      <h3>消息流</h3>
+      ${messagesHtml}
+    </div>
+    <div class="section">
+      <h3>工具调用</h3>
+      ${toolsHtml}
+    </div>
+    ${diffHtml}
+    <div class="section">
+      <h3>发送消息</h3>
+      <div class="send-box">
+        <textarea id="msg-input" placeholder="${ended ? "会话已结束，可 resume 后继续" : "输入消息，Ctrl/Cmd+Enter 发送"}" ${ended ? "disabled" : ""}>${esc(draft)}</textarea>
+        <div class="row">
+          <button class="primary" data-action="send-message" ${ended ? "disabled" : ""}>发送 send_message</button>
+        </div>
+      </div>
+    </div>
+  `;
+  if (inputWasFocused && !ended) {
+    const input = $("msg-input");
+    if (input) {
+      input.focus();
+      if (selStart != null) {
+        try {
+          input.setSelectionRange(selStart, selEnd ?? selStart);
+        } catch {
+          // ignore selection restore failures
+        }
+      }
+    }
+  }
+}
+
+document.addEventListener("click", async (ev) => {
+  const target = ev.target.closest("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  try {
+    switch (action) {
+      case "refresh":
+        await refreshBootstrap();
+        break;
+      case "probe":
+        await refreshProbes();
+        renderAdapters();
+        break;
+      case "select-session":
+        state.selected = target.dataset.sessionId;
+        render();
+        break;
+      case "send-message": {
+        const input = $("msg-input");
+        const text = input?.value.trim();
+        if (!text || !state.selected) return;
+        const sessionId = state.selected;
+        const previousDraft = state.drafts.get(sessionId) ?? "";
+        target.disabled = true;
+        state.drafts.set(sessionId, "");
+        input.value = "";
+        try {
+          await sendCommand("send_message", sessionId, { text });
+          showNotice("消息已确认发送");
+        } catch (err) {
+          state.drafts.set(sessionId, previousDraft);
+          render();
+          throw err;
+        }
+        break;
+      }
+      case "stop": {
+        if (!state.selected) return;
+        const s = state.sessions.get(state.selected);
+        const args = s && ["running", "waiting_approval", "waiting_input", "idle"].includes(s.status)
+          ? { expectedStatus: s.status }
+          : {};
+        await sendCommand("stop", state.selected, args);
+        showNotice("已发送 stop");
+        break;
+      }
+      case "resume": {
+        if (!state.selected) return;
+        await sendCommand("resume", state.selected, {});
+        showNotice("已发送 resume");
+        break;
+      }
+      case "approve":
+      case "reject":
+      case "always_allow": {
+        if (!state.selected) return;
+        const approvalId = target.dataset.approvalId;
+        const expectedRevision = Number(target.dataset.revision);
+        const args = { approvalId, expectedRevision };
+        if (action === "reject") args.reason = "rejected from debug-web";
+        await sendCommand(action, state.selected, args);
+        showNotice(`已发送 ${action}`);
+        break;
+      }
+      case "revoke_allow": {
+        if (!state.selected) return;
+        await sendCommand("revoke_allow", state.selected, { ruleId: target.dataset.ruleId });
+        showNotice("已撤销放行规则");
+        break;
+      }
+    }
+  } catch (err) {
+    showNotice(err.message, true);
+  }
+  scheduleRefresh();
+});
+
+document.addEventListener("input", (ev) => {
+  if (ev.target?.id === "msg-input" && state.selected) {
+    state.drafts.set(state.selected, ev.target.value);
+  }
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey) && ev.target?.id === "msg-input") {
+    document.querySelector('[data-action="send-message"]')?.click();
+  }
+});
+
+$("new-session-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const agent = $("new-agent").value;
+  const projectPath = $("new-project").value.trim();
+  const title = $("new-title").value.trim();
+  const initialPrompt = $("new-prompt").value.trim();
+  if (!agent || !projectPath) return;
+  const args = { agent, projectPath };
+  if (title) args.title = title;
+  if (initialPrompt) args.initialPrompt = initialPrompt;
+  try {
+    const ack = await sendCommand("new_session", null, args);
+    const sid = ack.result?.sessionId;
+    if (sid) {
+      state.selected = sid;
+      showNotice(`会话已创建: ${sid}`);
+    }
+    await refreshBootstrap();
+  } catch (err) {
+    showNotice(err.message, true);
+  }
+});
+
+$("new-agent").addEventListener("change", updateAdapterHint);
+
+connect();

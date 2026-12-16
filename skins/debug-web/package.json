@@ -1,0 +1,10 @@
+{
+  "name": "@agent-console/debug-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "node --check public/app.js && node --check public/ui-logic.js",
+    "test": "node --check public/app.js && node --check public/ui-logic.js && node --test test/*.test.mjs"
+  }
+}

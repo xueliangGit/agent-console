@@ -1,0 +1,8 @@
+packages:
+  - "packages/*"
+  - "host-agent"
+  - "skins/*"
+
+allowBuilds:
+  esbuild: true
+  node-pty: true

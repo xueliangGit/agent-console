@@ -1,0 +1,21 @@
+{
+  "name": "agent-console",
+  "private": true,
+  "version": "0.1.0",
+  "description": "AI Agent 多主机远程控制台 (M0 protocol + M1 Host Agent skeleton)",
+  "type": "module",
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build",
+    "check:kernel": "node scripts/check-kernel-purity.mjs",
+    "host": "pnpm --filter @agent-console/host-agent start",
+    "dev:host": "pnpm --filter @agent-console/host-agent dev"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "packageManager": "pnpm@12.18.0"
+}
