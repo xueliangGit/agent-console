@@ -1,0 +1,11 @@
+{
+  "name": "@agent-console/mobile-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent Console 移动端 PWA",
+  "scripts": {
+    "typecheck": "node --check public/app.js && node --check public/ui-logic.js && node --check public/credential-store.js && node --check public/sw.js",
+    "test": "node --check public/app.js && node --check public/ui-logic.js && node --check public/credential-store.js && node --check public/sw.js && node --test test/*.test.mjs"
+  }
+}

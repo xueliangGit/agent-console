@@ -21,6 +21,7 @@ export interface LocalGatewayOptions {
   host?: string;
   port: number;
   staticDir?: string;
+  sdkBundlePath?: string;
   heartbeatIntervalMs?: number;
   heartbeatJitterMs?: number;
 }
@@ -38,8 +39,10 @@ const MIME: Record<string, string> = {
   ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".ico": "image/x-icon",
 };
 
 export class LocalGateway {
@@ -70,6 +73,13 @@ export class LocalGateway {
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
+    res.setHeader("access-control-allow-origin", "*");
+    res.setHeader("access-control-allow-methods", "GET, POST, PUT, OPTIONS");
+    res.setHeader("access-control-allow-headers", "content-type, authorization");
+    if (req.method === "OPTIONS") {
+      res.writeHead(204).end();
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/favicon.ico") {
       res.writeHead(204).end();
       return;
@@ -136,20 +146,56 @@ export class LocalGateway {
       res.end(JSON.stringify(result));
       return;
     }
+    if (req.method === "GET" && url.pathname === "/sdk/core-sdk.js") {
+      if (!this.options.sdkBundlePath) {
+        res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+        res.end("core-sdk bundle not configured");
+        return;
+      }
+      try {
+        const data = await readFile(this.options.sdkBundlePath);
+        res.writeHead(200, {
+          "content-type": MIME[".js"],
+          "cache-control": "no-cache",
+          "x-content-type-options": "nosniff",
+        });
+        res.end(data);
+        return;
+      } catch {
+        res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+        res.end("core-sdk bundle not built; run pnpm build");
+        return;
+      }
+    }
     if (req.method === "GET" && this.options.staticDir) {
+      const base = path.resolve(this.options.staticDir);
       const rel = url.pathname === "/" ? "/index.html" : url.pathname;
-      const resolved = path.resolve(this.options.staticDir, `.${rel}`);
-      if (!resolved.startsWith(path.resolve(this.options.staticDir))) {
+      let resolved = path.resolve(base, `.${rel}`);
+      if (resolved !== base && !resolved.startsWith(base + path.sep)) {
         res.writeHead(403).end("forbidden");
         return;
       }
       try {
         const data = await readFile(resolved);
         const ext = path.extname(resolved);
-        res.writeHead(200, { "content-type": MIME[ext] ?? "application/octet-stream" });
+        res.writeHead(200, {
+          "content-type": MIME[ext] ?? "application/octet-stream",
+          "cache-control": rel === "/index.html" || rel === "/sw.js" ? "no-cache" : "public, max-age=300",
+          "x-content-type-options": "nosniff",
+        });
         res.end(data);
         return;
       } catch {
+        if (!path.extname(rel)) {
+          try {
+            const fallback = await readFile(path.join(base, "index.html"));
+            res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-cache" });
+            res.end(fallback);
+            return;
+          } catch {
+            // fall through
+          }
+        }
         res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
         res.end("not found");
         return;
@@ -295,6 +341,7 @@ export class LocalGateway {
       case "event":
       case "hello.ok":
       case "ack":
+      case "snapshot":
       case "error": {
         this.sendError(ws, { code: "invalid_command", message: `client 不应发送 ${message.type}` });
         return;

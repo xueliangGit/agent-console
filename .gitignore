@@ -1,6 +1,7 @@
 node_modules/
 **/dist/
 .host-data/
+.gateway-data/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

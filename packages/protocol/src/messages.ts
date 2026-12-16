@@ -1,10 +1,12 @@
 import { z } from "zod";
 import {
+  ApprovalSchema,
   BootstrapSnapshotSchema,
   CommandAckSchema,
   CommandSchema,
   ErrorInfoSchema,
   EventSchema,
+  HostSchema,
   PROTOCOL_VERSION,
   type ErrorInfo,
 } from "./models.js";
@@ -67,6 +69,12 @@ export const PongPayloadSchema = z.object({
 });
 export type PongPayload = z.infer<typeof PongPayloadSchema>;
 
+export const SnapshotPayloadSchema = z.object({
+  host: HostSchema,
+  approvals: z.array(ApprovalSchema).default([]),
+});
+export type SnapshotPayload = z.infer<typeof SnapshotPayloadSchema>;
+
 export const ErrorPayloadSchema = ErrorInfoSchema;
 export type ErrorPayload = ErrorInfo;
 
@@ -110,6 +118,11 @@ export const ErrorMessageSchema = z.object({
   type: z.literal("error"),
   payload: ErrorPayloadSchema,
 });
+export const SnapshotMessageSchema = z.object({
+  ...envelopeBase,
+  type: z.literal("snapshot"),
+  payload: SnapshotPayloadSchema,
+});
 
 export const ProtocolMessageSchema = z.discriminatedUnion("type", [
   HelloMessageSchema,
@@ -120,6 +133,7 @@ export const ProtocolMessageSchema = z.discriminatedUnion("type", [
   PingMessageSchema,
   PongMessageSchema,
   ErrorMessageSchema,
+  SnapshotMessageSchema,
 ]);
 export type ProtocolMessage = z.infer<typeof ProtocolMessageSchema>;
 export type ProtocolMessageType = ProtocolMessage["type"];

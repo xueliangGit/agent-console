@@ -1,0 +1,148 @@
+# Agent Console 实现报告（M0–M4）
+
+## 1. 总体交付概览
+
+本工程是一个 TypeScript 全栈的 AI Agent 多主机远程控制台：在个人电脑/服务器上运行 Host Agent，托管真实 Agent CLI（如 Claude Code，或 PTY 兜底）的交互会话；云端网关负责主机注册、配对鉴权、多主机聚合与消息路由；手机端通过可安装的移动端 PWA（HTTPS/WSS）查看主机/会话、流式聊天、处理审批（高危需长按确认）并控制停止/继续/新建会话；`core-sdk` 作为共享客户端核心封装状态、重连与重同步。
+
+本次工作完成 **M0–M4 全部里程碑** 以及部署文档与实现文档：
+
+| 里程碑 | 内容 | 状态 |
+| --- | --- | --- |
+| M0 | 协议 v1 模型、统一信封、bootstrap/resync、8 命令动作、审批/事件/错误码契约 | 已完成（19 契约测试） |
+| M1 | Host Agent：状态 reducer、SQLite 存储、CommandRunner/审批/放行规则、Claude（hooks + stream-json）与 PTY 适配器、本地网关、debug-web | 已完成（33 测试） |
+| M2 | 云端网关：Host 注册/配对鉴权、多主机聚合、命令路由与 relay、事件环/resync、memory/Redis 状态、SQLite/PostgreSQL 持久化、静态托管 PWA/SDK | 已完成（34 测试） |
+| M3 | 移动端 PWA：连接/配对、主机/会话列表、流式聊天、审批卡片（高危长按）、停止/继续/新建、连接状态、适配器能力、PWA 安装、加密凭据 | 已完成（16 单测 + 静态托管冒烟） |
+| M4 | `packages/core-sdk`：seq 连续性、final 覆盖 delta、乐观更新、16ms 微批、命令幂等键与重试、重连/resync、离线缓存；本地 Host 托管移动端静态与 SDK | 已完成（88 测试） |
+
+其他交付：
+
+- 部署资料：`.env.example`、`docker-compose.yml`、`packages/gateway/Dockerfile`、`.dockerignore`、`deploy/Caddyfile`、`deploy/nginx.conf`、`docs/deployment.md`（中文完整部署指南）。
+- 文档更新：`README.md`（架构、目录、测试命令、验证结果与限制同步）、`docs/protocol.md`（补充云端/本地网关 HTTP/WS 接口、鉴权、幂等与重试约定）、本报告 `docs/implementation-report.md`。
+- 根 script 增加 `pnpm gateway` / `pnpm dev:gateway`；`.gitignore` 增加 `.gateway-data/`；`host-agent` 支持 `dist/main.js` 直接作为进程入口，新增 `AGENT_CONSOLE_SDK_BUNDLE` 配置。
+
+## 2. 模块架构与实现要点
+
+### 2.1 协议包 `packages/protocol`（`@agent-console/protocol`）
+
+- `src/models.ts`：Host/Session/Event/Command/Approval/AllowRule/Capabilities/通知等 zod 模型；会话七状态迁移（starting/idle/running/waiting_approval/waiting_input/done/failed）与 Host online/offline；错误码全集；审批 TTL 默认 8 分钟、always_allow 24 小时、事件环 200 条等常量。
+- `src/messages.ts`：统一信封 `{v:1,type,id,ts,payload}`，支持 `hello/hello.ok/event/command/ack/ping/pong/error/snapshot`；版本不符返回 `protocol_mismatch` 不静默降级；补充 `message.final.payload.interrupted`（流式消息被 stop/退出中断的终态标记）；`snapshot` 消息用于 Host 向网关上报主机与审批快照。
+- `src/identity.ts`：`sessionId`（`s_` + base32）、用户 `messageId`（`u_`）、projectId（git remote 归一化 sha256，失败回退路径）、路径归一化与标题生成。
+- 契约测试 19 个，覆盖模型默认值、状态迁移、全部 Event/Command/信封往返、非法输入拒绝、bootstrap/resync 与标识函数。
+
+### 2.2 Host Agent `host-agent`（`@agent-console/host-agent`）
+
+- `src/core.ts` + `src/state/reducer.ts`：Signal→Event 映射，统一 reducer 从事件唯一推导会话状态、消息流（delta 累积、final 覆盖、interrupted 收尾、同 messageId 不同 seq 保留历史）、工具调用、diff、审批、allow 规则、seq 缺口/重复检测；非法状态迁移记录 warning 不崩溃。
+- `src/state/session-store.ts` + `src/storage/db.ts`：内存投影 + 每会话 200 事件环形缓冲 + SQLite（`node:sqlite` WAL）持久化；`bootstrapSnapshot` 与 `resync`（delta / needSnapshot）；订阅推送会话更新与事件。
+- `src/executor/command-runner.ts`：8 个命令动作（send_message/approve/reject/always_allow/stop/new_session/resume/revoke_allow），100 条 `idempotencyKey` 去重窗口、同项目+Agent 单活跃会话、最大并发、能力/状态校验、审批 revision 冲突、stop expectedStatus 校验；用户消息先写入 `message.final role=user`（`u_` messageId）再转给适配器。
+- `src/executor/approval-manager.ts` + `risk.ts`：审批 TTL、revision 递增与冲突、24h allow 规则、撤销；本地风险分级（low/medium/high），高危拒绝 `always_allow`；会话结束/停止时为未完成流式消息补发 `interrupted` 终态。
+- `src/adapters/`：`AgentAdapter` 接口、注册表（fallback 最后）、Claude Code CLI 适配器（stream-json 解析 + PreToolUse hooks 审批桥 + Write/Edit diff 合成 + `--resume` + generation 化 messageId + `CLAUDE_DANGEROUS_MODE` 降级）、PTY 兜底（node-pty/tmux + 输出分析 + 二元审批）；`register-defaults.ts` 是唯一出现具体适配器名的地方；内核目录受 `scripts/check-kernel-purity.mjs` 约束，不出现具体 Agent 名。
+- `src/uplink/local-gateway.ts`：本地 HTTP `/api/health`、`/api/probes`、`/api/bootstrap`、`/api/resync`、`/sdk/core-sdk.js`、静态文件与 SPA 回退（防目录穿越）、`/ws` 客户端握手/命令/事件/session.update/心跳与静默断开；`/api/probes` 返回适配器 `{id,displayName,capabilities,probe,discovered}` 供移动端展示能力（不硬编码名称）；`sdkBundlePath` 可配置（默认 `packages/core-sdk/dist/browser/core-sdk.js`），未构建返回 404 文案。
+- `src/uplink/cloud-link.ts`（M3 新增）：Host 主动出站链路：`POST /api/host/register`（带 `x-enroll-secret`）换取 hostToken，mode 0600 保存到 `cloud-credentials.json`；WSS `/ws` hello（role=host, token, lastSeq, resume）；Host 事件 200ms 合批发送、等待网关 ack、断线未确认事件回退重发；快照节流上报（host + approvals）；每 10 秒及 hello 后主动上传 `pairing.json` 6 位配对码；心跳 ping/pong、指数退避重连（1s→60s 带抖动）、401 时强制重新注册、`host_revoked` 停止认证重试并记录。
+- `src/config.ts` / `main.ts`：单实例锁（host.lock.json 防重复启动）、`pairing.json`（0600，5 分钟轮换）、hostId 持久化、适配器启动探测/日志；新增 `AGENT_CONSOLE_SDK_BUNDLE`、透传 `sdkBundlePath`；`dist/main.js` 可直接启动（支持 `pnpm build` 后由 systemd/LaunchAgent 以 Node 直接运行）。
+- 测试 33 个：reducer 7、CommandRunner/审批 9、SessionStore 2、LocalGateway 5（含新增移动端静态壳/SDK/探针/SPA 回退/防穿越）、PTY 3、mock CLI 端到端 7。
+
+### 2.3 云端网关 `packages/gateway`（`@agent-console/gateway`）
+
+- `src/gateway.ts`：HTTP 服务 + WS（`/ws` 升级）+ 静态托管：
+  - 鉴权：Host 注册（可选 `GATEWAY_ENROLL_SECRET` 常量时间比较，签发 `ac_host_` token，保存哈希）；配对码校验（6 位数字、一次性消费、TTL 5 分钟上限、同码冲突 409、主机吊销 403）；客户端 Bearer token（`ac_cli_`，默认 TTL 2 小时，哈希存储，配对时合并已有 hostIds）；`/api/auth/revoke` 撤销并断开同令牌 WS 连接；连接级限流（配对 10 次/分钟/IP，可配 `GATEWAY_TRUST_PROXY=1` 取真实 IP；命令 120 次/分钟/客户端）。
+  - 协议：Host/Client hello 鉴权与 5s 超时；心跳 20s 与静默 3 周期断开；Host 事件批量 ack 与 seq 去重/事件环保留（默认 200 条/10 分钟 TTL）；Host 快照与审批同步；客户端命令下发到目标 Host、pending 超时与错误 ack、按 cmdId 防重入、结果路由回发起客户端；主机离线扫描与 `host_offline`、`host_revoked` 处理。
+  - 同步：`GET /api/bootstrap` 聚合令牌可访问主机、会话、审批、lastSeq、push("none") 等；`POST /api/resync` 对每会话计算 delta 或 needSnapshot；`GET /api/me`、`/api/hosts`；`/healthz` 返回运行指标（stateBackend/persistentBackend/hostsConnected/clientsConnected 等）。
+  - 持久化周期写入（`GATEWAY_PERIODIC_PERSIST_MS`）hosts/sessions/approvals，审计日志记录注册、配对（成功/无效码/限流）、撤销令牌、命令错误等。
+  - 多实例 relay：启用时通过状态存储 pub/sub（Redis 频道）转发跨网关命令与路由结果，单网关也保持兼容。
+  - 静态托管：移动端 PWA（`GATEWAY_STATIC_DIR` 默认 `skins/mobile-web/public`）、`/sdk/core-sdk.js`（`GATEWAY_SDK_BUNDLE` 默认 core-sdk 浏览器包，no-cache）、SPA 回退、防路径穿越、MIME、缓存头、CORS、`/favicon.ico` 204。
+- `src/storage/`：`GatewayStateStore`（配对码/令牌/在线/限流/快照/审批/事件环/relay pub-sub）实现 Memory 与 Redis；`PersistentStore`（host/session/approval/audit）实现 Memory、SQLite（`node:sqlite`，四表）、PostgreSQL（`pg` 连接池，`init()` 自动执行幂等 PG schema）；`migrations/001_init.sql` 供手动迁移/审查。
+- `src/config.ts`：环境变量解析与默认值（端口、存储后端、TTL、限流、心跳、relay、trustProxy、静态与 SDK 路径）；`src/main.ts`：启动日志、SIGINT/SIGTERM 优雅停止。
+- 部署：`packages/gateway/Dockerfile` 多阶段构建协议/core-sdk/gateway 并内置静态 PWA 与 SDK；根目录 `docker-compose.yml` 组合 gateway + redis + postgres + caddy（健康检查、卷、内部网络），`deploy/Caddyfile` 自动 TLS/WS，`deploy/nginx.conf` 备选。
+- 测试 34 个：auth helpers/内存状态存储 7、SQLite 持久化与 PG schema 形状 5（共 15 auth-storage）、网关 HTTP/WS/鉴权/限流/审批/命令路由等 16、网关 + 真实 HostCloudLink 集成 3（出站注册/配对/bootstrap/命令/事件/审批，以及网关重启后重连、事件补发与凭证失效重新注册）。
+
+### 2.4 Core SDK `packages/core-sdk`（`@agent-console/core-sdk`）
+
+- `src/core.ts`（Core 状态机与动作）+ `src/derived.ts` + `src/types.ts` + `src/index.ts`：
+  - 连接：`connect()` 本地/云端模式（云端 hello 带 bearer token，本地不带）；WebSocket 消息解析（支持文本与 ArrayBuffer）、hello 超时、心跳 ping/pong 超时、断线指数退避重连、`reconnect()`/`resume()`/`disconnect()`/`dispose()`；`auth_expired`/4003 等标记 `auth_required` 并回调 `onAuthRequired`；协议不匹配离线停止。
+  - 同步：bootstrap 快照（按 revision 合并审批、保留本地乐观状态）、`resync()` 基于各会话本地 lastSeq 请求 delta/needSnapshot，处理乱序缓冲、缺口标记 `gapAfterSnapshot`、seq 连续性、同 messageId 不同 seq 历史保留；`session.update` ack 与 `snapshot` WS 消息、`host.status` 事件。
+  - 事件投影：message delta/final 合并与 interrupted 收尾、session.ended 状态推导、工具/diff/subagent/rejected/allow.list 投影。
+  - 动作：`sendMessage()`（乐观用户消息、ack 确认/拒绝回滚、超时回滚、支持 clientMessageId/attachments、本地校验）、`approve()/reject()/alwaysAllow()`（乐观 revision、expectedRevision、冲突时采纳权威审批、高危本地拒绝 alwaysAllow、过期/已处理本地拒绝）、`stop()`（可停止状态才带 expectedStatus）、`resumeSession()`、`newSession()`（校验并应用 ack 返回 session）、`revokeAllow()`、`canSendMessage/canApprove/canAlwaysAllow` 派生权限。
+  - 命令重试：pending 命令保留稳定 `idempotencyKey`，重发时生成新 `cmdId` 与新信封 id；命令超时拒绝并清理；ack 可按 refId 或 command.cmdId/idempotencyKey 关联。
+  - 批处理：状态变更 16ms 微批合并通知，监听器异常隔离。
+  - 缓存：`cache` 适配器（restore/flush/clear，过滤乐观消息/审批），恢复后重连 resync 使用缓存游标；防抖保存、失败吞掉、释放定时器。
+- `src/url.ts` + `src/pair.ts`：`normalizeBaseUrl`（补协议、去 `/ws` 与尾斜杠）、`pairDevice`（POST `/api/pair`，可带旧令牌轮换，错误转换为 `CoreActionError`）。
+- 构建：`scripts/build.mjs` 用 esbuild 输出浏览器 IIFE `dist/browser/core-sdk.js`（全局 `CoreSDK`，target es2020/safari15，带 sourcemap），供网关与本地 Host 直接托管。
+- 测试 88 个（7 文件）：连接/鉴权 17、事件与批处理 18、动作/乐观更新 14、审批 11、重连/命令重试/心跳 14、缓存 5、工具函数 14。
+
+### 2.5 移动端 PWA `skins/mobile-web`
+
+- `public/ui-logic.js`：纯函数 UI 逻辑层，便于单元测试与复用：HTML 转义、状态/审批状态/风险/角色/步骤/消息状态中文标签、会话优先级与排序（等待审批/等待输入优先，失败其次，运行/空闲/完成/归档靠后，存在 pending 审批直接提升到最前）、审批排序（high→medium→low 再时间）、主机列表构建与合并、连接状态信息、审批按钮生成（高危仅批准长按 + 拒绝；低/中风险批准/拒绝/总是允许；过期/已处理禁用）、审批卡片与高危全屏弹窗 HTML、长按状态机 `createLongPressMachine`（默认 1500ms，start/update/cancel 进度与完成回调）、能力标签与摘要（从 capabilities/probes 推导，固定映射中文说明）、会话动作可用性、消息渲染（流式光标、interrupted、optimistic、`data-status`）、时间/短路径、主机状态、会话卡片（优先级、待办/未读徽标、标签、阻塞/危险/缺口、能力 chips、时间与模型）。
+- `public/credential-store.js`：IndexedDB（`agent-console-mobile`）三 store（`keys`/`credentials`/`cache`）；WebCrypto AES-GCM 256 加密云端凭据，加密密钥为非导出 `CryptoKey` 存于 `keys`，随机 12 字节 IV；按归一化 baseUrl 存取/清除；`createCacheAdapter` 实现 core-sdk 缓存适配器；`localStorage` 仅保存非敏感设置（mode、cloudUrl、localUrl、clientName、clientId），不保存 token；`secureStorageAvailable()` 检测安全上下文与能力。
+- `public/app.js`：应用控制器（约 1900 行）：
+  - 启动：加载设置、生成 clientId、预填云端/本机地址（本地/回环默认本机模式）、注册 `/sw.js`（安全上下文）、core-sdk 缺失时明确提示 `pnpm build`、自动恢复加密云端凭据或上次本地模式，否则展示连接页。
+  - 配对/连接：`pairDevice` 配对、加密保存凭据（失败退化为内存并提示）、启动 core（缓存恢复 + connect）；本机模式加载 `/api/probes` 保存适配器能力；所有连接切换用 `connectionSeq` 防竞态，旧 core 先 flush cache、关闭弹窗/长按、dispose。
+  - 连接状态与安全：顶部状态胶囊 + 弹窗（状态、模式、地址、主机数、push、同步状态、令牌过期倒计时、lastError、立即重连、手动 resync、断开并清除本机凭据）；离线/错误横幅（缓存/离线/重连中/错误提示与重试/关闭）；`auth_expired` 清除本地加密凭据并回连接页提示重新配对；`visibilitychange` 后台 ≥5 分钟自动锁定清除云端凭据，<5 分钟调用 `core.resume()` 重连/重同步。
+  - 列表页：主机 tab（按需用户优先、在线优先、名称排序）、待办计数、新建会话按钮（需在线且有主机）、会话卡片与待办徽标。
+  - 会话页：标题/元信息/能力标签、停止/继续、告警（dangerMode/阻塞/缺口/主机离线/重连/离线/连接中/会话结束/被拒消息/待处理命令/`push none` 说明）、待审批区（排序与卡片）、消息流（近底部自动滚动、新消息标尺、流式更新）、diff/subagents 扩展信息、输入框（20000 字计数、自动增高、Ctrl/Cmd+Enter、发送乐观清空失败恢复、待处理提示）。
+  - 审批：低/中风险按钮即点即发，校验在线/主机在线/pending/未过期/UI revision 与审批 revision 一致/`canApprove`/`canAlwaysAllow`；高危按钮打开全屏 modal（不因点击遮罩关闭），命令原文换行完整展示，`bindHoldButton` 使用 long-press 状态机 + rAF 写入 `--hold-progress` 环形动画，pointerup/pointercancel/leave/lostpointercapture/键盘松开都会取消，完成后再次校验连接/主机/过期/revision 才调用 `core.approve`；modal 仅在同审批同 revision 时保持，不重绘打断长按，revision 变化强制提示重新核对，过期/已处理自动关闭。
+  - 新建会话：主机选择、适配器输入 + datalist 来自本地 probes 或现有会话 agent 值（不硬编码 Agent 名称）、能力 chips 展示已启用/未启用项、项目路径与可选首条消息、提交后跳转到新会话；草稿跨重绘保留。
+  - 定时器：每秒更新过期倒计时、发现新过期 pending 审批触发刷新、无效高危 modal 关闭。
+  - 全部动态文本经 `escapeHtml`/属性转义；事件统一委托；保留核心 d.ts 之外的浏览器兼容写法（无构建步骤，原生 ES module）。
+- `public/index.html`、`public/styles.css`：移动优先深色界面、安全区适配、100dvh 布局、主机横向滚动 tab、优先级边框、审批卡片与高危红色全屏 modal（命令块自动换行防横向溢出）、长按光环按钮（`touch-action:none`、pointer capture）、流式光标闪烁、消息气泡 pre-wrap 换行、输入框 16px 防缩放、桌面最大宽度 720px、Toast、modal 卡片。
+- PWA：`public/manifest.webmanifest`（standalone、竖屏、主题色、192/512 图标，512 maskable）、`public/icons/icon-192.png`/`icon-512.png`、`public/sw.js`（缓存外壳 `agent-console-shell-v1`，安装 skipWaiting、激活清理旧缓存 + clients.claim；不缓存 `/api/`、`/ws`、`/healthz`；`/sdk/` 网络优先回退缓存；导航网络优先回退 index；其余同源静态 cache-first）。
+- 测试 16 个（`test/ui-logic.test.mjs`，node:test）：转义、会话优先级/排序/待办优先、主机列表、连接信息、审批风险/过期/倒计时、按钮组合（高危/低中/过期/状态）、审批卡片与高危 modal HTML 转义、长按状态机（进度、取消、完成、边界）、能力标签/摘要/chips、会话动作、短路径、消息/会话卡片渲染、审批状态标签。`pnpm --filter @agent-console/mobile-web test` 同时进行 `node --check` 语法检查。
+
+### 2.6 调试台 `skins/debug-web`
+
+保持 M1 的调试台功能（流式 50ms 节流渲染、用户消息气泡、草稿/焦点保留、高危审批保护、规则撤销、resume messageId 不复用、interrupted 终态等），9 个 `ui-logic` 单测继续通过；作为 Host 默认静态目录，不影响移动端 PWA。
+
+## 3. 部署与运维交付
+
+- `docs/deployment.md`：包含架构图与组件清单；2C4G 单机 Docker Compose（gateway+redis+postgres+caddy 自动 TLS）与裸机 Node（systemd + SQLite/memory）；域名/TLS（Caddy 自动证书、Nginx 示例）；`.env.example` 全变量说明；SQLite 自动初始化、PostgreSQL 自动执行 schema/手动 `001_init.sql`、Redis 说明；Host Agent 安装/配置/配对及 Linux systemd --user、macOS LaunchAgent、Windows WSL2 自启动；手机 HTTPS + PWA 安装步骤与安全说明（仅出站、无公网入站端口、密钥存储 0600/WebCrypto+IndexedDB、断线/自动锁/断开开关、审批保护）；2–3 台 4C8G 网关扩容（共享 Redis + PostgreSQL + relay + LB）；备份/日志/监控；升级/回滚；常见故障排查表。
+- 部署模板文件：`.env.example`、`docker-compose.yml`、`packages/gateway/Dockerfile`、`.dockerignore`、`deploy/Caddyfile`、`deploy/nginx.conf`。
+
+## 4. 测试覆盖与验证结果
+
+在仓库根目录执行并通过：
+
+```bash
+pnpm typecheck       # 全部 7 个 workspace 包通过（tsc --noEmit 或 node --check）
+pnpm test            # 199 用例全部通过
+pnpm build           # protocol / host-agent / gateway / core-sdk（含浏览器 IIFE）构建通过
+pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent 名称
+```
+
+测试计数明细：
+
+| 包 | 测试数 | 覆盖重点 |
+| --- | --- | --- |
+| `@agent-console/protocol` | 19 | 模型/状态迁移/信封闭环/标识/同步契约 |
+| `@agent-console/host-agent` | 33 | reducer、CommandRunner 幂等/并发/审批、SessionStore 持久化与 200 环、LocalGateway HTTP/WS/心跳/移动端静态与 SDK/probes/SPA/防穿越、PTY、mock CLI 端到端（hooks/审批/拒绝/always_allow/撤销/diff/stop/resume/interrupted/dangerMode） |
+| `@agent-console/gateway` | 34 | token/pairing 校验、MemoryStateStore 全能力、SQLite 持久化、PG schema 形状、网关鉴权/配对/限流/撤销/WS/命令路由/审批、HostCloudLink 出站注册-配对-bootstrap-命令-事件集成、断线重连与凭证恢复 |
+| `@agent-console/core-sdk` | 88 | 连接/鉴权、seq 连续性/乱序缓冲/resync 缺口、消息投影、16ms 微批、乐观更新与回滚、审批乐观/冲突/过期、重连退避/心跳/hello 超时、同幂等键换新 cmdId 重试、缓存恢复/保存、URL/pair 工具 |
+| `@agent-console/mobile-web` | 16 | ui-logic 排序/优先级、审批按钮与风险、高危弹窗 HTML、长按状态机、能力标签、消息/会话卡片转义渲染等；`node --check` |
+| `@agent-console/debug-web` | 9 | 流式合并、历史保留、用户消息顺序、interrupted、审批按钮、节流器；`node --check` |
+
+额外真实进程冒烟（SQLite + memory 模式网关、Host + mock CLI、Host cloud-link、移动端静态目录 `skins/mobile-web/public`）：
+
+- 网关 `/healthz` 返回 `ok:true, stateBackend:"memory", persistentBackend:"sqlite"`，随后 Host 主动注册并连接成功（`hostsConnected:1`）。
+- 网关与本地 Host 的 `/`、`/sw.js`、`/manifest.webmanifest`、`/sdk/core-sdk.js` 均返回 200 且内容正确（SDK 82KB）；本地 `/api/probes` 返回 `claude, pty` 适配器。
+- Host 上报的 6 位配对码在网关 `/api/pair` 成功换取 Bearer token（TTL 7200s）；`/api/bootstrap` 返回 1 台 online 主机；坏 token 返回 401；调用 `/api/auth/revoke` 后原 token 立即 401。
+
+未在本环境执行的验证：浏览器/真机 UI 可视化与手势操作、PWA 安装与 Service Worker 运行时；Redis/PostgreSQL/Docker 真实运行与多实例 relay 压测；真实 Claude Code CLI 真机链路（本环境未安装）。
+
+## 5. 已知限制与未完成项
+
+1. **浏览器界面未实测**：本执行角色无 Browser。移动端 PWA 与 debug-web 的界面逻辑通过单测和真实静态托管验证，但视觉、触摸长按 1.5 秒交互、响应式布局、PWA 安装、SW 离线缓存、安全上下文凭据加密等需独立复核与浏览器/真机实测（`docs/deployment.md` 第 7 节提供步骤）。
+2. **Redis / PostgreSQL / Docker 运行态未实跑**：本沙箱无 redis-server、postgres、docker。Memory 状态存储、Memory/SQLite 持久化、PG schema 与 SQLite 持久化已测试，Redis/PG 类已实现并类型检查通过；上线前需在部署环境验证 `docker compose up`、Redis pub/sub relay 与 PostgreSQL 持久化/迁移备份。
+3. **Web Push 未实现**：`push` 字段固定 `"none"`，移动端无后台离线推送；依赖前台 WebSocket 与断线重连。需要推送时需实现 Web Push 订阅/发送与通知权限流程。
+4. **云端适配器探测**：网关未聚合各主机 `/api/probes`，云端移动端新建会话候选来自现有会话的 agent/能力；本机模式已使用 `/api/probes`。后续可在协议/网关增加 adapter probes 聚合。
+5. **协议预留能力未接入 UI**：附件/图片上传、模型切换 UI 命令、会话归档/搜索未实现（模型字段已预留）。
+6. **PTY 兜底能力有限**：状态为粗略输出推断，审批为二元 y/n，无放行规则/diff；真实 Claude CLI 兼容性未在已安装环境验证（mock CLI 已覆盖端到端）；未实现 Codex 专用适配器（按任务要求未做）。
+7. **本地模式安全边界**：本地 Host 网关无 token 鉴权，依赖绑定 `127.0.0.1`；HTTP 非安全上下文下 PWA 不注册 SW、凭据不落盘；不能把 8787 暴露公网，手机访问应走云端 HTTPS 域名。
+8. **PWA 离线缓存与断开**：「断开并清除本机凭据」与自动锁定会清除加密令牌并重置模式，但 IndexedDB 中离线会话缓存仍保留，需清除站点数据才彻底移除；后续可在 logout/lock 时同时清缓存。
+9. **横向扩容**：2–3 台 4C8G 网关的共享 Redis/PostgreSQL/relay 配置已就绪并提供文档，但未做真实多实例部署与压测；暂无 Prometheus 指标端点（以 `/healthz`、结构化日志与 `audit_logs` 为主）。
+10. **部署镜像构建未在本环境验证**：无 docker，`packages/gateway/Dockerfile` 与 `docker-compose.yml` 需在目标主机执行 `docker compose up -d --build` 验证（Dockerfile 依赖锁定版本 pnpm 安装与构建，需网络可访问 npm registry）。
+
+## 6. 后续建议
+
+1. 由 Main 安排独立复核与浏览器/真机实测（重点：移动端云端配对、会话列表优先级与待办、流式聊天、低/中风险审批三按钮、高危全屏长按 1.5 秒与松手取消、revision 冲突、断网重连/resync、后台 5 分钟自动锁定、PWA 安装与离线壳）。
+2. 在具备 Docker/Redis/PostgreSQL 的环境跑一次 `docker compose up --build` 端到端（网关健康检查、Host 注册、配对、移动端连接、重启持久化、备份恢复），验证 Redis/PG 实现。
+3. 添加云端 `/api/probes` 聚合或在新会话协议中携带适配器能力，使云端新建会话展示更精确的能力摘要。
+4. 实现 Web Push（VAPID 订阅、事件触发策略、锁屏敏感信息控制）与移动端通知权限流程。
+5. 按需实现附件上传、模型切换、归档/搜索，以及真实 Claude Code CLI 真机回归与专用适配器扩展（保持内核不含具体 Agent 名）。

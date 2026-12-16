@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1120" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Agent Console" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css" />
+  <title>Agent Console</title>
+</head>
+<body>
+  <div class="app">
+    <header class="app-header">
+      <div class="brand">
+        <img src="/icons/icon-192.png" alt="" class="brand-icon" width="24" height="24" />
+        <span class="brand-name">Agent Console</span>
+        <span id="mode-badge" class="mode-badge hidden"></span>
+      </div>
+      <button type="button" id="conn-pill" class="conn-pill" aria-label="连接状态" disabled>
+        <span id="conn-dot" class="conn-dot tone-muted"></span>
+        <span id="conn-label">未连接</span>
+      </button>
+    </header>
+
+    <div id="global-notices" class="global-notices">
+      <div id="offline-banner" class="banner warn hidden" role="status"></div>
+      <div id="error-banner" class="banner danger hidden" role="alert">
+        <span id="error-text"></span>
+        <button type="button" id="error-dismiss" class="link-btn">关闭</button>
+      </div>
+    </div>
+
+    <section id="connect-view" class="view connect-view">
+      <div class="connect-card">
+        <h1>连接 Agent Console</h1>
+        <p class="muted">连接云端网关或本机 Host Agent，在手机上查看会话、流式消息与审批。</p>
+        <div class="segmented" role="tablist" aria-label="连接方式">
+          <button type="button" class="seg-btn" data-mode="cloud" role="tab">云端网关</button>
+          <button type="button" class="seg-btn" data-mode="local" role="tab">本机 Host</button>
+        </div>
+        <form id="cloud-form" class="form" novalidate>
+          <label for="cloud-url">网关地址</label>
+          <input id="cloud-url" type="url" inputmode="url" autocomplete="url" placeholder="https://gateway.example.com" />
+          <label for="pair-code">配对码（6 位数字）</label>
+          <input id="pair-code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="000000" />
+          <label for="client-name">设备名称（可选）</label>
+          <input id="client-name" type="text" maxlength="60" autocomplete="off" placeholder="例如：我的手机" />
+          <button type="submit" id="pair-btn" class="btn primary block">配对并连接</button>
+        </form>
+        <form id="local-form" class="form hidden" novalidate>
+          <label for="local-url">本机 Host 地址</label>
+          <input id="local-url" type="url" inputmode="url" autocomplete="url" placeholder="http://127.0.0.1:8787" />
+          <p class="hint muted">本机模式直接连接 Host Agent，无需配对；请勿将本机 HTTP 端口暴露到公网或不可信局域网。</p>
+          <button type="submit" id="local-btn" class="btn primary block">连接本机 Host</button>
+        </form>
+        <p id="connect-error" class="form-error hidden" role="alert"></p>
+        <p id="connect-notice" class="hint muted hidden"></p>
+      </div>
+    </section>
+
+    <main id="main-view" class="view main-view hidden">
+      <section id="list-view" class="list-view">
+        <div class="list-toolbar">
+          <div id="host-tabs" class="host-tabs" role="tablist" aria-label="主机列表"></div>
+          <button type="button" id="new-session-btn" class="btn primary small" disabled>新建会话</button>
+        </div>
+        <div id="sync-notice" class="banner info hidden"></div>
+        <div id="session-list" class="session-list"></div>
+      </section>
+
+      <section id="chat-view" class="chat-view hidden">
+        <div class="chat-topbar">
+          <button type="button" id="back-btn" class="btn subtle small">返回</button>
+          <div class="chat-heading">
+            <h2 id="chat-title">会话</h2>
+            <div id="chat-meta" class="chat-meta muted"></div>
+          </div>
+          <div class="chat-actions">
+            <button type="button" id="resume-btn" class="btn subtle small" disabled>恢复</button>
+            <button type="button" id="stop-btn" class="btn danger-outline small" disabled>停止</button>
+          </div>
+        </div>
+        <div id="chat-alerts" class="chat-alerts"></div>
+        <div id="approvals-section" class="approvals-section"></div>
+        <div id="messages" class="messages" aria-live="polite"></div>
+        <div id="session-extras" class="session-extras"></div>
+        <form id="composer" class="composer" novalidate>
+          <div class="composer-row">
+            <textarea id="composer-input" rows="1" maxlength="20000" placeholder="输入消息…" enterkeyhint="send"></textarea>
+            <button type="submit" id="send-btn" class="btn primary">发送</button>
+          </div>
+          <div class="composer-foot muted">
+            <span id="composer-hint"></span>
+            <span id="composer-count">0/20000</span>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="/sdk/core-sdk.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

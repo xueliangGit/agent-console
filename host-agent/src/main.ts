@@ -7,6 +7,7 @@ import { createDefaultRegistry } from "./adapters/register-defaults.js";
 import { loadConfig, type HostConfig } from "./config.js";
 import { HostCore } from "./core.js";
 import { HostDatabase } from "./storage/db.js";
+import { HostCloudLink } from "./uplink/cloud-link.js";
 import { LocalGateway } from "./uplink/local-gateway.js";
 
 const AGENT_VERSION = "0.1.0";
@@ -85,6 +86,7 @@ function ensurePairingFile(dataDir: string, hostId: string): { code: string; exp
 export async function startHost(config: HostConfig = loadConfig()): Promise<{
   core: HostCore;
   gateway: LocalGateway;
+  cloudLink?: HostCloudLink;
   stop: () => Promise<void>;
 }> {
   mkdirSync(config.dataDir, { recursive: true });
@@ -128,6 +130,7 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     host: config.host,
     port: config.port,
     staticDir: config.staticDir,
+    sdkBundlePath: config.sdkBundlePath,
     heartbeatIntervalMs: config.heartbeatIntervalMs,
   });
 
@@ -138,6 +141,21 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     releaseLock();
     db.close();
     throw err;
+  }
+
+  let cloudLink: HostCloudLink | undefined;
+  if (config.gatewayUrl) {
+    cloudLink = new HostCloudLink({
+      core,
+      gatewayUrl: config.gatewayUrl,
+      dataDir: config.dataDir,
+      agentVersion: AGENT_VERSION,
+      channel: config.channel,
+      enrollSecret: config.enrollSecret,
+      pairingProvider: () => ensurePairingFile(config.dataDir, hostId),
+    });
+    cloudLink.start();
+    console.log(`[host-agent] cloud gateway=${config.gatewayUrl}`);
   }
 
   const probes = await Promise.all(
@@ -158,16 +176,19 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
   const stop = async () => {
     if (stopped) return;
     stopped = true;
+    await cloudLink?.stop();
     await gateway.stop();
     await core.dispose();
     db.close();
     releaseLock();
   };
-  return { core, gateway, stop };
+  return { core, gateway, cloudLink, stop };
 }
 
 const isEntrypoint =
-  process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join("host-agent", "src", "main.ts"));
+  process.argv[1] &&
+  (path.resolve(process.argv[1]).endsWith(path.join("host-agent", "src", "main.ts")) ||
+    path.resolve(process.argv[1]).endsWith(path.join("host-agent", "dist", "main.js")));
 
 if (isEntrypoint || process.env.AGENT_CONSOLE_AUTOSTART === "1") {
   const config = loadConfig();

@@ -1,0 +1,520 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { WebSocket } from "ws";
+import {
+  HEARTBEAT_INTERVAL_MS,
+  HEARTBEAT_JITTER_MS,
+  PROTOCOL_VERSION,
+  encodeMessage,
+  makeMessage,
+  protocolMismatchError,
+  safeParseMessage,
+  type Event,
+  type ProtocolMessage,
+} from "@agent-console/protocol";
+import type { HostCore } from "../core.js";
+
+export interface PairingInfo {
+  code: string;
+  expiresAt: number;
+}
+
+export interface HostCloudLinkOptions {
+  core: HostCore;
+  gatewayUrl: string;
+  dataDir: string;
+  agentVersion: string;
+  channel: "stable" | "beta";
+  enrollSecret?: string;
+  pairingProvider?: () => PairingInfo | Promise<PairingInfo>;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  reconnectJitter?: number;
+  heartbeatIntervalMs?: number;
+  heartbeatJitterMs?: number;
+  uploadBatchMs?: number;
+  snapshotThrottleMs?: number;
+  fetchImpl?: typeof fetch;
+  WebSocketImpl?: typeof WebSocket;
+  now?: () => number;
+  log?: (message: string) => void;
+}
+
+interface StoredCredentials {
+  gatewayUrl: string;
+  hostId: string;
+  hostToken: string;
+}
+
+export type CloudLinkStatus = "disconnected" | "connecting" | "connected" | "auth_error";
+
+const CREDENTIALS_FILE = "cloud-credentials.json";
+
+export class HostCloudLink {
+  private ws: WebSocket | null = null;
+  private status: CloudLinkStatus = "disconnected";
+  private hostToken: string | null = null;
+  private stopped = true;
+  private reconnectAttempt = 0;
+  private reconnectTimer?: NodeJS.Timeout;
+  private heartbeatTimer?: NodeJS.Timeout;
+  private uploadTimer?: NodeJS.Timeout;
+  private snapshotTimer?: NodeJS.Timeout;
+  private pairingTimer?: NodeJS.Timeout;
+  private lastGatewaySeen = 0;
+  private lastUploadedPairingKey = "";
+  private pendingEvents: Event[] = [];
+  private outbox = new Map<string, Event[]>();
+  private unsubscribeStore?: () => void;
+  private helloOk = false;
+  private forceRegister = false;
+  private authErrorLogged = false;
+  private readonly httpBase: string;
+  private readonly wsUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly wsImpl: typeof WebSocket;
+  private readonly now: () => number;
+
+  constructor(private readonly options: HostCloudLinkOptions) {
+    const { httpBase, wsUrl } = normalizeGatewayUrl(options.gatewayUrl);
+    this.httpBase = httpBase;
+    this.wsUrl = wsUrl;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.wsImpl = options.WebSocketImpl ?? WebSocket;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private log(message: string): void {
+    (this.options.log ?? ((m) => console.log(`[cloud-link] ${m}`)))(message);
+  }
+
+  get currentStatus(): CloudLinkStatus {
+    return this.status;
+  }
+
+  get isConnected(): boolean {
+    return this.status === "connected";
+  }
+
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.unsubscribeStore = this.options.core.store.subscribe((_session, event) => {
+      if (event) {
+        this.pendingEvents.push(event);
+        this.scheduleUpload();
+      }
+      this.scheduleSnapshot();
+    });
+    this.pairingTimer = setInterval(() => {
+      void this.refreshPairing().catch(() => {});
+    }, 10_000);
+    this.pairingTimer.unref?.();
+    void this.connect().catch(() => {});
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    if (this.uploadTimer) clearTimeout(this.uploadTimer);
+    if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
+    if (this.pairingTimer) clearInterval(this.pairingTimer);
+    this.unsubscribeStore?.();
+    this.unsubscribeStore = undefined;
+    this.outbox.clear();
+    this.pendingEvents = [];
+    const ws = this.ws;
+    this.ws = null;
+    this.helloOk = false;
+    this.status = "disconnected";
+    if (ws) {
+      ws.removeAllListeners();
+      try {
+        ws.close(1000, "host shutdown");
+      } catch {
+        // ignore close failures
+      }
+    }
+  }
+
+  private credentialsPath(): string {
+    return path.join(this.options.dataDir, CREDENTIALS_FILE);
+  }
+
+  private loadCredentials(): StoredCredentials | null {
+    const file = this.credentialsPath();
+    if (!existsSync(file)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<StoredCredentials>;
+      if (
+        parsed.hostId === this.options.core.hostId &&
+        parsed.gatewayUrl === this.options.gatewayUrl &&
+        typeof parsed.hostToken === "string" &&
+        parsed.hostToken
+      ) {
+        return parsed as StoredCredentials;
+      }
+    } catch {
+      // corrupted credentials file: re-register below
+    }
+    return null;
+  }
+
+  private saveCredentials(hostToken: string): void {
+    const file = this.credentialsPath();
+    mkdirSync(path.dirname(file), { recursive: true });
+    const data: StoredCredentials = {
+      gatewayUrl: this.options.gatewayUrl,
+      hostId: this.options.core.hostId,
+      hostToken,
+    };
+    writeFileSync(file, JSON.stringify(data, null, 2), { mode: 0o600 });
+  }
+
+  private async ensureRegistered(force = false): Promise<void> {
+    if (!force) {
+      const saved = this.loadCredentials();
+      if (saved) {
+        this.hostToken = saved.hostToken;
+        return;
+      }
+    }
+    const host = this.options.core.store.hostInfo();
+    const res = await this.fetchImpl(`${this.httpBase}/api/host/register`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(this.options.enrollSecret ? { "x-enroll-secret": this.options.enrollSecret } : {}),
+      },
+      body: JSON.stringify({
+        hostId: host.hostId,
+        name: host.name,
+        os: host.os,
+        arch: host.arch,
+        agentVersion: this.options.agentVersion,
+        channel: this.options.channel,
+        tags: host.tags,
+        ...(this.options.enrollSecret ? { enrollSecret: this.options.enrollSecret } : {}),
+      }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`注册主机失败 HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    const data = (await res.json()) as { hostToken?: string };
+    if (!data.hostToken) throw new Error("注册主机失败：服务端未返回 hostToken");
+    this.hostToken = data.hostToken;
+    this.saveCredentials(data.hostToken);
+    this.forceRegister = false;
+    this.lastUploadedPairingKey = "";
+    this.log(`已注册到网关 ${this.httpBase} hostId=${host.hostId}`);
+  }
+
+  async refreshPairing(override?: PairingInfo): Promise<void> {
+    if (this.stopped) return;
+    const provider = this.options.pairingProvider;
+    if (!override && !provider) return;
+    const pairing = override ?? (await provider!());
+    if (!pairing || pairing.expiresAt <= this.now()) return;
+    const key = `${pairing.code}:${pairing.expiresAt}`;
+    if (key === this.lastUploadedPairingKey) return;
+    if (!this.hostToken) return;
+    try {
+      const res = await this.fetchImpl(`${this.httpBase}/api/host/pairing-code`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${this.hostToken}`,
+        },
+        body: JSON.stringify({ code: pairing.code, expiresAt: pairing.expiresAt }),
+      });
+      if (res.status === 401) {
+        await this.ensureRegistered(true);
+        const retry = await this.fetchImpl(`${this.httpBase}/api/host/pairing-code`, {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${this.hostToken}`,
+          },
+          body: JSON.stringify({ code: pairing.code, expiresAt: pairing.expiresAt }),
+        });
+        if (retry.ok) this.lastUploadedPairingKey = key;
+        else if (retry.status !== 409) this.log(`上传配对码失败 HTTP ${retry.status}`);
+        return;
+      }
+      if (res.ok) {
+        this.lastUploadedPairingKey = key;
+        this.log(`配对码已上报网关（有效期至 ${new Date(pairing.expiresAt).toISOString()}）`);
+      } else if (res.status !== 409) {
+        const text = await res.text().catch(() => "");
+        this.log(`上传配对码失败 HTTP ${res.status}: ${text.slice(0, 200)}`);
+      }
+    } catch (err) {
+      this.log(`上传配对码失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private send(message: ProtocolMessage): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(encodeMessage(message));
+    } catch {
+      // socket close handler triggers reconnect
+    }
+  }
+
+  private scheduleUpload(): void {
+    if (this.uploadTimer || this.stopped) return;
+    this.uploadTimer = setTimeout(() => {
+      this.uploadTimer = undefined;
+      this.flushUpload();
+    }, this.options.uploadBatchMs ?? 200);
+    this.uploadTimer.unref?.();
+  }
+
+  private flushUpload(): void {
+    if (!this.isConnected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    while (this.pendingEvents.length > 0) {
+      const batch = this.pendingEvents.splice(0, 100);
+      const msg = makeMessage("event", { events: batch });
+      this.outbox.set(msg.id, batch);
+      this.send(msg);
+    }
+  }
+
+  private scheduleSnapshot(immediate = false): void {
+    if (this.stopped) return;
+    if (immediate) {
+      if (this.snapshotTimer) {
+        clearTimeout(this.snapshotTimer);
+        this.snapshotTimer = undefined;
+      }
+      this.sendSnapshot();
+      return;
+    }
+    if (this.snapshotTimer) return;
+    this.snapshotTimer = setTimeout(() => {
+      this.snapshotTimer = undefined;
+      this.sendSnapshot();
+    }, this.options.snapshotThrottleMs ?? 150);
+    this.snapshotTimer.unref?.();
+  }
+
+  private sendSnapshot(): void {
+    if (!this.isConnected) return;
+    const host = this.options.core.store.hostInfo();
+    const approvals = this.options.core.store.listApprovals();
+    this.send(makeMessage("snapshot", { host, approvals }));
+  }
+
+  private async connect(): Promise<void> {
+    if (this.stopped) return;
+    this.status = "connecting";
+    this.helloOk = false;
+    try {
+      await this.ensureRegistered(this.forceRegister);
+    } catch (err) {
+      this.log(`注册/读取凭证失败: ${err instanceof Error ? err.message : String(err)}`);
+      this.scheduleReconnect();
+      return;
+    }
+    if (this.stopped) return;
+    const ws = new this.wsImpl(this.wsUrl);
+    this.ws = ws;
+    ws.on("open", () => {
+      if (this.ws !== ws) return;
+      this.lastGatewaySeen = this.now();
+      this.helloOk = false;
+      const host = this.options.core.store.hostInfo();
+      this.send(
+        makeMessage("hello", {
+          role: "host",
+          hostId: host.hostId,
+          token: this.hostToken ?? undefined,
+          name: host.name,
+          os: host.os,
+          arch: host.arch,
+          agentVersion: this.options.agentVersion,
+          channel: this.options.channel,
+          lastSeq: this.options.core.store.lastSeqMap(),
+          resume: true,
+        }),
+      );
+    });
+    ws.on("message", (data) => {
+      if (this.ws !== ws) return;
+      this.lastGatewaySeen = this.now();
+      const raw = data.toString();
+      const parsed = safeParseMessage(raw);
+      if (!parsed.success) {
+        let version: unknown;
+        try {
+          version = (JSON.parse(raw) as { v?: unknown }).v;
+        } catch {
+          version = undefined;
+        }
+        if (version !== undefined && version !== PROTOCOL_VERSION) {
+          this.send(makeMessage("error", protocolMismatchError(PROTOCOL_VERSION)));
+        }
+        return;
+      }
+      void this.handleMessage(parsed.data).catch((err) => {
+        this.log(`处理网关消息失败: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    });
+    ws.on("close", () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.helloOk = false;
+      this.status = "disconnected";
+      this.stopHeartbeat();
+      this.restoreOutbox();
+      this.scheduleReconnect();
+    });
+    ws.on("error", (err) => {
+      if (this.ws !== ws) return;
+      this.log(`WebSocket 错误: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  private restoreOutbox(): void {
+    if (this.outbox.size === 0) return;
+    const orphaned: Event[] = [];
+    for (const batch of this.outbox.values()) orphaned.push(...batch);
+    this.outbox.clear();
+    this.pendingEvents = [...orphaned, ...this.pendingEvents].sort((a, b) => a.ts - b.ts || a.seq - b.seq);
+  }
+
+  private async handleMessage(message: ProtocolMessage): Promise<void> {
+    switch (message.type) {
+      case "hello.ok": {
+        this.helloOk = true;
+        this.authErrorLogged = false;
+        this.status = "connected";
+        this.reconnectAttempt = 0;
+        this.log(`已连接网关 connectionId=${message.payload.connectionId}`);
+        this.flushUpload();
+        this.sendSnapshot();
+        void this.refreshPairing().catch(() => {});
+        this.startHeartbeat();
+        return;
+      }
+      case "command": {
+        const ack = await this.options.core.handleCommand(message.payload);
+        this.send(
+          makeMessage("ack", {
+            refId: message.id,
+            ok: ack.status !== "rejected",
+            command: ack,
+            ...(ack.error ? { error: ack.error } : {}),
+          }),
+        );
+        return;
+      }
+      case "ack": {
+        if (message.payload.refId) {
+          this.outbox.delete(message.payload.refId);
+        }
+        if (!message.payload.ok && message.payload.error) {
+          this.log(`网关 ack 错误: ${message.payload.error.code} ${message.payload.error.message}`);
+        }
+        return;
+      }
+      case "ping": {
+        this.send(makeMessage("pong", { ts: this.now(), echoTs: message.payload.ts }));
+        return;
+      }
+      case "pong": {
+        return;
+      }
+      case "error": {
+        this.log(`网关错误: ${message.payload.code} ${message.payload.message}`);
+        if (message.payload.code === "auth_expired" || message.payload.code === "host_revoked") {
+          this.status = "auth_error";
+          if (message.payload.code === "auth_expired") {
+            this.forceRegister = true;
+          }
+          if (message.payload.code === "host_revoked" && !this.authErrorLogged) {
+            this.authErrorLogged = true;
+            this.log("主机已被网关吊销，请重新配对；将继续按退避重试连接");
+          }
+          const ws = this.ws;
+          if (ws) {
+            try {
+              ws.close(4003, message.payload.code);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    const base = this.options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
+    const jitter = this.options.heartbeatJitterMs ?? HEARTBEAT_JITTER_MS;
+    const tick = () => {
+      if (this.stopped || !this.helloOk) return;
+      const now = this.now();
+      if (now - this.lastGatewaySeen > base * 3) {
+        this.log("网关心跳超时，重连中");
+        try {
+          this.ws?.terminate();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.send(makeMessage("ping", { ts: now }));
+      const delay = Math.max(1000, base + Math.round((Math.random() * 2 - 1) * jitter));
+      this.heartbeatTimer = setTimeout(tick, delay);
+      this.heartbeatTimer.unref?.();
+    };
+    const delay = Math.max(1000, base + Math.round((Math.random() * 2 - 1) * jitter));
+    this.heartbeatTimer = setTimeout(tick, delay);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    const base = this.options.reconnectBaseMs ?? 1000;
+    const max = this.options.reconnectMaxMs ?? 60_000;
+    const jitter = this.options.reconnectJitter ?? 0.3;
+    const exp = Math.min(max, base * 2 ** Math.min(this.reconnectAttempt, 10));
+    const delay = Math.max(50, Math.round(exp * (1 + (Math.random() * 2 - 1) * jitter)));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.connect().catch(() => this.scheduleReconnect());
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+}
+
+export function normalizeGatewayUrl(input: string): { httpBase: string; wsUrl: string } {
+  const trimmed = input.trim().replace(/\/+$/, "");
+  if (/^wss?:\/\//i.test(trimmed)) {
+    const isSecure = /^wss:\/\//i.test(trimmed);
+    const wsBase = trimmed.endsWith("/ws") ? trimmed : `${trimmed}/ws`;
+    const httpBase = wsBase
+      .replace(/^wss:/i, "https:")
+      .replace(/^ws:/i, "http:")
+      .replace(/\/ws$/, "");
+    return { httpBase, wsUrl: isSecure ? wsBase.replace(/^ws:/i, "wss:") : wsBase };
+  }
+  const base = trimmed.replace(/\/ws$/i, "").replace(/\/+$/, "");
+  const wsUrl = `${base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")}/ws`;
+  return { httpBase: base, wsUrl };
+}

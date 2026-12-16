@@ -1,0 +1,10 @@
+# 生产默认反向代理：自动 HTTPS / HTTP->HTTPS 跳转 / WebSocket 透传
+# 需要 .env 中设置 GATEWAY_DOMAIN，例如 console.example.com 并完成 DNS 解析
+{$GATEWAY_DOMAIN} {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+	reverse_proxy gateway:8788
+}

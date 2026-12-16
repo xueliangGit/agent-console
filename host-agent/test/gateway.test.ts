@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
@@ -15,6 +17,7 @@ import {
   cleanupDir,
   createCore,
   makeCommand,
+  tempDir,
   waitFor,
 } from "./helpers.js";
 
@@ -25,7 +28,10 @@ const cores: Array<{ dispose(): Promise<void> }> = [];
 
 const debugWebDir = fileURLToPath(new URL("../../skins/debug-web/public", import.meta.url));
 
-async function startGateway(heartbeatIntervalMs = 5000) {
+async function startGateway(
+  heartbeatIntervalMs = 5000,
+  opts?: { staticDir?: string; sdkBundlePath?: string },
+) {
   const adapter = new FakeAdapter();
   const registry = new AdapterRegistry();
   registry.register(adapter);
@@ -35,7 +41,8 @@ async function startGateway(heartbeatIntervalMs = 5000) {
   const gateway = new LocalGateway({
     core,
     port: 0,
-    staticDir: debugWebDir,
+    staticDir: opts?.staticDir ?? debugWebDir,
+    sdkBundlePath: opts?.sdkBundlePath,
     heartbeatIntervalMs,
     heartbeatJitterMs: 0,
   });
@@ -202,6 +209,48 @@ describe("LocalGateway", () => {
     );
     const bad = await nextMessage(ws, (m) => m.type === "error");
     expect(bad.payload.code).toBe("invalid_command");
+  });
+
+  it("serves mobile static shell, sdk bundle, probes and SPA fallback", async () => {
+    const staticDir = path.join(tempDir("agent-console-mobile-"), "public");
+    dirs.push(path.dirname(staticDir));
+    mkdirSync(staticDir, { recursive: true });
+    writeFileSync(path.join(staticDir, "index.html"), "<!doctype html><title>Mobile Shell</title>");
+    writeFileSync(path.join(staticDir, "sw.js"), "self.addEventListener('fetch', () => {});");
+    const sdkPath = path.join(staticDir, "sdk-test.js");
+    writeFileSync(sdkPath, "window.CoreSDK = {};");
+
+    const { info } = await startGateway(5000, { staticDir, sdkBundlePath: sdkPath });
+
+    const index = await fetch(`${info.url}/`);
+    expect(await index.text()).toContain("Mobile Shell");
+    expect(index.headers.get("cache-control")).toBe("no-cache");
+
+    const sw = await fetch(`${info.url}/sw.js`);
+    expect(sw.status).toBe(200);
+    expect(sw.headers.get("content-type")).toContain("text/javascript");
+    expect(sw.headers.get("cache-control")).toBe("no-cache");
+
+    const sdk = await fetch(`${info.url}/sdk/core-sdk.js`);
+    expect(sdk.status).toBe(200);
+    expect(sdk.headers.get("cache-control")).toBe("no-cache");
+    expect(await sdk.text()).toContain("CoreSDK");
+
+    const spa = await fetch(`${info.url}/sessions/s_12345`);
+    expect(spa.status).toBe(200);
+    expect(await spa.text()).toContain("Mobile Shell");
+
+    const probes = (await fetch(`${info.url}/api/probes`).then((r) => r.json())) as {
+      adapters: Array<{ id: string; displayName: string; capabilities: unknown; probe: unknown; discovered: unknown }>;
+    };
+    expect(probes.adapters[0].id).toBe("fake");
+    expect(probes.adapters[0].displayName).toBe("Fake Agent");
+    expect(probes.adapters[0].capabilities).toBeTruthy();
+    expect(probes.adapters[0].probe).toBeTruthy();
+    expect(Array.isArray(probes.adapters[0].discovered)).toBe(true);
+
+    const traversal = await fetch(`${info.url}/..%2f..%2fpackage.json`);
+    expect([403, 404]).toContain(traversal.status);
   });
 
   it("sends heartbeat pings and closes silent clients", async () => {

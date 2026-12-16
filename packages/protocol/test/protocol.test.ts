@@ -315,7 +315,7 @@ describe("Protocol envelope", () => {
     push: "none",
   });
 
-  it("round-trips all eight message types", () => {
+  it("round-trips all nine message types", () => {
     const messages = [
       makeMessage("hello", { role: "client", lastSeq: { s_abcd1234: 2 } }),
       makeMessage("hello.ok", {
@@ -355,13 +355,14 @@ describe("Protocol envelope", () => {
       makeMessage("ping", { ts: now }),
       makeMessage("pong", { ts: now, echoTs: now }),
       makeMessage("error", protocolMismatchError(PROTOCOL_VERSION)),
+      makeMessage("snapshot", { host, approvals: [] }),
     ];
     for (const m of messages) {
       const wire = encodeMessage(m);
       expect(parseMessage(wire)).toEqual(m);
       expect(ProtocolMessageSchema.parse(m).type).toBe(m.type);
     }
-    expect(messages).toHaveLength(8);
+    expect(messages).toHaveLength(9);
   });
 
   it("rejects wrong protocol version and unknown type", () => {

@@ -8,6 +8,7 @@ export interface HostConfig {
   dataDir: string;
   dbPath: string;
   staticDir: string;
+  sdkBundlePath: string;
   host: string;
   port: number;
   hostId?: string;
@@ -16,6 +17,8 @@ export interface HostConfig {
   heartbeatIntervalMs?: number;
   maxConcurrentSessions: number;
   approvalTtlMs?: number;
+  gatewayUrl?: string;
+  enrollSecret?: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): HostConfig {
@@ -33,6 +36,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HostConfig {
     staticDir: env.AGENT_CONSOLE_STATIC_DIR
       ? path.resolve(env.AGENT_CONSOLE_STATIC_DIR)
       : path.join(repoRoot, "skins", "debug-web", "public"),
+    sdkBundlePath: env.AGENT_CONSOLE_SDK_BUNDLE
+      ? path.resolve(env.AGENT_CONSOLE_SDK_BUNDLE)
+      : path.join(repoRoot, "packages", "core-sdk", "dist", "browser", "core-sdk.js"),
     host: env.AGENT_CONSOLE_HOST || "127.0.0.1",
     port,
     hostId: env.AGENT_CONSOLE_HOST_ID,
@@ -41,5 +47,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HostConfig {
     heartbeatIntervalMs: env.AGENT_CONSOLE_HEARTBEAT_MS ? Number(env.AGENT_CONSOLE_HEARTBEAT_MS) : undefined,
     maxConcurrentSessions: env.AGENT_CONSOLE_MAX_SESSIONS ? Number(env.AGENT_CONSOLE_MAX_SESSIONS) : 5,
     approvalTtlMs: env.AGENT_CONSOLE_APPROVAL_TTL_MS ? Number(env.AGENT_CONSOLE_APPROVAL_TTL_MS) : undefined,
+    gatewayUrl: env.AGENT_CONSOLE_GATEWAY_URL || undefined,
+    enrollSecret: env.AGENT_CONSOLE_ENROLL_SECRET || undefined,
   };
 }

@@ -1,0 +1,1887 @@
+import {
+  escapeHtml,
+  buildHostList,
+  pendingApprovalsForSession,
+  connectionInfo,
+  approvalCardHtml,
+  highRiskModalHtml,
+  createLongPressMachine,
+  sessionCardHtml,
+  sessionActions,
+  capabilityEntries,
+  capabilityEntriesFromCaps,
+  adapterLabel,
+  blockedReasonLabel,
+  isApprovalExpired,
+  formatCountdown,
+  formatTime,
+  statusLabel,
+  shortPath,
+  approvalStatusLabel,
+  messageHtml,
+} from "./ui-logic.js";
+
+import {
+  saveCredentials,
+  loadCredentials,
+  clearCredentials,
+  clearAllCredentials,
+  createCacheAdapter,
+  loadSettings,
+  saveSettings,
+  secureStorageAvailable,
+  generateClientId,
+} from "./credential-store.js";
+
+const SDK = window.CoreSDK || null;
+const createCore = SDK && typeof SDK.createCore === "function" ? SDK.createCore.bind(SDK) : null;
+const pairDevice = SDK && typeof SDK.pairDevice === "function" ? SDK.pairDevice.bind(SDK) : null;
+const normalizeBaseUrl =
+  SDK && typeof SDK.normalizeBaseUrl === "function" ? SDK.normalizeBaseUrl.bind(SDK) : null;
+
+const $ = (id) => document.getElementById(id);
+
+let settings = loadSettings();
+let uiMode = "cloud";
+let core = null;
+let currentMode = null;
+let currentBaseUrl = null;
+let unsubscribe = null;
+let selectedSessionId = null;
+let activeHostId = null;
+let activeModal = null;
+let localProbes = null;
+let connectBusy = false;
+let sendInFlight = false;
+let sessionActionBusy = false;
+let renderScheduled = false;
+let tickTimer = null;
+let authHandling = false;
+let connectionSeq = 0;
+let lastRenderedSessionId = null;
+let lastMessageCount = -1;
+let pendingScrollToBottom = false;
+let toastTimer = null;
+let holdCleanup = null;
+let hiddenAt = 0;
+let modalDraft = { hostId: "", agent: "", projectPath: "", title: "", initialPrompt: "" };
+const approvalBusy = new Set();
+const expiredSeen = new Set();
+
+function isLocalOrigin(hostname) {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]"
+  );
+}
+
+function showToast(message, duration = 2600) {
+  const el = $("toast");
+  if (!el) return;
+  el.textContent = message;
+  el.classList.remove("hidden");
+  if (toastTimer !== null) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.add("hidden");
+    toastTimer = null;
+  }, duration);
+}
+
+function autoGrow(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  const next = Math.min(120, Math.max(44, el.scrollHeight || 44));
+  el.style.height = `${next}px`;
+}
+
+function setBusy(button, busy, busyLabel) {
+  if (!button) return;
+  if (busy) {
+    if (!button.dataset.idleLabel) button.dataset.idleLabel = button.textContent || "";
+    button.disabled = true;
+    button.textContent = busyLabel || button.dataset.idleLabel;
+  } else {
+    button.disabled = false;
+    button.textContent = button.dataset.idleLabel || button.textContent;
+  }
+}
+
+function clearConnectMessages() {
+  const err = $("connect-error");
+  if (err) {
+    err.classList.add("hidden");
+    err.textContent = "";
+  }
+  const notice = $("connect-notice");
+  if (notice) {
+    notice.classList.add("hidden");
+    notice.textContent = "";
+  }
+}
+
+function showConnectError(message) {
+  const notice = $("connect-notice");
+  if (notice) {
+    notice.classList.add("hidden");
+    notice.textContent = "";
+  }
+  const err = $("connect-error");
+  if (err) {
+    err.textContent = String(message || "操作失败");
+    err.classList.remove("hidden");
+  }
+}
+
+function showConnectNotice(message) {
+  const err = $("connect-error");
+  if (err) {
+    err.classList.add("hidden");
+    err.textContent = "";
+  }
+  const notice = $("connect-notice");
+  if (notice) {
+    notice.textContent = String(message || "");
+    notice.classList.remove("hidden");
+  }
+}
+
+function applyModeUi() {
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    const active = btn.getAttribute("data-mode") === uiMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  $("cloud-form").classList.toggle("hidden", uiMode !== "cloud");
+  $("local-form").classList.toggle("hidden", uiMode !== "local");
+}
+
+function setMode(mode) {
+  uiMode = mode === "local" ? "local" : "cloud";
+  applyModeUi();
+  clearConnectMessages();
+}
+
+function prefillConnectForm() {
+  const cloudDefault =
+    settings.cloudUrl ||
+    (window.location.protocol === "https:" && !isLocalOrigin(window.location.hostname)
+      ? window.location.origin
+      : "");
+  const localDefault =
+    settings.localUrl ||
+    (window.location.protocol === "http:" || window.location.protocol === "https:"
+      ? window.location.origin
+      : "");
+  $("cloud-url").value = cloudDefault;
+  $("local-url").value = localDefault;
+  $("client-name").value = settings.clientName || "";
+}
+
+function showConnectView() {
+  $("main-view").classList.add("hidden");
+  $("connect-view").classList.remove("hidden");
+  const pill = $("conn-pill");
+  pill.disabled = true;
+  $("conn-label").textContent = "未连接";
+  $("conn-dot").className = "conn-dot tone-muted";
+  $("mode-badge").classList.add("hidden");
+  $("offline-banner").classList.add("hidden");
+  $("error-banner").classList.add("hidden");
+  showListView();
+  applyModeUi();
+}
+
+function renderHeader(state) {
+  const info = connectionInfo(state ? state.connection : "idle");
+  $("conn-label").textContent = info.label;
+  $("conn-dot").className = `conn-dot tone-${info.tone}`;
+  const pill = $("conn-pill");
+  pill.disabled = !core;
+  const badge = $("mode-badge");
+  if (state && core) {
+    badge.textContent = state.mode === "local" ? "本机" : "云端";
+    badge.classList.remove("hidden");
+  } else {
+    badge.classList.add("hidden");
+  }
+}
+
+function renderGlobalNotices(state) {
+  const offlineBanner = $("offline-banner");
+  const errorBanner = $("error-banner");
+  if (!state) {
+    offlineBanner.classList.add("hidden");
+    offlineBanner.innerHTML = "";
+    errorBanner.classList.add("hidden");
+    $("error-text").textContent = "";
+    return;
+  }
+  const pieces = [];
+  if (state.cached) pieces.push("当前显示本地缓存数据，等待同步最新状态。");
+  if (state.connection === "offline") pieces.push("连接不可用，当前无法发送消息或审批。");
+  else if (state.connection === "reconnecting") pieces.push("连接中断，正在自动重连…");
+  if (pieces.length > 0) {
+    const showRetry = state.connection === "offline";
+    offlineBanner.innerHTML = `<span>${escapeHtml(pieces.join(" "))}</span>${
+      showRetry
+        ? `<button type="button" class="btn subtle small" data-global-action="retry">重试</button>`
+        : ""
+    }`;
+    offlineBanner.classList.remove("hidden");
+  } else {
+    offlineBanner.classList.add("hidden");
+    offlineBanner.innerHTML = "";
+  }
+  if (state.lastError) {
+    $("error-text").textContent = `${state.lastError.message}${
+      state.lastError.code ? ` (${state.lastError.code})` : ""
+    }`;
+    errorBanner.classList.remove("hidden");
+  } else {
+    errorBanner.classList.add("hidden");
+    $("error-text").textContent = "";
+  }
+}
+
+function showListView() {
+  $("list-view").classList.remove("hidden");
+  $("chat-view").classList.add("hidden");
+}
+
+function showChatView() {
+  $("list-view").classList.add("hidden");
+  $("chat-view").classList.remove("hidden");
+}
+
+function scheduleRender() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  const raf =
+    typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame.bind(window)
+      : (cb) => setTimeout(cb, 16);
+  raf(() => {
+    renderScheduled = false;
+    render();
+  });
+}
+
+function render() {
+  if (!core) {
+    renderHeader(null);
+    return;
+  }
+  const mainView = $("main-view");
+  if (mainView.classList.contains("hidden")) {
+    mainView.classList.remove("hidden");
+    $("connect-view").classList.add("hidden");
+  }
+  const state = core.getState();
+  renderHeader(state);
+  renderGlobalNotices(state);
+  if (selectedSessionId) {
+    showChatView();
+    renderChat(state);
+  } else {
+    showListView();
+    renderList(state);
+  }
+  renderModal(state);
+}
+
+function renderList(state) {
+  const entries = buildHostList(state);
+  let activeEntry = entries.find((entry) => entry.host.hostId === activeHostId) || null;
+  if (!activeEntry && entries.length > 0) {
+    activeEntry = entries[0];
+    activeHostId = activeEntry.host.hostId;
+  } else if (entries.length === 0) {
+    activeHostId = null;
+  }
+
+  const tabsEl = $("host-tabs");
+  const prevScroll = tabsEl.scrollLeft;
+  if (entries.length === 0) {
+    tabsEl.innerHTML = `<span class="muted">暂无主机</span>`;
+  } else {
+    tabsEl.innerHTML = entries
+      .map((entry) => {
+        const host = entry.host;
+        const active = host.hostId === activeHostId;
+        return `<button type="button" class="host-tab${active ? " active" : ""}" data-host-id="${escapeHtml(
+          host.hostId,
+        )}" role="tab" aria-selected="${active}">
+          <span class="host-dot ${entry.online ? "online" : "offline"}"></span>
+          <span class="host-tab-name">${escapeHtml(host.name || host.hostId)}</span>
+          ${entry.pendingCount > 0 ? `<span class="badge danger">${escapeHtml(entry.pendingCount)}</span>` : ""}
+        </button>`;
+      })
+      .join("");
+  }
+  tabsEl.scrollLeft = prevScroll;
+
+  const canCreate = sessionActions(null, state.connection).canCreate && entries.length > 0;
+  $("new-session-btn").disabled = !canCreate;
+
+  const syncNotice = $("sync-notice");
+  if (activeEntry && !activeEntry.online) {
+    syncNotice.textContent = "主机离线，以下为缓存会话，无法发送消息或审批。";
+    syncNotice.classList.remove("hidden");
+  } else if (entries.length > 0 && state.connection !== "online") {
+    syncNotice.textContent = connectionInfo(state.connection).hint;
+    syncNotice.classList.remove("hidden");
+  } else {
+    syncNotice.classList.add("hidden");
+    syncNotice.textContent = "";
+  }
+
+  const listEl = $("session-list");
+  if (!activeEntry) {
+    listEl.innerHTML = `<div class="empty">尚未注册主机。请确认 Host Agent 已启动并完成配对/注册。</div>`;
+    return;
+  }
+  if (activeEntry.sessions.length === 0) {
+    listEl.innerHTML = `<div class="empty">该主机暂无会话，点击“新建会话”开始。</div>`;
+    return;
+  }
+  listEl.innerHTML = activeEntry.sessions
+    .map((session) => {
+      const fromMap = pendingApprovalsForSession(state, session.sessionId).length;
+      const fromSession = Array.isArray(session.pendingApprovals) ? session.pendingApprovals.length : 0;
+      return sessionCardHtml(session, {
+        pendingCount: Math.max(fromMap, fromSession),
+        selected: false,
+      });
+    })
+    .join("");
+}
+
+function currentActions() {
+  if (!core || !selectedSessionId) return null;
+  const state = core.getState();
+  const session = state.sessions[selectedSessionId];
+  if (!session) return null;
+  const host = state.hosts[session.hostId] ?? null;
+  const hostOnline = !host || host.status === "online";
+  const base = sessionActions(session, state.connection);
+  return {
+    state,
+    session,
+    host,
+    hostOnline,
+    canSend: base.canSend && hostOnline,
+    canStop: base.canStop && hostOnline,
+    canResume: base.canResume && hostOnline,
+    canCreate: base.canCreate,
+  };
+}
+
+function updateComposer() {
+  const input = $("composer-input");
+  const sendBtn = $("send-btn");
+  const hint = $("composer-hint");
+  const count = $("composer-count");
+  if (!input || !sendBtn || !hint || !count) return;
+  const actions = currentActions();
+  const text = input.value;
+  count.textContent = `${text.length}/20000`;
+  if (!actions) {
+    input.disabled = true;
+    sendBtn.disabled = true;
+    hint.textContent = "";
+    return;
+  }
+  input.disabled = false;
+  const over = text.length > 20000;
+  sendBtn.disabled =
+    !actions.canSend || over || text.trim().length === 0 || sendInFlight || sessionActionBusy;
+  let hintText = "";
+  if (!actions.hostOnline) {
+    hintText = "主机离线，无法发送";
+  } else if (actions.state.connection !== "online") {
+    hintText = connectionInfo(actions.state.connection).hint;
+  } else if (!actions.canSend) {
+    if (actions.session.status === "done" || actions.session.status === "failed") {
+      hintText = "会话已结束，可先恢复会话";
+    } else if (actions.session.blockedReason) {
+      hintText = blockedReasonLabel(actions.session.blockedReason);
+    } else if (actions.session.archivedAt) {
+      hintText = "会话已归档";
+    } else {
+      hintText = "当前不可发送";
+    }
+  } else if (over) {
+    hintText = "输入超出 20000 字符上限";
+  } else {
+    const pendingCount = Object.values(actions.state.pending ?? {}).filter(
+      (p) => p.sessionId === actions.session.sessionId,
+    ).length;
+    if (pendingCount > 0) hintText = `有 ${pendingCount} 条指令等待确认`;
+  }
+  hint.textContent = hintText;
+}
+
+function renderChat(state) {
+  const session = state.sessions[selectedSessionId];
+  if (!session) {
+    selectedSessionId = null;
+    showListView();
+    renderList(state);
+    return;
+  }
+  const data = state.sessionData[session.sessionId] ?? null;
+  const actions = currentActions();
+  const host = state.hosts[session.hostId] ?? null;
+  const hostName = host?.name || session.hostId || "未知主机";
+  const hostOnline = !host || host.status === "online";
+  const status = session.status ?? "unknown";
+
+  $("chat-title").textContent = session.title || "未命名会话";
+  $("chat-meta").innerHTML = `
+    <span class="tag status-${escapeHtml(status)}">${escapeHtml(statusLabel(status))}</span>
+    <span class="tag">${escapeHtml(adapterLabel(session))}</span>
+    <span class="tag">${escapeHtml(hostName)}${hostOnline ? "" : " · 离线"}</span>
+    ${
+      session.projectPath
+        ? `<span title="${escapeHtml(session.projectPath)}">${escapeHtml(shortPath(session.projectPath, 30))}</span>`
+        : ""
+    }
+    ${session.model ? `<span>${escapeHtml(session.model)}</span>` : ""}
+  `;
+  $("resume-btn").disabled = !(actions && actions.canResume);
+  $("stop-btn").disabled = !(actions && actions.canStop);
+
+  const alerts = [];
+  if (session.dangerMode) {
+    alerts.push({ tone: "danger", text: "危险模式：当前会话可执行高影响操作，请仔细核对每次审批。" });
+  }
+  if (session.blockedReason) {
+    alerts.push({ tone: "danger", text: `适配器受限：${blockedReasonLabel(session.blockedReason)}` });
+  }
+  if (session.gapAfterSnapshot) {
+    alerts.push({ tone: "warn", text: "历史事件不完整（快照后存在缺失事件），早期消息可能未显示。" });
+  }
+  if (!hostOnline) {
+    alerts.push({ tone: "warn", text: "主机离线，当前显示缓存内容，无法发送消息或审批。" });
+  }
+  if (state.connection === "reconnecting") {
+    alerts.push({ tone: "warn", text: "连接中断，正在自动重连；恢复后将按 lastSeq 补拉缺失事件。" });
+  } else if (state.connection === "offline") {
+    alerts.push({ tone: "danger", text: "连接不可用，请点击右上角连接状态手动重试。" });
+  } else if (state.connection === "connecting") {
+    alerts.push({ tone: "info", text: "正在连接网关…" });
+  }
+  const terminal = status === "done" || status === "failed";
+  if (terminal) {
+    const ended = data?.ended;
+    const reasonText = ended?.reason
+      ? `（${ended.reason}${typeof ended.exitCode === "number" ? `，exit ${ended.exitCode}` : ""}）`
+      : "";
+    alerts.push({
+      tone: status === "failed" ? "danger" : "info",
+      text: `会话已结束${reasonText}${actions?.canResume ? "，可点击“恢复”继续。" : ""}`,
+    });
+  }
+  const pendingCmds = Object.values(state.pending ?? {}).filter(
+    (p) => p.sessionId === session.sessionId,
+  ).length;
+  if (pendingCmds > 0) {
+    alerts.push({ tone: "info", text: `有 ${pendingCmds} 条指令等待主机确认。` });
+  }
+  if (Array.isArray(data?.rejectedMessages) && data.rejectedMessages.length > 0) {
+    const last = data.rejectedMessages[data.rejectedMessages.length - 1];
+    alerts.push({ tone: "warn", text: `最近有消息被拒绝：${last.reason ?? "未知原因"}` });
+  }
+  const activeStatus = ["starting", "running", "waiting_approval", "waiting_input"].includes(status);
+  if (state.push === "none" && activeStatus) {
+    alerts.push({ tone: "info", text: "未启用后台推送，请保持页面在前台以及时收到审批提醒。" });
+  }
+  $("chat-alerts").innerHTML = alerts
+    .map((alert) => `<div class="alert ${escapeHtml(alert.tone)}">${escapeHtml(alert.text)}</div>`)
+    .join("");
+
+  const now = Date.now();
+  const pendingApprovals = pendingApprovalsForSession(state, session.sessionId);
+  const approvalsEl = $("approvals-section");
+  if (pendingApprovals.length === 0) {
+    approvalsEl.innerHTML = "";
+  } else {
+    approvalsEl.innerHTML =
+      `<div class="section-head"><h3>待审批（${pendingApprovals.length}）</h3><span class="muted">按风险与时间排序</span></div>` +
+      pendingApprovals.map((approval) => approvalCardHtml(approval, now)).join("");
+  }
+
+  const messages = data?.messages ?? [];
+  const messagesEl = $("messages");
+  const sameSession = lastRenderedSessionId === session.sessionId;
+  const nearBottom =
+    pendingScrollToBottom ||
+    !sameSession ||
+    messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight <= 120;
+  messagesEl.innerHTML =
+    messages.length === 0
+      ? `<div class="empty chat-empty">暂无消息，发送第一条消息开始会话。</div>`
+      : messages.map((message) => messageHtml(message)).join("");
+  if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+  lastRenderedSessionId = session.sessionId;
+  lastMessageCount = messages.length;
+  pendingScrollToBottom = false;
+
+  const extras = [];
+  const diffFiles = Array.isArray(data?.diff?.files) ? data.diff.files : [];
+  if (diffFiles.length > 0) {
+    const items = diffFiles
+      .slice(0, 8)
+      .map((file) => {
+        const adds = typeof file.additions === "number" ? ` +${file.additions}` : "";
+        const dels = typeof file.deletions === "number" ? ` -${file.deletions}` : "";
+        return `<li>${escapeHtml(file.path ?? "")}${escapeHtml(adds + dels)}${
+          file.summary ? ` · ${escapeHtml(file.summary)}` : ""
+        }</li>`;
+      })
+      .join("");
+    extras.push(
+      `<details class="extras-card"><summary>变更文件（${diffFiles.length}）${
+        data.diff.summary ? ` · ${escapeHtml(data.diff.summary)}` : ""
+      }</summary><ul>${items}${
+        diffFiles.length > 8 ? `<li>…其余 ${diffFiles.length - 8} 个</li>` : ""
+      }</ul></details>`,
+    );
+  }
+  const subagents = Array.isArray(data?.subagents) ? data.subagents : [];
+  if (subagents.length > 0) {
+    const names = subagents
+      .slice(-5)
+      .map((item) => `<li>${escapeHtml(item.title || item.childSessionId || "子代理")}</li>`)
+      .join("");
+    extras.push(
+      `<details class="extras-card"><summary>子代理（${subagents.length}）</summary><ul>${names}</ul></details>`,
+    );
+  }
+  $("session-extras").innerHTML = extras.join("");
+
+  updateComposer();
+}
+
+function updateCountdowns() {
+  if (!core) return;
+  const now = Date.now();
+  document.querySelectorAll("[data-expires-at]").forEach((el) => {
+    const exp = Number(el.getAttribute("data-expires-at"));
+    if (Number.isFinite(exp)) el.textContent = formatCountdown(exp, now);
+  });
+  const state = core.getState();
+  let needRender = false;
+  for (const approval of Object.values(state.approvals ?? {})) {
+    if (
+      approval &&
+      approval.status === "pending" &&
+      approval.expiresAt <= now &&
+      !expiredSeen.has(approval.approvalId)
+    ) {
+      expiredSeen.add(approval.approvalId);
+      needRender = true;
+    }
+  }
+  if (needRender && !document.hidden) scheduleRender();
+  if (activeModal && activeModal.type === "high-risk") {
+    const approval = state.approvals?.[activeModal.approvalId];
+    if (!approval || approval.status !== "pending" || isApprovalExpired(approval, now)) {
+      renderModal(state);
+    }
+  }
+}
+
+function openSession(sessionId) {
+  if (!sessionId || !core) return;
+  const state = core.getState();
+  if (!state.sessions[sessionId]) {
+    showToast("会话不存在或尚未同步");
+    return;
+  }
+  selectedSessionId = sessionId;
+  lastRenderedSessionId = null;
+  lastMessageCount = -1;
+  pendingScrollToBottom = true;
+  closeModal();
+  const input = $("composer-input");
+  if (input) {
+    input.value = "";
+    autoGrow(input);
+  }
+  showChatView();
+  updateComposer();
+  scheduleRender();
+}
+
+function onBack() {
+  selectedSessionId = null;
+  closeModal();
+  showListView();
+  scheduleRender();
+}
+
+async function handleSessionAction(action) {
+  if (!core || !selectedSessionId || sessionActionBusy) return;
+  const state = core.getState();
+  const session = state.sessions[selectedSessionId];
+  if (!session) return;
+  const host = state.hosts[session.hostId] ?? null;
+  const hostOnline = !host || host.status === "online";
+  const actions = sessionActions(session, state.connection);
+  const allowed =
+    action === "stop" ? actions.canStop && hostOnline : actions.canResume && hostOnline;
+  if (!allowed) {
+    showToast("当前状态不可操作");
+    return;
+  }
+  sessionActionBusy = true;
+  $("stop-btn").disabled = true;
+  $("resume-btn").disabled = true;
+  try {
+    if (action === "stop") await core.stop(session.sessionId);
+    else await core.resumeSession(session.sessionId);
+    showToast(action === "stop" ? "已请求停止会话" : "已请求恢复会话");
+  } catch (err) {
+    showToast(err?.message || "操作失败");
+  } finally {
+    sessionActionBusy = false;
+    updateComposer();
+    scheduleRender();
+  }
+}
+
+async function onComposerSubmit(event) {
+  event.preventDefault();
+  if (sendInFlight || !core) return;
+  const input = $("composer-input");
+  const actions = currentActions();
+  if (!actions || !input) return;
+  const text = input.value;
+  if (!text.trim()) return;
+  if (text.length > 20000) {
+    showToast("输入超出 20000 字符上限");
+    return;
+  }
+  if (!actions.canSend) {
+    showToast("当前状态不可发送");
+    return;
+  }
+  const sessionId = actions.session.sessionId;
+  const saved = text;
+  sendInFlight = true;
+  input.value = "";
+  autoGrow(input);
+  updateComposer();
+  try {
+    await core.sendMessage({ sessionId, text: saved });
+  } catch (err) {
+    showToast(err?.message || "发送失败");
+    if (core && selectedSessionId === sessionId && !input.value) {
+      input.value = saved;
+      autoGrow(input);
+    }
+  } finally {
+    sendInFlight = false;
+    updateComposer();
+    scheduleRender();
+  }
+}
+
+function stopHold() {
+  if (holdCleanup) {
+    const cleanup = holdCleanup;
+    holdCleanup = null;
+    try {
+      cleanup();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function closeModal() {
+  stopHold();
+  activeModal = null;
+  const root = $("modal-root");
+  if (root) {
+    root.innerHTML = "";
+    root.dataset.modalKey = "";
+  }
+}
+
+function setModal(modal) {
+  stopHold();
+  activeModal = modal;
+  const root = $("modal-root");
+  root.dataset.modalKey = "";
+  root.innerHTML = "";
+  renderModal(core ? core.getState() : null);
+}
+
+function renderModal(state) {
+  const root = $("modal-root");
+  if (!root) return;
+  if (!activeModal) {
+    if (root.innerHTML) root.innerHTML = "";
+    root.dataset.modalKey = "";
+    stopHold();
+    return;
+  }
+  if (activeModal.type === "high-risk") {
+    if (!state) {
+      closeModal();
+      return;
+    }
+    const approval = state.approvals?.[activeModal.approvalId];
+    if (!approval) {
+      closeModal();
+      showToast("审批不存在或已处理");
+      return;
+    }
+    if (approval.status !== "pending") {
+      const label = approvalStatusLabel(approval.status);
+      closeModal();
+      showToast(`审批已处理：${label}`);
+      return;
+    }
+    if (isApprovalExpired(approval, Date.now())) {
+      closeModal();
+      showToast("审批已过期");
+      return;
+    }
+    if (approval.revision !== activeModal.revision) {
+      activeModal.revision = approval.revision;
+      stopHold();
+      root.dataset.modalKey = `high-risk:${approval.approvalId}:${approval.revision}`;
+      root.innerHTML = highRiskModalHtml(approval, Date.now());
+      bindHoldButton(approval);
+      showToast("审批内容已更新，请重新核对并长按确认", 3200);
+      return;
+    }
+    const key = `high-risk:${approval.approvalId}:${approval.revision}`;
+    if (root.dataset.modalKey !== key) {
+      stopHold();
+      root.dataset.modalKey = key;
+      root.innerHTML = highRiskModalHtml(approval, Date.now());
+      bindHoldButton(approval);
+    }
+    return;
+  }
+  if (activeModal.type === "new-session") {
+    if (root.dataset.modalKey === "new-session") return;
+    root.dataset.modalKey = "new-session";
+    root.innerHTML = newSessionModalHtml(state);
+    updateNewSessionAdapterUi();
+    return;
+  }
+  if (activeModal.type === "connection") {
+    if (!state) {
+      closeModal();
+      return;
+    }
+    const key = [
+      "connection",
+      state.connection,
+      state.resyncInFlight ? 1 : 0,
+      state.cached ? 1 : 0,
+      Object.keys(state.pending ?? {}).length,
+      state.lastError?.at ?? 0,
+      state.push,
+      Object.keys(state.hosts ?? {}).length,
+      state.mode,
+    ].join("|");
+    if (root.dataset.modalKey !== key) {
+      root.dataset.modalKey = key;
+      root.innerHTML = connectionModalHtml(state);
+    }
+    return;
+  }
+  closeModal();
+}
+
+function connectionModalHtml(state) {
+  const info = connectionInfo(state.connection);
+  const modeLabel = state.mode === "local" ? "本机 Host" : "云端网关";
+  const pendingCount = Object.keys(state.pending ?? {}).length;
+  const pushLabel =
+    state.push === "webpush" ? "Web Push 已启用" : "不支持后台推送（需保持页面在前台）";
+  const expiresHtml = state.me?.tokenExpiresAt
+    ? `${escapeHtml(formatTime(state.me.tokenExpiresAt))}（<span data-expires-at="${escapeHtml(
+        state.me.tokenExpiresAt,
+      )}">${escapeHtml(formatCountdown(state.me.tokenExpiresAt, Date.now()))}</span>）`
+    : "";
+  const syncLabel = state.resyncInFlight
+    ? "补拉中…"
+    : state.cached
+      ? "缓存显示中"
+      : state.connection === "online"
+        ? "实时"
+        : "未同步";
+  return `<div class="modal-backdrop" data-modal="connection">
+    <div class="modal-card" role="dialog" aria-label="连接状态">
+      <div class="modal-head">
+        <h3>连接状态</h3>
+        <button type="button" class="btn subtle small" data-action="close-modal">关闭</button>
+      </div>
+      <dl class="info-list">
+        <div><dt>状态</dt><dd><span class="tag">${escapeHtml(info.label)}</span> ${escapeHtml(
+          info.hint,
+        )}</dd></div>
+        <div><dt>模式</dt><dd>${escapeHtml(modeLabel)}</dd></div>
+        <div><dt>地址</dt><dd>${escapeHtml(state.baseUrl)}</dd></div>
+        <div><dt>主机数</dt><dd>${escapeHtml(Object.keys(state.hosts ?? {}).length)}</dd></div>
+        <div><dt>推送</dt><dd>${escapeHtml(pushLabel)}</dd></div>
+        <div><dt>同步</dt><dd>${escapeHtml(syncLabel)}</dd></div>
+        ${pendingCount > 0 ? `<div><dt>待确认指令</dt><dd>${pendingCount}</dd></div>` : ""}
+        ${expiresHtml ? `<div><dt>配对有效期</dt><dd>${expiresHtml}</dd></div>` : ""}
+        ${
+          state.lastError
+            ? `<div><dt>最近错误</dt><dd class="danger-text">${escapeHtml(
+                state.lastError.message,
+              )}</dd></div>`
+            : ""
+        }
+      </dl>
+      <div class="modal-actions-grid">
+        <button type="button" class="btn primary" data-action="conn-reconnect">立即重连</button>
+        <button type="button" class="btn subtle" data-action="conn-resync"${
+          state.connection !== "online" ? " disabled" : ""
+        }>立即同步</button>
+        <button type="button" class="btn danger-outline" data-action="conn-logout">${
+          state.mode === "cloud" ? "解除配对并退出" : "断开连接"
+        }</button>
+      </div>
+      <p class="hint muted">${
+        state.mode === "cloud"
+          ? "令牌仅在本设备加密保存（WebCrypto + IndexedDB），退出会清除配对凭据；应用在后台超过 5 分钟会自动锁定并清除配对。"
+          : "本机模式不保存令牌；请勿将本机 HTTP 端口暴露到不可信网络。"
+      }</p>
+    </div>
+  </div>`;
+}
+
+function adapterChoices(state) {
+  const choices = new Map();
+  if (Array.isArray(localProbes)) {
+    for (const adapter of localProbes) {
+      if (adapter && typeof adapter.id === "string" && adapter.id) {
+        choices.set(adapter.id, { id: adapter.id, label: adapter.displayName || adapter.id });
+      }
+    }
+  }
+  for (const session of Object.values(state?.sessions ?? {})) {
+    if (session && typeof session.agent === "string" && session.agent && !choices.has(session.agent)) {
+      choices.set(session.agent, { id: session.agent, label: session.agent });
+    }
+  }
+  return [...choices.values()];
+}
+
+function newSessionModalHtml(state) {
+  const hosts = buildHostList(state);
+  const selectedHostId =
+    modalDraft.hostId || activeHostId || (hosts[0]?.host.hostId ?? "");
+  modalDraft.hostId = selectedHostId;
+  const options = hosts
+    .map((entry) => {
+      const host = entry.host;
+      const id = host.hostId;
+      return `<option value="${escapeHtml(id)}"${id === selectedHostId ? " selected" : ""}>${escapeHtml(
+        host.name || id,
+      )}${entry.online ? "" : "（离线）"}</option>`;
+    })
+    .join("");
+  return `<div class="modal-backdrop" data-modal="new-session">
+    <div class="modal-card" role="dialog" aria-label="新建会话">
+      <div class="modal-head">
+        <h3>新建会话</h3>
+        <button type="button" class="btn subtle small" data-action="close-modal">关闭</button>
+      </div>
+      <form id="new-session-form" class="form" novalidate>
+        <label for="new-host">主机</label>
+        <select id="new-host" name="hostId">${options || `<option value="">暂无主机</option>`}</select>
+        <label for="new-agent">Agent 适配器</label>
+        <input id="new-agent" name="agent" list="agent-options" autocomplete="off" placeholder="选择或输入适配器 ID" value="${escapeHtml(
+          modalDraft.agent,
+        )}" />
+        <datalist id="agent-options"></datalist>
+        <div id="new-adapter-caps" class="chips"></div>
+        <p class="hint muted" id="new-adapter-hint"></p>
+        <label for="new-project">项目路径</label>
+        <input id="new-project" name="projectPath" placeholder="/path/to/project" value="${escapeHtml(
+          modalDraft.projectPath,
+        )}" />
+        <label for="new-title">标题（可选）</label>
+        <input id="new-title" name="title" maxlength="100" value="${escapeHtml(
+          modalDraft.title,
+        )}" />
+        <label for="new-prompt">首条消息（可选）</label>
+        <textarea id="new-prompt" name="initialPrompt" rows="2" maxlength="20000">${escapeHtml(
+          modalDraft.initialPrompt,
+        )}</textarea>
+        <button type="submit" id="new-session-submit" class="btn primary block">创建</button>
+      </form>
+    </div>
+  </div>`;
+}
+
+function updateNewSessionAdapterUi() {
+  const state = core ? core.getState() : null;
+  const dl = $("agent-options");
+  if (!dl) return;
+  const choices = adapterChoices(state);
+  dl.innerHTML = choices
+    .map((choice) => `<option value="${escapeHtml(choice.id)}">${escapeHtml(choice.label)}</option>`)
+    .join("");
+  const hostSel = $("new-host");
+  if (hostSel && modalDraft.hostId && hostSel.value !== modalDraft.hostId) {
+    hostSel.value = modalDraft.hostId;
+  }
+  const capsEl = $("new-adapter-caps");
+  const hintEl = $("new-adapter-hint");
+  if (!capsEl || !hintEl) return;
+  const agentValue = ($("new-agent")?.value || "").trim();
+  if (!agentValue) {
+    capsEl.innerHTML = "";
+    hintEl.textContent =
+      Array.isArray(localProbes) && localProbes.length > 0
+        ? "适配器列表来自主机探测；选择后会显示该适配器声明的能力。"
+        : "可从已有会话使用的适配器中选择，或手动输入适配器 ID。";
+    return;
+  }
+  const probe = Array.isArray(localProbes)
+    ? localProbes.find((item) => item && item.id === agentValue)
+    : null;
+  if (probe && probe.capabilities) {
+    capsEl.innerHTML =
+      capabilityEntriesFromCaps(probe.capabilities)
+        .map(
+          (entry) =>
+            `<span class="chip${entry.enabled ? "" : " off"}">${escapeHtml(entry.label)}</span>`,
+        )
+        .join("") +
+      (probe.displayName
+        ? `<span class="chip muted">${escapeHtml(probe.displayName)}</span>`
+        : "");
+    hintEl.textContent = "能力信息来自本机 Host 适配器探测。";
+    return;
+  }
+  const sessionWithAgent = state
+    ? Object.values(state.sessions ?? {}).find((session) => session && session.agent === agentValue)
+    : null;
+  if (sessionWithAgent) {
+    capsEl.innerHTML = capabilityEntries(sessionWithAgent)
+      .map(
+        (entry) =>
+          `<span class="chip${entry.enabled ? "" : " off"}">${escapeHtml(entry.label)}</span>`,
+      )
+      .join("");
+    hintEl.textContent = "能力信息来自已有会话的适配器声明。";
+    return;
+  }
+  capsEl.innerHTML = "";
+  hintEl.textContent = "未找到该适配器的能力信息；请确认适配器 ID 正确。";
+}
+
+function openNewSessionModal() {
+  if (!core) return;
+  const state = core.getState();
+  const actions = sessionActions(null, state.connection);
+  if (!actions.canCreate) {
+    showToast("连接不可用，暂不能新建会话");
+    return;
+  }
+  const hosts = buildHostList(state);
+  if (hosts.length === 0) {
+    showToast("尚未注册主机");
+    return;
+  }
+  modalDraft = {
+    hostId: activeHostId || hosts[0].host.hostId,
+    agent: "",
+    projectPath: "",
+    title: "",
+    initialPrompt: "",
+  };
+  setModal({ type: "new-session" });
+}
+
+async function submitNewSession() {
+  if (!core) return;
+  const state = core.getState();
+  if (state.connection !== "online") {
+    showToast("连接不可用，暂不能新建会话");
+    return;
+  }
+  const hostId = $("new-host")?.value || "";
+  const agent = ($("new-agent")?.value || "").trim();
+  const projectPath = ($("new-project")?.value || "").trim();
+  const title = ($("new-title")?.value || "").trim();
+  const initialPrompt = ($("new-prompt")?.value || "").trim();
+  if (!hostId) {
+    showToast("请选择目标主机");
+    return;
+  }
+  if (!agent) {
+    showToast("请填写或选择 Agent 适配器");
+    $("new-agent")?.focus();
+    return;
+  }
+  if (!projectPath) {
+    showToast("请填写项目路径");
+    $("new-project")?.focus();
+    return;
+  }
+  const submitBtn = $("new-session-submit");
+  if (submitBtn) {
+    if (submitBtn.disabled) return;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "创建中…";
+  }
+  try {
+    const ack = await core.newSession({
+      hostId,
+      agent,
+      projectPath,
+      ...(title ? { title } : {}),
+      ...(initialPrompt ? { initialPrompt } : {}),
+    });
+    activeHostId = hostId;
+    closeModal();
+    showToast("已请求新建会话");
+    const result = ack && typeof ack.result === "object" && ack.result ? ack.result : null;
+    const newSessionId =
+      result && typeof result.sessionId === "string" ? result.sessionId : null;
+    if (newSessionId && core.getState().sessions[newSessionId]) {
+      openSession(newSessionId);
+    } else {
+      selectedSessionId = null;
+      showListView();
+      scheduleRender();
+    }
+  } catch (err) {
+    showToast(err?.message || "新建会话失败");
+    const btn = $("new-session-submit");
+    if (btn && document.body.contains(btn)) {
+      btn.disabled = false;
+      btn.textContent = "创建";
+    }
+  }
+}
+
+function openHighRiskModal(approvalId) {
+  if (!core) return;
+  const state = core.getState();
+  const approval = state.approvals?.[approvalId];
+  if (!approval) {
+    showToast("审批不存在或已处理");
+    scheduleRender();
+    return;
+  }
+  if (approval.status !== "pending") {
+    showToast(`审批已处理：${approvalStatusLabel(approval.status)}`);
+    scheduleRender();
+    return;
+  }
+  if (isApprovalExpired(approval, Date.now())) {
+    showToast("审批已过期");
+    scheduleRender();
+    return;
+  }
+  if (approval.risk !== "high") {
+    void handleApprovalAction("approve", approvalId, approval.revision);
+    return;
+  }
+  setModal({ type: "high-risk", approvalId, revision: approval.revision });
+}
+
+async function handleApprovalAction(action, approvalId, uiRevision) {
+  if (!core) return;
+  const state = core.getState();
+  if (state.connection !== "online") {
+    showToast("连接不可用，暂时无法审批");
+    return;
+  }
+  const approval = state.approvals?.[approvalId];
+  if (!approval) {
+    showToast("审批不存在或已处理");
+    scheduleRender();
+    return;
+  }
+  if (approval.status !== "pending") {
+    showToast(`审批已处理：${approvalStatusLabel(approval.status)}`);
+    scheduleRender();
+    return;
+  }
+  if (isApprovalExpired(approval, Date.now())) {
+    showToast("审批已过期");
+    scheduleRender();
+    return;
+  }
+  if (uiRevision && Number(uiRevision) !== approval.revision) {
+    showToast("审批内容已更新，请核对最新内容");
+    scheduleRender();
+    return;
+  }
+  const session = state.sessions?.[approval.sessionId];
+  const host = session ? state.hosts?.[session.hostId] : null;
+  if (host && host.status !== "online") {
+    showToast("主机离线，暂时无法审批");
+    return;
+  }
+  if (action === "always_allow") {
+    if (!core.canAlwaysAllow(approvalId)) {
+      showToast(approval.risk === "high" ? "高危命令不可总是允许" : "当前不可总是允许");
+      return;
+    }
+  } else if (!core.canApprove(approvalId)) {
+    showToast("当前不可审批");
+    return;
+  }
+  const key = `${approvalId}:${action}`;
+  if (approvalBusy.has(key)) return;
+  approvalBusy.add(key);
+  try {
+    if (action === "approve") await core.approve(approvalId);
+    else if (action === "reject") await core.reject(approvalId);
+    else if (action === "always_allow") await core.alwaysAllow(approvalId);
+    showToast(action === "approve" ? "已批准" : action === "reject" ? "已拒绝" : "已允许并记住");
+  } catch (err) {
+    showToast(err?.message || "审批操作失败");
+  } finally {
+    approvalBusy.delete(key);
+    scheduleRender();
+  }
+}
+
+function bindHoldButton(approval) {
+  stopHold();
+  const btn = $("hold-approve-btn");
+  if (!btn) return;
+  const machine = createLongPressMachine({ durationMs: 1500 });
+  let raf = null;
+  let completed = false;
+  const labelEl = btn.querySelector(".hold-label");
+  const setProgress = (progress) => {
+    btn.style.setProperty("--hold-progress", String(progress));
+  };
+  const stopRaf = () => {
+    if (raf !== null) {
+      cancelAnimationFrame(raf);
+      raf = null;
+    }
+  };
+  const resetUi = () => {
+    stopRaf();
+    setProgress(0);
+    btn.classList.remove("holding");
+    if (labelEl) labelEl.textContent = "按住 1.5 秒批准";
+  };
+  const cancel = () => {
+    machine.cancel();
+    resetUi();
+  };
+  const tick = (timestamp) => {
+    if (completed || !machine.active) {
+      resetUi();
+      return;
+    }
+    const result = machine.update(timestamp);
+    setProgress(result.progress);
+    if (result.completed) {
+      completed = true;
+      stopRaf();
+      const state = core ? core.getState() : null;
+      const current = state?.approvals?.[approval.approvalId];
+      if (!current || current.status !== "pending") {
+        resetUi();
+        renderModal(state);
+        return;
+      }
+      if (current.revision !== approval.revision) {
+        resetUi();
+        activeModal = { type: "high-risk", approvalId: approval.approvalId, revision: current.revision };
+        renderModal(state);
+        showToast("审批内容已更新，请重新确认", 3200);
+        return;
+      }
+      void completeHighRisk(approval.approvalId, approval.revision);
+      return;
+    }
+    raf = requestAnimationFrame(tick);
+  };
+  const start = (event) => {
+    if (event && typeof event.button === "number" && event.button !== 0) return;
+    if (activeModal?.type !== "high-risk" || completed) return;
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    const state = core ? core.getState() : null;
+    const current = state?.approvals?.[approval.approvalId];
+    if (!current || current.status !== "pending") {
+      closeModal();
+      showToast("审批已处理或不存在");
+      scheduleRender();
+      return;
+    }
+    if (isApprovalExpired(current, Date.now())) {
+      closeModal();
+      showToast("审批已过期");
+      scheduleRender();
+      return;
+    }
+    if (current.revision !== approval.revision) {
+      activeModal = { type: "high-risk", approvalId: approval.approvalId, revision: current.revision };
+      renderModal(state);
+      showToast("审批内容已更新，请重新确认", 3200);
+      return;
+    }
+    if (state?.connection !== "online") {
+      showToast("连接不可用，暂时无法审批");
+      return;
+    }
+    const session = state.sessions?.[current.sessionId];
+    const host = session ? state.hosts?.[session.hostId] : null;
+    if (host && host.status !== "online") {
+      showToast("主机离线，暂时无法审批");
+      return;
+    }
+    completed = false;
+    btn.classList.add("holding");
+    if (labelEl) labelEl.textContent = "继续按住以批准…";
+    machine.start(performance.now());
+    setProgress(0);
+    try {
+      if (typeof btn.setPointerCapture === "function" && event?.pointerId !== undefined) {
+        btn.setPointerCapture(event.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    stopRaf();
+    raf = requestAnimationFrame(tick);
+  };
+  const end = () => {
+    if (!completed) cancel();
+  };
+  btn.addEventListener("pointerdown", start);
+  btn.addEventListener("pointerup", end);
+  btn.addEventListener("pointercancel", end);
+  btn.addEventListener("pointerleave", end);
+  btn.addEventListener("lostpointercapture", end);
+  btn.addEventListener("contextmenu", (event) => event.preventDefault());
+  btn.addEventListener("keydown", (event) => {
+    if (event.key !== " " && event.key !== "Enter") return;
+    event.preventDefault();
+    if (event.repeat) return;
+    start(event);
+  });
+  btn.addEventListener("keyup", (event) => {
+    if (event.key !== " " && event.key !== "Enter") return;
+    event.preventDefault();
+    end();
+  });
+  btn.addEventListener("blur", () => {
+    if (!completed) cancel();
+  });
+  holdCleanup = cancel;
+}
+
+async function completeHighRisk(approvalId, modalRevision) {
+  stopHold();
+  if (!core) return;
+  const state = core.getState();
+  const approval = state.approvals?.[approvalId];
+  if (!approval || approval.status !== "pending") {
+    closeModal();
+    showToast("审批已处理或不存在");
+    scheduleRender();
+    return;
+  }
+  if (approval.revision !== modalRevision) {
+    activeModal = { type: "high-risk", approvalId, revision: approval.revision };
+    const root = $("modal-root");
+    if (root) root.dataset.modalKey = "";
+    renderModal(state);
+    showToast("审批内容已更新，请重新确认", 3200);
+    return;
+  }
+  if (isApprovalExpired(approval, Date.now())) {
+    closeModal();
+    showToast("审批已过期");
+    scheduleRender();
+    return;
+  }
+  if (state.connection !== "online") {
+    showToast("连接不可用，暂时无法审批");
+    return;
+  }
+  const session = state.sessions?.[approval.sessionId];
+  const host = session ? state.hosts?.[session.hostId] : null;
+  if (host && host.status !== "online") {
+    showToast("主机离线，暂时无法审批");
+    return;
+  }
+  closeModal();
+  try {
+    await core.approve(approvalId);
+    showToast("已批准高危操作");
+  } catch (err) {
+    showToast(err?.message || "审批操作失败");
+  }
+  scheduleRender();
+}
+
+async function doManualResync() {
+  if (!core) return;
+  const target = core;
+  closeModal();
+  try {
+    await target.resync();
+    showToast("已同步最新事件");
+  } catch (err) {
+    showToast(err?.message || "同步失败");
+  }
+  scheduleRender();
+}
+
+function onDocumentClick(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  const actionEl = target.closest("[data-action]");
+  if (actionEl) {
+    const action = actionEl.getAttribute("data-action") || "";
+    const approvalId = actionEl.getAttribute("data-approval-id");
+    const revision = Number(actionEl.getAttribute("data-revision") || 0);
+    if (action === "approve" || action === "reject" || action === "always_allow") {
+      event.preventDefault();
+      if (approvalId) void handleApprovalAction(action, approvalId, revision);
+      return;
+    }
+    if (action === "open-high-risk") {
+      event.preventDefault();
+      if (approvalId) openHighRiskModal(approvalId);
+      return;
+    }
+    if (action === "close-modal") {
+      event.preventDefault();
+      closeModal();
+      return;
+    }
+    if (action === "conn-reconnect") {
+      event.preventDefault();
+      closeModal();
+      if (core) {
+        core.reconnect();
+        showToast("正在重连…");
+      }
+      return;
+    }
+    if (action === "conn-resync") {
+      event.preventDefault();
+      void doManualResync();
+      return;
+    }
+    if (action === "conn-logout") {
+      event.preventDefault();
+      void logout("已断开连接。");
+      return;
+    }
+  }
+  const globalEl = target.closest("[data-global-action]");
+  if (globalEl) {
+    const action = globalEl.getAttribute("data-global-action");
+    if (action === "retry") {
+      event.preventDefault();
+      if (core) {
+        core.reconnect();
+        showToast("正在重试连接…");
+      }
+      return;
+    }
+  }
+  if (target.classList.contains("modal-backdrop")) {
+    if (activeModal?.type !== "high-risk") closeModal();
+  }
+}
+
+async function onDocumentSubmit(event) {
+  const form = event.target;
+  if (!form || form.id !== "new-session-form") return;
+  event.preventDefault();
+  await submitNewSession();
+}
+
+function onDocumentInput(event) {
+  const target = event.target;
+  const id = target && target.id;
+  if (!id) return;
+  const value = target.value ?? "";
+  if (id === "new-host") {
+    modalDraft.hostId = value;
+    return;
+  }
+  if (id === "new-agent") {
+    modalDraft.agent = value;
+    updateNewSessionAdapterUi();
+    return;
+  }
+  if (id === "new-project") {
+    modalDraft.projectPath = value;
+    return;
+  }
+  if (id === "new-title") {
+    modalDraft.title = value;
+    return;
+  }
+  if (id === "new-prompt") {
+    modalDraft.initialPrompt = value;
+    return;
+  }
+  if (id === "composer-input") {
+    autoGrow(target);
+    updateComposer();
+  }
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    return;
+  }
+  const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
+  hiddenAt = 0;
+  if (!core) return;
+  if (awayMs >= 5 * 60 * 1000) {
+    void lockApp("应用在后台超过 5 分钟，已自动锁定并清除本地配对凭据，请重新连接或配对。");
+    return;
+  }
+  const state = core.getState();
+  if (["online", "reconnecting", "connecting"].includes(state.connection)) {
+    core.resume();
+  }
+  scheduleRender();
+}
+
+async function disposeCore() {
+  if (unsubscribe) {
+    try {
+      unsubscribe();
+    } catch {
+      // ignore
+    }
+    unsubscribe = null;
+  }
+  if (tickTimer !== null) {
+    clearInterval(tickTimer);
+    tickTimer = null;
+  }
+  closeModal();
+  const old = core;
+  core = null;
+  if (old) {
+    try {
+      await Promise.resolve(old.flushCache());
+    } catch {
+      // ignore
+    }
+    try {
+      old.dispose();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function scheduleAuthRequired(error) {
+  if (authHandling) return;
+  authHandling = true;
+  setTimeout(() => {
+    void handleAuthRequiredNow(error);
+  }, 0);
+}
+
+async function handleAuthRequiredNow(error) {
+  const mode = currentMode;
+  const baseUrl = currentBaseUrl;
+  if (!core && !mode) {
+    authHandling = false;
+    return;
+  }
+  await disposeCore();
+  if (mode === "cloud" && baseUrl) {
+    try {
+      await clearCredentials(baseUrl);
+    } catch {
+      // ignore
+    }
+  }
+  currentMode = null;
+  currentBaseUrl = null;
+  selectedSessionId = null;
+  activeHostId = null;
+  settings.mode = "";
+  saveSettings(settings);
+  uiMode = mode === "local" ? "local" : "cloud";
+  authHandling = false;
+  showConnectView();
+  showConnectNotice(
+    `配对或连接已失效：${error?.message || "请重新验证"}。${
+      mode === "cloud" ? "请重新生成配对码并配对。" : ""
+    }`,
+  );
+}
+
+async function lockApp(reason) {
+  const mode = currentMode;
+  const baseUrl = currentBaseUrl;
+  await disposeCore();
+  if (mode === "cloud" && baseUrl) {
+    try {
+      await clearCredentials(baseUrl);
+    } catch {
+      // ignore
+    }
+  }
+  currentMode = null;
+  currentBaseUrl = null;
+  selectedSessionId = null;
+  activeHostId = null;
+  settings.mode = "";
+  saveSettings(settings);
+  uiMode = mode === "local" ? "local" : "cloud";
+  showConnectView();
+  showConnectNotice(reason);
+}
+
+async function logout(message) {
+  const mode = currentMode;
+  const baseUrl = currentBaseUrl;
+  await disposeCore();
+  if (mode === "cloud" && baseUrl) {
+    try {
+      await clearCredentials(baseUrl);
+    } catch {
+      // ignore
+    }
+  }
+  currentMode = null;
+  currentBaseUrl = null;
+  selectedSessionId = null;
+  activeHostId = null;
+  settings.mode = "";
+  saveSettings(settings);
+  uiMode = mode === "local" ? "local" : "cloud";
+  showConnectView();
+  showConnectNotice(message || "已断开连接。");
+}
+
+async function startCoreConnection({ mode, baseUrl, creds }) {
+  const seq = ++connectionSeq;
+  await disposeCore();
+  if (seq !== connectionSeq) return;
+  if (typeof normalizeBaseUrl !== "function" || typeof createCore !== "function") {
+    throw new Error("core-sdk 未加载");
+  }
+  const normalized = normalizeBaseUrl(baseUrl).httpBase;
+  const clientId = (creds && creds.clientId) || settings.clientId;
+  const clientName = (creds && creds.clientName) || settings.clientName || undefined;
+  const cache = createCacheAdapter(normalized);
+  const options = {
+    mode,
+    baseUrl: normalized,
+    clientId,
+    clientName,
+    cache,
+    onAuthRequired: (error) => scheduleAuthRequired(error),
+  };
+  if (mode === "cloud") options.token = creds?.token;
+  const nextCore = createCore(options);
+  if (seq !== connectionSeq) {
+    try {
+      nextCore.dispose();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  core = nextCore;
+  currentMode = mode;
+  currentBaseUrl = normalized;
+  selectedSessionId = null;
+  activeHostId = null;
+  lastRenderedSessionId = null;
+  lastMessageCount = -1;
+  pendingScrollToBottom = false;
+  unsubscribe = core.subscribe(() => scheduleRender());
+  $("connect-view").classList.add("hidden");
+  $("main-view").classList.remove("hidden");
+  $("connect-error").classList.add("hidden");
+  $("connect-notice").classList.add("hidden");
+  renderHeader(core.getState());
+  if (tickTimer === null) tickTimer = setInterval(updateCountdowns, 1000);
+  try {
+    await core.restoreCache();
+  } catch {
+    // ignore
+  }
+  if (seq !== connectionSeq || core !== nextCore) return;
+  scheduleRender();
+  core.connect();
+}
+
+function loadLocalProbes(baseUrl) {
+  localProbes = null;
+  try {
+    fetch(`${baseUrl}/api/probes`, { headers: { accept: "application/json" } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (currentMode !== "local" || currentBaseUrl !== baseUrl) return;
+        if (data && Array.isArray(data.adapters)) {
+          localProbes = data.adapters;
+          if ($("new-agent")) updateNewSessionAdapterUi();
+        }
+      })
+      .catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+async function onCloudSubmit(event) {
+  event.preventDefault();
+  if (!pairDevice || typeof normalizeBaseUrl !== "function") {
+    showConnectError("未加载 core-sdk（/sdk/core-sdk.js），请先在仓库根目录执行 pnpm build 后刷新。");
+    return;
+  }
+  if (connectBusy) return;
+  const rawUrl = $("cloud-url").value.trim();
+  const code = $("pair-code").value.trim();
+  const clientName = $("client-name").value.trim();
+  clearConnectMessages();
+  if (!rawUrl) {
+    showConnectError("请输入网关地址");
+    return;
+  }
+  if (!/^\d{6}$/.test(code)) {
+    showConnectError("配对码需为 6 位数字");
+    return;
+  }
+  let normalized;
+  try {
+    normalized = normalizeBaseUrl(rawUrl).httpBase;
+  } catch (err) {
+    showConnectError(err?.message || "网关地址无效");
+    return;
+  }
+  connectBusy = true;
+  const btn = $("pair-btn");
+  setBusy(btn, true, "配对中…");
+  try {
+    const pair = await pairDevice({
+      baseUrl: normalized,
+      code,
+      clientName: clientName || undefined,
+      clientId: settings.clientId,
+    });
+    if (!pair || typeof pair.token !== "string" || !pair.token) {
+      throw new Error("配对响应无效");
+    }
+    settings.clientId = pair.clientId || settings.clientId;
+    settings.clientName = clientName || settings.clientName || "";
+    settings.cloudUrl = normalized;
+    settings.mode = "cloud";
+    saveSettings(settings);
+    const creds = {
+      token: pair.token,
+      clientId: settings.clientId,
+      ...(settings.clientName ? { clientName: settings.clientName } : {}),
+      hostIds: Array.isArray(pair.hostIds) ? pair.hostIds : [],
+      tokenExpiresAt: pair.expiresAt,
+    };
+    let persisted = false;
+    let storageNote = "";
+    if (secureStorageAvailable()) {
+      try {
+        await clearAllCredentials();
+        await saveCredentials(normalized, creds);
+        persisted = true;
+      } catch (err) {
+        storageNote = err instanceof Error ? err.message : String(err);
+      }
+    } else {
+      storageNote = "当前浏览器不是安全上下文或不支持 WebCrypto";
+    }
+    await startCoreConnection({ mode: "cloud", baseUrl: normalized, creds });
+    $("pair-code").value = "";
+    if (!persisted) {
+      showToast(`${storageNote}，配对凭据仅保存在内存中，刷新后需重新配对。`, 4200);
+    }
+  } catch (err) {
+    showConnectError(err?.message || "配对失败");
+  } finally {
+    connectBusy = false;
+    setBusy(btn, false);
+  }
+}
+
+async function onLocalSubmit(event) {
+  event.preventDefault();
+  if (typeof normalizeBaseUrl !== "function" || typeof createCore !== "function") {
+    showConnectError("未加载 core-sdk（/sdk/core-sdk.js），请先在仓库根目录执行 pnpm build 后刷新。");
+    return;
+  }
+  if (connectBusy) return;
+  const rawUrl = $("local-url").value.trim() || window.location.origin;
+  clearConnectMessages();
+  let normalized;
+  try {
+    normalized = normalizeBaseUrl(rawUrl).httpBase;
+  } catch (err) {
+    showConnectError(err?.message || "本机地址无效");
+    return;
+  }
+  connectBusy = true;
+  const btn = $("local-btn");
+  setBusy(btn, true, "连接中…");
+  try {
+    settings.mode = "local";
+    settings.localUrl = normalized;
+    saveSettings(settings);
+    loadLocalProbes(normalized);
+    await startCoreConnection({ mode: "local", baseUrl: normalized, creds: null });
+  } catch (err) {
+    showConnectError(err?.message || "连接失败");
+  } finally {
+    connectBusy = false;
+    setBusy(btn, false);
+  }
+}
+
+function bindEvents() {
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setMode(btn.getAttribute("data-mode") || "cloud"));
+  });
+  $("cloud-form").addEventListener("submit", onCloudSubmit);
+  $("local-form").addEventListener("submit", onLocalSubmit);
+  $("conn-pill").addEventListener("click", () => {
+    if (!core) return;
+    setModal({ type: "connection" });
+  });
+  $("back-btn").addEventListener("click", onBack);
+  $("resume-btn").addEventListener("click", () => void handleSessionAction("resume"));
+  $("stop-btn").addEventListener("click", () => void handleSessionAction("stop"));
+  $("new-session-btn").addEventListener("click", openNewSessionModal);
+  $("composer").addEventListener("submit", onComposerSubmit);
+  $("composer-input").addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      $("composer").requestSubmit();
+    }
+  });
+  $("error-dismiss").addEventListener("click", () => {
+    if (core) {
+      core.clearError();
+      scheduleRender();
+    }
+  });
+  $("host-tabs").addEventListener("click", (event) => {
+    const btn = event.target instanceof Element ? event.target.closest("[data-host-id]") : null;
+    if (!btn) return;
+    const hostId = btn.getAttribute("data-host-id");
+    if (hostId) {
+      activeHostId = hostId;
+      scheduleRender();
+    }
+  });
+  $("session-list").addEventListener("click", (event) => {
+    const card = event.target instanceof Element ? event.target.closest(".session-card") : null;
+    if (!card) return;
+    openSession(card.getAttribute("data-session-id") || "");
+  });
+  $("session-list").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const card = event.target instanceof Element ? event.target.closest(".session-card") : null;
+    if (!card) return;
+    event.preventDefault();
+    openSession(card.getAttribute("data-session-id") || "");
+  });
+  document.addEventListener("click", onDocumentClick);
+  document.addEventListener("submit", onDocumentSubmit);
+  document.addEventListener("input", onDocumentInput);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+}
+
+function registerServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  if (!window.isSecureContext) return;
+  const register = () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  };
+  if (document.readyState === "complete") register();
+  else window.addEventListener("load", register, { once: true });
+}
+
+async function tryAutoConnect() {
+  if (settings.mode === "cloud" && settings.cloudUrl) {
+    let normalized = "";
+    try {
+      normalized = normalizeBaseUrl(settings.cloudUrl).httpBase;
+    } catch {
+      normalized = "";
+    }
+    if (normalized) {
+      const saved = await loadCredentials(normalized);
+      if (saved && typeof saved.token === "string" && saved.token) {
+        try {
+          showConnectNotice("正在恢复已配对连接…");
+          await startCoreConnection({ mode: "cloud", baseUrl: normalized, creds: saved });
+          return;
+        } catch (err) {
+          showConnectError(`自动恢复配对失败：${err?.message || err}`);
+        }
+      }
+    }
+  } else if (settings.mode === "local" && settings.localUrl) {
+    try {
+      const normalized = normalizeBaseUrl(settings.localUrl).httpBase;
+      loadLocalProbes(normalized);
+      await startCoreConnection({ mode: "local", baseUrl: normalized, creds: null });
+      return;
+    } catch (err) {
+      showConnectError(`连接本机 Host 失败：${err?.message || err}`);
+    }
+  }
+  showConnectView();
+}
+
+async function boot() {
+  settings = loadSettings();
+  if (!settings.clientId) {
+    settings.clientId = generateClientId();
+    saveSettings(settings);
+  }
+  prefillConnectForm();
+  uiMode =
+    settings.mode === "local" || settings.mode === "cloud"
+      ? settings.mode
+      : isLocalOrigin(window.location.hostname)
+        ? "local"
+        : "cloud";
+  applyModeUi();
+  bindEvents();
+  registerServiceWorker();
+  if (!createCore || !normalizeBaseUrl) {
+    showConnectError(
+      "未能加载 core-sdk（/sdk/core-sdk.js）。请在仓库根目录执行 pnpm build 后刷新页面。",
+    );
+    return;
+  }
+  await tryAutoConnect();
+}
+
+boot().catch((err) => {
+  showConnectView();
+  showConnectError(err instanceof Error ? err.message : String(err));
+});
