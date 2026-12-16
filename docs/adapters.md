@@ -45,7 +45,7 @@
 - 后端优先级：`node-pty` 原生 PTY；不可用时回退到 `tmux`（`new-session` + 200ms 轮询 `capture-pane` + `send-keys`），二者都不可用则 `probe.available=false`。
 - 能力声明：`fidelity: "rough"`、`approval: "pty"`、`approvalShape: "binomial"`，`diff/tokenUsage/modelSwitch/resume/subagents=false`，`spawn/attachExisting/interrupt=true`。
 - 状态推导：`PtySignalAnalyzer` 去掉 ANSI 后按行粗略判定：`(y/n)`、`[y/N]`、`Allow tool ...?` → `waiting_approval`；行尾 `?`、`Password:`、`Enter ...:` → `waiting_input`；行尾提示符（`>`、`$`、`#`、`❯`）→ `idle`；其它 → `running`。输出以 `message.delta` 写入事件流，messageId 为 `pty_<sessionId>_<8位generation>`（每次启动/附着生成新 generation，避免 resume/重附着后与已终结消息冲突）。
-- 审批为二项（y/n）语义，由用户通过 `send_message` 在原终端输入 `y` / `n` 完成；Host 不做工具语义解析，也不生成放行规则。
+- 审批为二项（y/n）语义，由用户通过 `send_message` 在原终端输入 `y` / `n` 完成；Host 不做工具语义解析，也不生成放行规则。`waiting_approval`/`waiting_input` 仅是文本输出推断状态，不会创建正式 Approval 记录，也没有审批命令或 diff；`approval:"pty"`/`approvalShape:"binomial"` 仅为 UI 能力声明。
 - 启动命令：默认 `$SHELL`；设置 `AGENT_CONSOLE_PTY_CMD` 可运行任意命令，例如：
   ```bash
   AGENT_CONSOLE_PTY_CMD="/usr/bin/node /data/shared/agent-console/host-agent/scripts/mock-claude-cli.mjs --plain" pnpm host

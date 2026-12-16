@@ -2,6 +2,8 @@ import type { Risk } from "@agent-console/protocol";
 
 const HIGH_PATTERNS: RegExp[] = [
   /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)/,
+  /\brm\s+(?:--?[a-zA-Z-]+\s+)*--?[a-zA-Z-]*r[a-zA-Z-]*\s+(?:--?[a-zA-Z-]+\s+)*--?[a-zA-Z-]*f[a-zA-Z-]*\b/,
+  /\brm\s+(?:--?[a-zA-Z-]+\s+)*--?[a-zA-Z-]*f[a-zA-Z-]*\s+(?:--?[a-zA-Z-]+\s+)*--?[a-zA-Z-]*r[a-zA-Z-]*\b/,
   /\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+(\/|~|\$HOME)/,
   /\bsudo\b/,
   /\b(chmod|chown)\b/,

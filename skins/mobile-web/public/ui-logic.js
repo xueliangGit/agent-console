@@ -33,6 +33,75 @@ export function approvalStatusLabel(status) {
   return APPROVAL_STATUS_LABELS[status] ?? String(status ?? "未知");
 }
 
+export const ALLOW_RULE_STATUS_LABELS = {
+  active: "生效中",
+  revoked: "已撤销",
+  expired: "已过期",
+};
+
+export function allowRuleStatus(rule, now = Date.now()) {
+  if (!rule) return "expired";
+  if (rule.revokedAt) return "revoked";
+  if (Number(rule.expiresAt) <= Number(now)) return "expired";
+  return "active";
+}
+
+export function allowRuleStatusLabel(rule, now = Date.now()) {
+  return ALLOW_RULE_STATUS_LABELS[allowRuleStatus(rule, now)] ?? "未知";
+}
+
+export function allowRulesHtml(rules, now = Date.now(), options = {}) {
+  const esc = escapeHtml;
+  const list = Array.isArray(rules) ? rules.filter((rule) => rule && rule.ruleId) : [];
+  if (list.length === 0) return "";
+  const rank = (rule) => (allowRuleStatus(rule, now) === "active" ? 0 : 1);
+  const sorted = [...list].sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0) ||
+      String(a.ruleId).localeCompare(String(b.ruleId)),
+  );
+  const activeCount = sorted.filter((rule) => allowRuleStatus(rule, now) === "active").length;
+  const items = sorted
+    .map((rule) => {
+      const status = allowRuleStatus(rule, now);
+      const expiry = Number(rule.expiresAt);
+      const expiryText = Number.isFinite(expiry) ? formatCountdown(expiry, now) : "";
+      let timing;
+      if (status === "revoked") {
+        timing = `已撤销 ${esc(formatTime(rule.revokedAt))} · 到期 ${esc(formatTime(expiry))}`;
+      } else if (status === "expired") {
+        timing = `已过期 · 到期 <span data-expires-at="${esc(rule.expiresAt)}">${esc(expiryText)}</span>`;
+      } else {
+        timing = `到期 <span data-expires-at="${esc(rule.expiresAt)}">${esc(expiryText)}</span>`;
+      }
+      const sessionText =
+        options.includeSession && rule.sessionId
+          ? ` · 会话 ${esc(rule.sessionId)}`
+          : "";
+      const revokeButton =
+        status === "active"
+          ? `<button type="button" class="btn danger-outline small" data-action="revoke-allow" data-rule-id="${esc(rule.ruleId)}"${
+              rule.sessionId ? ` data-session-id="${esc(rule.sessionId)}"` : ""
+            }>撤销</button>`
+          : "";
+      return `<li class="allow-rule-item status-${esc(status)}" data-rule-id="${esc(rule.ruleId)}">
+        <div class="allow-rule-head">
+          <span class="tag">${esc(rule.tool ?? "工具")}</span>
+          <span class="tag ${status === "active" ? "" : "warn"}">${esc(allowRuleStatusLabel(rule, now))}</span>
+          <code class="allow-rule-pattern">${esc(rule.commandPattern ?? "")}</code>
+        </div>
+        <div class="allow-rule-meta muted">${esc(rule.ruleId)} · ${timing}${sessionText}</div>
+        ${revokeButton}
+      </li>`;
+    })
+    .join("");
+  return `<details class="extras-card allow-rules-card" open>
+    <summary>放行规则（${esc(activeCount)} 生效 / ${esc(sorted.length)}）</summary>
+    <ul class="allow-rule-list">${items}</ul>
+  </details>`;
+}
+
 const STATUS_PRIORITY = {
   waiting_approval: 0,
   waiting_input: 1,
@@ -272,7 +341,7 @@ export function highRiskModalHtml(approval, now = Date.now()) {
   if (!approval) return "";
   const esc = escapeHtml;
   return `<div class="modal-backdrop high-risk-backdrop" data-modal="high-risk">
-    <div class="modal-card high-risk-modal" role="document" aria-label="高危操作确认">
+    <div class="modal-card high-risk-modal" role="dialog" aria-modal="true" aria-label="高危操作确认">
       <div class="high-risk-head">
         <span class="risk-badge high">高危操作</span>
         <span class="muted">rev ${esc(approval.revision ?? 1)} · ${esc(approval.tool ?? "工具")}</span>

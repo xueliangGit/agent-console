@@ -96,6 +96,47 @@ describe("Core connection and bootstrap", () => {
     expect(core.getState().mode).toBe("local");
   });
 
+  it("local mode connects with token as ws query and hello credentials", async () => {
+    const recorder = createSocketRecorder();
+    const fetch = createFakeFetch();
+    const token = "local tok/+&";
+    const core = createCore({
+      baseUrl: "http://127.0.0.1:8787",
+      token,
+      mode: "local",
+      wsFactory: recorder.wsFactory,
+      fetchImpl: fetch.fetchImpl,
+    });
+    expect(core.getState().mode).toBe("local");
+    core.connect();
+    expect(recorder.lastUrl).toBe(`ws://127.0.0.1:8787/ws?token=${encodeURIComponent(token)}`);
+    const ws = recorder.latest();
+    ws.open();
+    expect(ws.lastHello().payload.token).toBe(token);
+    ws.receive(helloOkEnvelope({ snapshot: snap(makeHost()) }));
+    await flushMicrotasks();
+    expect(core.getState().connection).toBe("online");
+    expect(core.getState().mode).toBe("local");
+    expect(fetch.requests[0]?.headers.authorization).toBe(`Bearer ${token}`);
+  });
+
+  it("setCredentials updates tokenExpiresAt in state", () => {
+    const { core } = setup();
+    core.setCredentials({
+      token: "tok-2",
+      clientId: "c2",
+      hostIds: ["h1"],
+      tokenExpiresAt: 123_456,
+    });
+    expect(core.getState().me).toMatchObject({
+      clientId: "c2",
+      hostIds: ["h1"],
+      tokenExpiresAt: 123_456,
+    });
+    core.clearCredentials();
+    expect(core.getState().me.tokenExpiresAt).toBeUndefined();
+  });
+
   it("hydrates messages through resync delta after bootstrap", async () => {
     const recorder = createSocketRecorder();
     const fetch = createFakeFetch((req) => {

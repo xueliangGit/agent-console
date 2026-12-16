@@ -69,6 +69,7 @@ export class HostCloudLink {
   private helloOk = false;
   private forceRegister = false;
   private authErrorLogged = false;
+  private revoked = false;
   private readonly httpBase: string;
   private readonly wsUrl: string;
   private readonly fetchImpl: typeof fetch;
@@ -212,7 +213,7 @@ export class HostCloudLink {
   }
 
   async refreshPairing(override?: PairingInfo): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.revoked) return;
     const provider = this.options.pairingProvider;
     if (!override && !provider) return;
     const pairing = override ?? (await provider!());
@@ -278,9 +279,28 @@ export class HostCloudLink {
     if (!this.isConnected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     while (this.pendingEvents.length > 0) {
       const batch = this.pendingEvents.splice(0, 100);
-      const msg = makeMessage("event", { events: batch });
-      this.outbox.set(msg.id, batch);
-      this.send(msg);
+      this.sendEventBatch(batch);
+    }
+  }
+
+  private sendEventBatch(batch: Event[]): void {
+    if (batch.length === 0) return;
+    const msg = makeMessage("event", { events: batch });
+    this.outbox.set(msg.id, batch);
+    this.send(msg);
+  }
+
+  private replayEvents(replay: Record<string, number>): void {
+    for (const [sessionId, afterSeq] of Object.entries(replay)) {
+      if (!this.isConnected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      const res = this.options.core.store.getEvents(sessionId, typeof afterSeq === "number" ? afterSeq : 0);
+      if (res.needSnapshot) {
+        this.log(`会话 ${sessionId} 事件环无法覆盖网关缺口，已降级为等待后续快照/重新同步`);
+        continue;
+      }
+      for (let i = 0; i < res.events.length; i += 100) {
+        this.sendEventBatch(res.events.slice(i, i + 100));
+      }
     }
   }
 
@@ -310,7 +330,7 @@ export class HostCloudLink {
   }
 
   private async connect(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.revoked) return;
     this.status = "connecting";
     this.helloOk = false;
     try {
@@ -320,7 +340,7 @@ export class HostCloudLink {
       this.scheduleReconnect();
       return;
     }
-    if (this.stopped) return;
+    if (this.stopped || this.revoked) return;
     const ws = new this.wsImpl(this.wsUrl);
     this.ws = ws;
     ws.on("open", () => {
@@ -368,10 +388,10 @@ export class HostCloudLink {
       if (this.ws !== ws) return;
       this.ws = null;
       this.helloOk = false;
-      this.status = "disconnected";
+      this.status = this.revoked ? "auth_error" : "disconnected";
       this.stopHeartbeat();
       this.restoreOutbox();
-      this.scheduleReconnect();
+      if (!this.revoked) this.scheduleReconnect();
     });
     ws.on("error", (err) => {
       if (this.ws !== ws) return;
@@ -395,6 +415,7 @@ export class HostCloudLink {
         this.status = "connected";
         this.reconnectAttempt = 0;
         this.log(`已连接网关 connectionId=${message.payload.connectionId}`);
+        if (message.payload.replay) this.replayEvents(message.payload.replay);
         this.flushUpload();
         this.sendSnapshot();
         void this.refreshPairing().catch(() => {});
@@ -432,13 +453,21 @@ export class HostCloudLink {
       case "error": {
         this.log(`网关错误: ${message.payload.code} ${message.payload.message}`);
         if (message.payload.code === "auth_expired" || message.payload.code === "host_revoked") {
-          this.status = "auth_error";
-          if (message.payload.code === "auth_expired") {
+          if (message.payload.code === "host_revoked") {
+            this.revoked = true;
+            this.status = "auth_error";
+            if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = undefined;
+            if (this.pairingTimer) clearInterval(this.pairingTimer);
+            this.pairingTimer = undefined;
+            this.stopHeartbeat();
+            if (!this.authErrorLogged) {
+              this.authErrorLogged = true;
+              this.log("主机已被网关吊销，已停止重连；请重新配对");
+            }
+          } else {
+            this.status = "auth_error";
             this.forceRegister = true;
-          }
-          if (message.payload.code === "host_revoked" && !this.authErrorLogged) {
-            this.authErrorLogged = true;
-            this.log("主机已被网关吊销，请重新配对；将继续按退避重试连接");
           }
           const ws = this.ws;
           if (ws) {
@@ -488,7 +517,7 @@ export class HostCloudLink {
   }
 
   private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer) return;
+    if (this.stopped || this.revoked || this.reconnectTimer) return;
     const base = this.options.reconnectBaseMs ?? 1000;
     const max = this.options.reconnectMaxMs ?? 60_000;
     const jitter = this.options.reconnectJitter ?? 0.3;

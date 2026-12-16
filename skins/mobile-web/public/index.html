@@ -56,7 +56,7 @@
         <form id="local-form" class="form hidden" novalidate>
           <label for="local-url">本机 Host 地址</label>
           <input id="local-url" type="url" inputmode="url" autocomplete="url" placeholder="http://127.0.0.1:8787" />
-          <p class="hint muted">本机模式直接连接 Host Agent，无需配对；请勿将本机 HTTP 端口暴露到公网或不可信局域网。</p>
+          <p class="hint muted">本机模式直接连接 Host Agent；本机网关会校验访问令牌（由 Host 页面自动注入）。请勿将本机 HTTP 端口暴露到公网或不可信局域网。</p>
           <button type="submit" id="local-btn" class="btn primary block">连接本机 Host</button>
         </form>
         <p id="connect-error" class="form-error hidden" role="alert"></p>

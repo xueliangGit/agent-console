@@ -25,7 +25,7 @@ export interface RuntimeServices {
 export type RawSignal =
   | { kind: "status"; status: SessionStatus; step?: Step | null; blockedReason?: BlockedReason | null }
   | { kind: "message.delta"; messageId: string; delta: string }
-  | { kind: "message.final"; messageId: string; content: string; role?: "assistant" | "user" | "system"; interrupted?: boolean }
+  | { kind: "message.final"; messageId: string; content: string; role?: "assistant" | "user" | "system"; interrupted?: boolean; clientMessageId?: string }
   | { kind: "tool.requested"; toolCallId: string; tool: string; command?: string; input?: unknown }
   | { kind: "tool.result"; toolCallId: string; ok: boolean; output?: string; summary?: string }
   | { kind: "diff.updated"; files: DiffFile[]; summary?: string }

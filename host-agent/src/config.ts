@@ -19,6 +19,8 @@ export interface HostConfig {
   approvalTtlMs?: number;
   gatewayUrl?: string;
   enrollSecret?: string;
+  localToken?: string;
+  allowedOrigins: string[];
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): HostConfig {
@@ -49,5 +51,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HostConfig {
     approvalTtlMs: env.AGENT_CONSOLE_APPROVAL_TTL_MS ? Number(env.AGENT_CONSOLE_APPROVAL_TTL_MS) : undefined,
     gatewayUrl: env.AGENT_CONSOLE_GATEWAY_URL || undefined,
     enrollSecret: env.AGENT_CONSOLE_ENROLL_SECRET || undefined,
+    localToken: env.AGENT_CONSOLE_LOCAL_TOKEN || undefined,
+    allowedOrigins: (env.AGENT_CONSOLE_ALLOWED_ORIGINS ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
 }

@@ -1,7 +1,17 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { AdapterRegistry } from "../src/adapters/registry.js";
+import type { AgentAdapter } from "../src/adapters/types.js";
+import { assessRisk } from "../src/executor/risk.js";
 import type { Command, CommandAck } from "@agent-console/protocol";
-import { FakeAdapter, TEST_HOST_ID, cleanupDir, createCore, makeCommand, waitFor } from "./helpers.js";
+import {
+  FakeAdapter,
+  TEST_HOST_ID,
+  cleanupDir,
+  createCore,
+  fakeCapabilities,
+  makeCommand,
+  waitFor,
+} from "./helpers.js";
 
 const dirs: string[] = [];
 
@@ -268,7 +278,10 @@ describe("CommandRunner + approvals", () => {
     );
     const sessionId = (ack.result as { sessionId: string }).sessionId;
     const send = await core.handleCommand(
-      makeCommand({ action: "send_message", args: { text: "hello user bubble" } }, sessionId),
+      makeCommand(
+        { action: "send_message", args: { text: "hello user bubble", clientMessageId: "cm-user-1" } },
+        sessionId,
+      ),
     );
     expect(send.status).toBe("accepted");
     await waitFor(() => core.store.getSession(sessionId)?.status === "idle");
@@ -279,6 +292,7 @@ describe("CommandRunner + approvals", () => {
     expect(userIdx).toBeGreaterThanOrEqual(0);
     const userEvent = events[userIdx];
     expect(userEvent.type === "message.final" && userEvent.payload.messageId).toMatch(/^u_/);
+    expect(userEvent.type === "message.final" && userEvent.payload.clientMessageId).toBe("cm-user-1");
     const assistantIdx = events.findIndex((e) => e.type === "message.final" && e.payload.role === "assistant");
     expect(userIdx).toBeLessThan(assistantIdx);
     expect(core.store.getProjection(sessionId)?.messages[userEvent.type === "message.final" ? userEvent.payload.messageId : ""]?.role).toBe("user");
@@ -346,5 +360,157 @@ describe("CommandRunner + approvals", () => {
     );
     expect(unknownAgent.status).toBe("rejected");
     expect(unknownAgent.error?.message).toContain("未知 Agent");
+  });
+
+  it("dedupes concurrent commands with the same idempotencyKey", async () => {
+    const { adapter, core } = setup();
+    const cmd = makeCommand({
+      action: "new_session",
+      args: { agent: "fake", projectPath: "/tmp/p-concurrent" },
+    });
+    const [first, second] = await Promise.all([
+      core.handleCommand(cmd),
+      core.handleCommand({ ...cmd, cmdId: "cmd_concurrent_second" }),
+    ]);
+    expect(first.status).toBe("accepted");
+    expect(second.status).toBe("duplicate");
+    expect(second.cmdId).toBe("cmd_concurrent_second");
+    expect((second.result as { sessionId: string }).sessionId).toBe(
+      (first.result as { sessionId: string }).sessionId,
+    );
+    expect(adapter.sessions.size).toBe(1);
+    expect(core.store.listSessions()).toHaveLength(1);
+  });
+
+  it("persists idempotency results across runner restarts", async () => {
+    const { core, dir, db } = setup();
+    const cmd = makeCommand({
+      cmdId: "c_persist",
+      idempotencyKey: "idem_persist",
+      action: "revoke_allow",
+      args: { ruleId: "missing" },
+    });
+    const first = await core.handleCommand(cmd);
+    expect(first.status).toBe("rejected");
+    db.close();
+    const reopened = createCore({ dir });
+    dirs.push(dir);
+    try {
+      const dup = await reopened.core.handleCommand({ ...cmd, cmdId: "c_persist_retry" });
+      expect(dup.status).toBe("duplicate");
+      expect(dup.cmdId).toBe("c_persist_retry");
+      expect(dup.error?.code).toBe("invalid_command");
+    } finally {
+      reopened.db.close();
+    }
+  });
+
+  it("disposes spawned handle when initial prompt fails", async () => {
+    let disposed = 0;
+    const adapter: AgentAdapter = {
+      id: "fail-send",
+      displayName: "Fail Send",
+      capabilities: fakeCapabilities,
+      probe: async () => ({ available: true }),
+      discover: async () => [],
+      attach: async () => {
+        throw new Error("unused");
+      },
+      send: async () => {},
+      control: async () => {},
+      spawn: async (opts) => ({
+        sessionId: opts.sessionId,
+        alive: true,
+        send: async () => {
+          throw new Error("send boom");
+        },
+        control: async () => {},
+        dispose: async () => {
+          disposed += 1;
+        },
+      }),
+    };
+    const registry = new AdapterRegistry();
+    registry.register(adapter);
+    const { core, dir, db } = createCore({ registry });
+    dirs.push(dir);
+    const ack = await core.handleCommand(
+      makeCommand({
+        action: "new_session",
+        args: { agent: "fail-send", projectPath: "/tmp/fail-send", initialPrompt: "hello" },
+      }),
+    );
+    expect(ack.status).toBe("rejected");
+    expect(ack.error?.message).toContain("send boom");
+    const sessionId = (ack.result as { sessionId: string }).sessionId;
+    expect(disposed).toBe(1);
+    expect(core.runner.getHandle(sessionId)).toBeUndefined();
+    expect(core.store.getSession(sessionId)?.status).toBe("failed");
+    db.close();
+  });
+
+  it("treats raw always_allow commands literally and keeps regex scopes working", () => {
+    const { core } = setup();
+    const now = Date.now();
+    const rawRule = {
+      ruleId: "r_raw",
+      sessionId: "s1",
+      tool: "Bash",
+      commandPattern: "cat a.txt",
+      createdAt: now,
+      expiresAt: now + 60_000,
+      revokedAt: null,
+    };
+    expect(core.approvals.matchesRule(rawRule, "s1", "Bash", "cat a.txt", now)).toBe(true);
+    expect(core.approvals.matchesRule(rawRule, "s1", "Bash", "cat axtxt", now)).toBe(false);
+
+    core.store.saveApproval({
+      approvalId: "a_scope",
+      sessionId: "s1",
+      tool: "Bash",
+      command: "echo something",
+      risk: "low",
+      status: "pending",
+      expiresAt: now + 60_000,
+      createdAt: now,
+      revision: 1,
+    });
+    const regexRule = {
+      ...rawRule,
+      ruleId: "r_regex",
+      commandPattern: "echo .*",
+      sourceApprovalId: "a_scope",
+    };
+    expect(core.approvals.matchesRule(regexRule, "s1", "Bash", "echo hello", now)).toBe(true);
+    expect(core.approvals.matchesRule(regexRule, "s1", "Bash", "printf hello", now)).toBe(false);
+  });
+
+  it("classifies separated rm recursive/force flags as high risk", () => {
+    expect(assessRisk("Bash", "rm -r -f /")).toBe("high");
+    expect(assessRisk("Bash", "rm -f -r /tmp/demo")).toBe("high");
+    expect(assessRisk("Bash", "rm --verbose -r -f /tmp/demo")).toBe("high");
+    expect(assessRisk("Bash", "rm --recursive --force /tmp/demo")).toBe("high");
+    expect(assessRisk("Bash", "rm -rf /tmp/demo")).toBe("high");
+    expect(assessRisk("Bash", "rm -r /")).toBe("high");
+  });
+
+  it("sorts persisted approvals without referencing nonexistent columns", () => {
+    const { db } = setup();
+    const later = {
+      approvalId: "a_late",
+      sessionId: "s_sort",
+      tool: "Bash",
+      command: "ls",
+      risk: "low" as const,
+      status: "pending" as const,
+      expiresAt: 2000,
+      createdAt: 1000,
+      revision: 1,
+    };
+    const sooner = { ...later, approvalId: "a_soon", expiresAt: 1000, createdAt: 2000 };
+    db.saveApproval(later);
+    db.saveApproval(sooner);
+    expect(db.loadApprovals("s_sort").map((a) => a.approvalId)).toEqual(["a_soon", "a_late"]);
+    expect(db.loadApprovals().map((a) => a.approvalId)).toEqual(["a_soon", "a_late"]);
   });
 });

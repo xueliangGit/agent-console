@@ -19,6 +19,7 @@ import {
   shortPath,
   approvalStatusLabel,
   messageHtml,
+  allowRulesHtml,
 } from "./ui-logic.js";
 
 import {
@@ -38,6 +39,18 @@ const createCore = SDK && typeof SDK.createCore === "function" ? SDK.createCore.
 const pairDevice = SDK && typeof SDK.pairDevice === "function" ? SDK.pairDevice.bind(SDK) : null;
 const normalizeBaseUrl =
   SDK && typeof SDK.normalizeBaseUrl === "function" ? SDK.normalizeBaseUrl.bind(SDK) : null;
+
+function localTokenFor(baseUrl) {
+  const meta = document.querySelector('meta[name="agent-console-local-token"]');
+  const token = meta && meta.content ? meta.content : "";
+  if (!token) return "";
+  try {
+    const target = normalizeBaseUrl ? normalizeBaseUrl(baseUrl).httpBase : baseUrl;
+    return new URL(target).origin === window.location.origin ? token : "";
+  } catch {
+    return "";
+  }
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -66,6 +79,7 @@ let holdCleanup = null;
 let hiddenAt = 0;
 let modalDraft = { hostId: "", agent: "", projectPath: "", title: "", initialPrompt: "" };
 const approvalBusy = new Set();
+const revokeBusy = new Set();
 const expiredSeen = new Set();
 
 function isLocalOrigin(hostname) {
@@ -516,6 +530,7 @@ function renderChat(state) {
   const messages = data?.messages ?? [];
   const messagesEl = $("messages");
   const sameSession = lastRenderedSessionId === session.sessionId;
+  const prevScrollTop = messagesEl.scrollTop;
   const nearBottom =
     pendingScrollToBottom ||
     !sameSession ||
@@ -525,6 +540,7 @@ function renderChat(state) {
       ? `<div class="empty chat-empty">暂无消息，发送第一条消息开始会话。</div>`
       : messages.map((message) => messageHtml(message)).join("");
   if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+  else messagesEl.scrollTop = prevScrollTop;
   lastRenderedSessionId = session.sessionId;
   lastMessageCount = messages.length;
   pendingScrollToBottom = false;
@@ -560,6 +576,11 @@ function renderChat(state) {
       `<details class="extras-card"><summary>子代理（${subagents.length}）</summary><ul>${names}</ul></details>`,
     );
   }
+  const sessionRules = (Array.isArray(state.allowRules) ? state.allowRules : []).filter(
+    (rule) => rule && (!rule.sessionId || rule.sessionId === session.sessionId),
+  );
+  const rulesHtml = allowRulesHtml(sessionRules, now);
+  if (rulesHtml) extras.push(rulesHtml);
   $("session-extras").innerHTML = extras.join("");
 
   updateComposer();
@@ -792,6 +813,10 @@ function renderModal(state) {
       state.push,
       Object.keys(state.hosts ?? {}).length,
       state.mode,
+      state.me?.tokenExpiresAt ?? 0,
+      (Array.isArray(state.allowRules) ? state.allowRules : [])
+        .map((rule) => `${rule?.ruleId ?? ""}:${rule?.revokedAt ?? ""}:${rule?.expiresAt ?? ""}`)
+        .join(","),
     ].join("|");
     if (root.dataset.modalKey !== key) {
       root.dataset.modalKey = key;
@@ -820,6 +845,9 @@ function connectionModalHtml(state) {
       : state.connection === "online"
         ? "实时"
         : "未同步";
+  const allowRulesSection = allowRulesHtml(state.allowRules ?? [], Date.now(), {
+    includeSession: true,
+  });
   return `<div class="modal-backdrop" data-modal="connection">
     <div class="modal-card" role="dialog" aria-label="连接状态">
       <div class="modal-head">
@@ -845,6 +873,7 @@ function connectionModalHtml(state) {
             : ""
         }
       </dl>
+      ${allowRulesSection ? `<div class="modal-rules">${allowRulesSection}</div>` : ""}
       <div class="modal-actions-grid">
         <button type="button" class="btn primary" data-action="conn-reconnect">立即重连</button>
         <button type="button" class="btn subtle" data-action="conn-resync"${
@@ -1346,6 +1375,34 @@ async function doManualResync() {
   scheduleRender();
 }
 
+async function revokeAllowRule(ruleId, sessionId, button) {
+  if (!core || !ruleId) return;
+  const state = core.getState();
+  if (state.connection !== "online") {
+    showToast("连接不可用，暂时无法撤销规则");
+    return;
+  }
+  const rule = (Array.isArray(state.allowRules) ? state.allowRules : []).find(
+    (item) => item && item.ruleId === ruleId,
+  );
+  const sid = sessionId || rule?.sessionId || undefined;
+  if (revokeBusy.has(ruleId)) return;
+  revokeBusy.add(ruleId);
+  if (button) {
+    button.disabled = true;
+    button.textContent = "撤销中…";
+  }
+  try {
+    await core.revokeAllow(ruleId, sid);
+    showToast("已撤销放行规则");
+  } catch (err) {
+    showToast(err?.message || "撤销放行规则失败");
+  } finally {
+    revokeBusy.delete(ruleId);
+    scheduleRender();
+  }
+}
+
 function onDocumentClick(event) {
   const target = event.target instanceof Element ? event.target : null;
   if (!target) return;
@@ -1388,6 +1445,13 @@ function onDocumentClick(event) {
       void logout("已断开连接。");
       return;
     }
+    if (action === "revoke-allow") {
+      event.preventDefault();
+      const ruleId = actionEl.getAttribute("data-rule-id") || "";
+      const sessionId = actionEl.getAttribute("data-session-id") || undefined;
+      if (ruleId) void revokeAllowRule(ruleId, sessionId, actionEl);
+      return;
+    }
   }
   const globalEl = target.closest("[data-global-action]");
   if (globalEl) {
@@ -1418,6 +1482,15 @@ function onDocumentInput(event) {
   const id = target && target.id;
   if (!id) return;
   const value = target.value ?? "";
+  if (
+    id === "cloud-url" ||
+    id === "pair-code" ||
+    id === "client-name" ||
+    id === "local-url"
+  ) {
+    clearConnectMessages();
+    return;
+  }
   if (id === "new-host") {
     modalDraft.hostId = value;
     return;
@@ -1596,7 +1669,9 @@ async function startCoreConnection({ mode, baseUrl, creds }) {
     cache,
     onAuthRequired: (error) => scheduleAuthRequired(error),
   };
-  if (mode === "cloud") options.token = creds?.token;
+  const localToken = mode === "local" ? localTokenFor(normalized) : "";
+  const token = mode === "cloud" ? creds?.token : localToken || creds?.token;
+  if (token) options.token = token;
   const nextCore = createCore(options);
   if (seq !== connectionSeq) {
     try {
@@ -1627,6 +1702,15 @@ async function startCoreConnection({ mode, baseUrl, creds }) {
     // ignore
   }
   if (seq !== connectionSeq || core !== nextCore) return;
+  if (token && creds && creds.tokenExpiresAt !== undefined) {
+    nextCore.setCredentials({
+      token,
+      clientId,
+      clientName,
+      ...(Array.isArray(creds.hostIds) ? { hostIds: creds.hostIds } : {}),
+      tokenExpiresAt: creds.tokenExpiresAt,
+    });
+  }
   scheduleRender();
   core.connect();
 }
@@ -1634,7 +1718,13 @@ async function startCoreConnection({ mode, baseUrl, creds }) {
 function loadLocalProbes(baseUrl) {
   localProbes = null;
   try {
-    fetch(`${baseUrl}/api/probes`, { headers: { accept: "application/json" } })
+    const token = localTokenFor(baseUrl);
+    fetch(`${baseUrl}/api/probes`, {
+      headers: {
+        accept: "application/json",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+    })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (currentMode !== "local" || currentBaseUrl !== baseUrl) return;

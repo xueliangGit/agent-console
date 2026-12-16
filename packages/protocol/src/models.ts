@@ -235,6 +235,7 @@ export const MessageFinalEventSchema = z.object({
     content: z.string(),
     role: MessageFinalRoleSchema.default("assistant"),
     interrupted: z.boolean().optional(),
+    clientMessageId: z.string().optional(),
   }),
 });
 

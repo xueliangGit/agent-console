@@ -45,6 +45,7 @@ export class HostCore {
         servicesFor: (sessionId) => this.servicesFor(sessionId),
         resolveProject: options.resolveProject,
         maxConcurrentSessions: options.maxConcurrentSessions,
+        db: options.db,
       },
     );
   }
@@ -84,6 +85,7 @@ export class HostCore {
           content: signal.content,
           ...(signal.role ? { role: signal.role } : {}),
           ...(signal.interrupted ? { interrupted: true } : {}),
+          ...(signal.clientMessageId ? { clientMessageId: signal.clientMessageId } : {}),
         });
         break;
       }

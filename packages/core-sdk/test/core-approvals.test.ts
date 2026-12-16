@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createCore } from "../src/core.js";
 import {
   ackEnvelope,
@@ -20,6 +20,7 @@ async function connectApproval(options: {
   extraApprovals?: ReturnType<typeof makeApproval>[];
   now?: () => number;
   status?: ReturnType<typeof makeSession>["status"];
+  commandTimeoutMs?: number;
 } = {}) {
   const recorder = createSocketRecorder();
   const fetch = createFakeFetch();
@@ -36,6 +37,7 @@ async function connectApproval(options: {
     wsFactory: recorder.wsFactory,
     fetchImpl: fetch.fetchImpl,
     now: options.now ?? (() => 5_000),
+    ...(options.commandTimeoutMs !== undefined ? { commandTimeoutMs: options.commandTimeoutMs } : {}),
     reconnect: { baseDelayMs: 5, maxDelayMs: 10, maxFailures: 3, jitter: 0 },
   });
   core.connect();
@@ -87,6 +89,41 @@ describe("Core approval decisions", () => {
     });
     expect(state.approvals.a1?.optimistic).toBeUndefined();
     expect(state.pending).toEqual({});
+  });
+
+  it("reuses idempotencyKey when retrying an approval decision after timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const { core, ws, approval } = await connectApproval({ commandTimeoutMs: 100 });
+      const first = core.approve("a1");
+      const firstRejection = expect(first).rejects.toMatchObject({ code: "timeout" });
+      const cmd1 = ws.lastCommand();
+      await vi.advanceTimersByTimeAsync(100);
+      await firstRejection;
+      expect(core.getState().approvals.a1).toMatchObject({ status: "pending" });
+      expect(core.getState().approvals.a1?.optimistic).toBeUndefined();
+
+      const second = core.approve("a1");
+      const cmd2 = ws.lastCommand();
+      expect(cmd2.idempotencyKey).toBe(cmd1.idempotencyKey);
+      expect(cmd2.args).toEqual(cmd1.args);
+      expect(core.getState().approvals.a1).toMatchObject({ status: "approved", optimistic: true });
+      ws.receive(
+        ackEnvelope({
+          command: {
+            ...cmd2,
+            status: "accepted",
+            result: { approval: { ...approval, status: "approved", revision: 2 } },
+          },
+        }),
+      );
+      await flushMicrotasks();
+      await second;
+      expect(core.getState().approvals.a1?.status).toBe("approved");
+      expect(core.getState().approvals.a1?.optimistic).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reject forwards reason and marks optimistic rejected", async () => {

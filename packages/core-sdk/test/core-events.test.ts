@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCore } from "../src/core.js";
 import {
+  ackEnvelope,
   approvalRequestedEvent,
   createFakeFetch,
   createSocketRecorder,
@@ -272,6 +273,93 @@ describe("Core message projection", () => {
     expect(new Set(messages.map((m) => m.key)).size).toBe(3);
     expect(messages[1]?.key).toBe("m1#2");
     expect(messages[2]?.final).toBe(true);
+  });
+
+  it("ignores late deltas after a message has already been finalized", async () => {
+    const { core, ws } = await connectCore();
+    ws.receive(envelope("event", { events: [deltaEvent(1, "m1", "Hel"), finalEvent(2, "m1", "Hello")] }));
+    await flushMicrotasks();
+    ws.receive(envelope("event", { events: [deltaEvent(3, "m1", " late")] }));
+    await flushMicrotasks();
+    const state = core.getState();
+    const messages = state.sessionData.s1?.messages ?? [];
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ messageId: "m1", content: "Hello", final: true });
+    expect(state.lastSeq.s1).toBe(3);
+  });
+
+  it("matches a user final to the optimistic message by clientMessageId before content", async () => {
+    const { core, ws } = await connectCore();
+    const pending = core.sendMessage({ sessionId: "s1", text: "optimistic text" });
+    const commandEnvelope = ws.envelopes("command").slice(-1)[0];
+    const command = commandEnvelope.payload;
+    const clientMessageId = command.args.clientMessageId as string;
+    ws.receive(
+      ackEnvelope({
+        refId: commandEnvelope.id,
+        command: { ...command, status: "accepted", result: { sessionId: "s1" } },
+      }),
+    );
+    await flushMicrotasks();
+    await pending;
+
+    ws.receive(
+      envelope("event", {
+        events: [
+          makeEvent(1, "message.final", {
+            messageId: "m-user",
+            role: "user",
+            content: "normalized by host",
+            clientMessageId,
+          }),
+        ],
+      }),
+    );
+    await flushMicrotasks();
+    const messages = core.getState().sessionData.s1?.messages ?? [];
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      messageId: "m-user",
+      role: "user",
+      content: "normalized by host",
+      final: true,
+      clientMessageId,
+    });
+    expect(messages[0]?.optimistic).toBeUndefined();
+  });
+
+  it("merges bootstrap lastSeq without regressing the local cursor", async () => {
+    const recorder = createSocketRecorder();
+    const fetch = createFakeFetch();
+    const core = createCore({
+      baseUrl: "https://gw.example.com",
+      token: "tok-1",
+      wsFactory: recorder.wsFactory,
+      fetchImpl: fetch.fetchImpl,
+      reconnect: { baseDelayMs: 5, maxDelayMs: 10, maxFailures: 3, jitter: 0 },
+    });
+    core.connect();
+    const ws = recorder.latest();
+    ws.open();
+    ws.receive(
+      helloOkEnvelope({
+        snapshot: snapshotPayload(makeHost({ sessions: [makeSession({ lastSeq: 5 })] }), [], {
+          lastSeq: { s1: 5 },
+        }),
+      }),
+    );
+    await flushMicrotasks();
+    expect(core.getState().lastSeq.s1).toBe(5);
+
+    ws.receive(
+      helloOkEnvelope({
+        snapshot: snapshotPayload(makeHost({ sessions: [makeSession({ lastSeq: 3 })] }), [], {
+          lastSeq: { s1: 3 },
+        }),
+      }),
+    );
+    await flushMicrotasks();
+    expect(core.getState().lastSeq.s1).toBe(5);
   });
 
   it("finalizes open messages as interrupted on session done/failed and ended", async () => {

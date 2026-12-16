@@ -159,6 +159,18 @@ function runStreamJson() {
       process.exit(1);
     }
 
+    if (text === "!soft-error") {
+      send({
+        type: "result",
+        subtype: "error_max_turns",
+        is_error: true,
+        session_id: sessionId,
+        result: "mock soft error without exit",
+        usage: { input_tokens: 8, output_tokens: 1 },
+      });
+      return;
+    }
+
     const chunks = [];
     const intro = `收到: ${text}`;
     for (let i = 0; i < intro.length; i += 6) chunks.push(intro.slice(i, i + 6));

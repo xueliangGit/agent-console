@@ -51,13 +51,37 @@ async function startGateway(
   return { core, gateway, info, dir, db };
 }
 
-function connect(url: string): Promise<WebSocket> {
+function authHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
+  return { ...extra, authorization: `Bearer ${token}` };
+}
+
+function connect(url: string, options?: ConstructorParameters<typeof WebSocket>[2]): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, options);
     sockets.push(ws);
     ws.once("open", () => resolve(ws));
     ws.once("error", reject);
   });
+}
+
+function expectRejected(url: string, options?: ConstructorParameters<typeof WebSocket>[2]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, options);
+    sockets.push(ws);
+    const timer = setTimeout(() => reject(new Error("websocket was not rejected")), 2000);
+    ws.once("open", () => {
+      clearTimeout(timer);
+      reject(new Error("websocket unexpectedly opened"));
+    });
+    ws.once("error", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+function connectAuthed(info: { wsUrl: string; token: string }, options?: ConstructorParameters<typeof WebSocket>[2]) {
+  return connect(`${info.wsUrl}?token=${encodeURIComponent(info.token)}`, options);
 }
 
 function nextMessage(ws: WebSocket, predicate?: (m: ProtocolMessage) => boolean, timeoutMs = 3000): Promise<ProtocolMessage> {
@@ -110,18 +134,21 @@ describe("LocalGateway", () => {
     expect(health.hostId).toBe(TEST_HOST_ID);
     expect(health.adapters[0].id).toBe("fake");
 
-    const bootstrap = await fetch(`${info.url}/api/bootstrap`).then((r) => r.json());
+    const bootstrap = await fetch(`${info.url}/api/bootstrap`, {
+      headers: authHeaders(info.token),
+    }).then((r) => r.json());
     expect(bootstrap.host.hostId).toBe(TEST_HOST_ID);
 
     const resync = await fetch(`${info.url}/api/resync`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(info.token, { "content-type": "application/json" }),
       body: JSON.stringify({ hostId: TEST_HOST_ID, afterSeq: {} }),
     }).then((r) => r.json());
     expect(resync.mode).toBe("delta");
 
     const html = await fetch(`${info.url}/`).then((r) => r.text());
     expect(html).toContain("Agent Console");
+    expect(html).toContain(`name="agent-console-local-token" content="${info.token}"`);
     const favicon = await fetch(`${info.url}/favicon.ico`);
     expect(favicon.status).toBe(204);
     const traversal = await fetch(`${info.url}/..%2f..%2fpackage.json`);
@@ -133,7 +160,7 @@ describe("LocalGateway", () => {
     expect(sessions).toHaveLength(1);
     const resync2 = await fetch(`${info.url}/api/resync`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(info.token, { "content-type": "application/json" }),
       body: JSON.stringify({ hostId: TEST_HOST_ID, afterSeq: { [sessions[0].sessionId]: 0 } }),
     }).then((r) => r.json());
     expect(resync2.mode).toBe("delta");
@@ -142,13 +169,13 @@ describe("LocalGateway", () => {
 
   it("enforces hello before other messages and protocol version", async () => {
     const { info } = await startGateway();
-    const ws = await connect(info.wsUrl);
+    const ws = await connectAuthed(info);
     ws.send(JSON.stringify(makeMessage("ping", { ts: Date.now() })));
     const err = await nextMessage(ws, (m) => m.type === "error");
     expect(err.payload.code).toBe("auth_expired");
     ws.close();
 
-    const ws2 = await connect(info.wsUrl);
+    const ws2 = await connectAuthed(info);
     ws2.send(JSON.stringify({ v: 99, type: "hello", id: "x", ts: Date.now(), payload: { role: "client" } }));
     const mismatch = await nextMessage(ws2, (m) => m.type === "error");
     expect(mismatch.payload.code).toBe("protocol_mismatch");
@@ -156,7 +183,7 @@ describe("LocalGateway", () => {
 
   it("completes handshake with snapshot, streams events and handles commands over WS", async () => {
     const { info, core } = await startGateway(200);
-    const ws = await connect(info.wsUrl);
+    const ws = await connectAuthed(info);
     const helloOk = await sayHello(ws);
     expect(helloOk.type).toBe("hello.ok");
     const snapshot = helloOk.type === "hello.ok" ? helloOk.payload.snapshot : undefined;
@@ -223,7 +250,9 @@ describe("LocalGateway", () => {
     const { info } = await startGateway(5000, { staticDir, sdkBundlePath: sdkPath });
 
     const index = await fetch(`${info.url}/`);
-    expect(await index.text()).toContain("Mobile Shell");
+    const indexHtml = await index.text();
+    expect(indexHtml).toContain("Mobile Shell");
+    expect(indexHtml).toContain("agent-console-local-token");
     expect(index.headers.get("cache-control")).toBe("no-cache");
 
     const sw = await fetch(`${info.url}/sw.js`);
@@ -240,7 +269,9 @@ describe("LocalGateway", () => {
     expect(spa.status).toBe(200);
     expect(await spa.text()).toContain("Mobile Shell");
 
-    const probes = (await fetch(`${info.url}/api/probes`).then((r) => r.json())) as {
+    const probes = (await fetch(`${info.url}/api/probes`, {
+      headers: authHeaders(info.token),
+    }).then((r) => r.json())) as {
       adapters: Array<{ id: string; displayName: string; capabilities: unknown; probe: unknown; discovered: unknown }>;
     };
     expect(probes.adapters[0].id).toBe("fake");
@@ -253,9 +284,66 @@ describe("LocalGateway", () => {
     expect([403, 404]).toContain(traversal.status);
   });
 
+  it("requires local token for sensitive HTTP APIs and WebSocket upgrades", async () => {
+    const { info } = await startGateway();
+
+    for (const [path, method] of [
+      ["/api/bootstrap", "GET"],
+      ["/api/probes", "GET"],
+      ["/api/resync", "POST"],
+    ] as const) {
+      const res = await fetch(`${info.url}${path}`, {
+        method,
+        ...(method === "POST"
+          ? { headers: { "content-type": "application/json" }, body: JSON.stringify({ hostId: TEST_HOST_ID, afterSeq: {} }) }
+          : {}),
+      });
+      expect(res.status).toBe(401);
+    }
+
+    const wrongToken = await fetch(`${info.url}/api/bootstrap`, {
+      headers: { authorization: "Bearer wrong-token" },
+    });
+    expect(wrongToken.status).toBe(401);
+
+    await expectRejected(info.wsUrl);
+    await expectRejected(`${info.wsUrl}?token=wrong-token`);
+    const okHealth = await fetch(`${info.url}/api/health`);
+    expect(okHealth.status).toBe(200);
+  });
+
+  it("rejects cross-origin HTTP/WebSocket requests and never sends wildcard CORS", async () => {
+    const { info } = await startGateway();
+
+    const bootstrap = await fetch(`${info.url}/api/bootstrap`, {
+      headers: authHeaders(info.token, { origin: "http://evil.example" }),
+    });
+    expect(bootstrap.status).toBe(403);
+    expect(bootstrap.headers.get("access-control-allow-origin")).toBeNull();
+
+    const preflight = await fetch(`${info.url}/api/bootstrap`, {
+      method: "OPTIONS",
+      headers: { origin: "http://evil.example" },
+    });
+    expect(preflight.status).toBe(403);
+    expect(preflight.headers.get("access-control-allow-origin")).toBeNull();
+
+    const sameOrigin = await fetch(`${info.url}/api/bootstrap`, {
+      headers: authHeaders(info.token, { origin: info.url }),
+    });
+    expect(sameOrigin.status).toBe(200);
+    expect(sameOrigin.headers.get("access-control-allow-origin")).toBe(info.url);
+    expect(sameOrigin.headers.get("access-control-allow-origin")).not.toBe("*");
+
+    await expectRejected(
+      `${info.wsUrl}?token=${encodeURIComponent(info.token)}`,
+      { origin: "http://evil.example" },
+    );
+  });
+
   it("sends heartbeat pings and closes silent clients", async () => {
     const wsCore = await startGateway(120);
-    const ws = await connect(wsCore.info.wsUrl);
+    const ws = await connectAuthed(wsCore.info);
     await sayHello(ws);
     const ping = await nextMessage(ws, (m) => m.type === "ping", 2000);
     expect(ping.type).toBe("ping");

@@ -958,4 +958,289 @@ describe("gateway WS protocol", () => {
     const closed = await waitClose(ws, 2000);
     expect(closed.code).not.toBe(1000);
   });
+
+  it("closes live client websockets immediately on token rotation and expiry", async () => {
+    const { gateway, addr } = await startTestGateway({
+      config: {
+        heartbeatIntervalMs: 40,
+        heartbeatJitterMs: 0,
+        clientTokenTtlMs: 350,
+      },
+    });
+    cleanup.push(() => gateway.stop());
+    const autoPong = (ws: WebSocket) =>
+      ws.on("message", (data) => {
+        try {
+          const msg = parseMessage(data.toString());
+          if (msg.type === "ping") {
+            ws.send(JSON.stringify(makeMessage("pong", { ts: Date.now(), echoTs: (msg as any).payload.ts })));
+          }
+        } catch {
+          // ignore
+        }
+      });
+    const reg = await registerHost(addr.url, "h_rot");
+    await putPairingCode(addr.url, reg.token!, "232323");
+    const first = await pairClient(addr.url, "232323");
+    expect(first.status).toBe(200);
+    const ws1 = trackWs(await connectWs(addr.wsUrl));
+    const c1 = collect(ws1);
+    autoPong(ws1);
+    ws1.send(JSON.stringify(makeMessage("hello", { role: "client", token: first.body.token })));
+    await c1.wait((m) => m.type === "hello.ok");
+
+    await putPairingCode(addr.url, reg.token!, "232324");
+    const rotated = await pairClient(addr.url, "232324", first.body.token);
+    expect(rotated.status).toBe(200);
+    const rotateErr = await c1.wait((m) => m.type === "error");
+    expect(rotateErr.type === "error" && rotateErr.payload.code).toBe("auth_expired");
+    const rotateClose = await waitClose(ws1);
+    expect(rotateClose.code).toBe(4003);
+
+    const ws2 = trackWs(await connectWs(addr.wsUrl));
+    const c2 = collect(ws2);
+    autoPong(ws2);
+    ws2.send(JSON.stringify(makeMessage("hello", { role: "client", token: rotated.body.token })));
+    await c2.wait((m) => m.type === "hello.ok");
+    const expiryErr = await c2.wait((m) => m.type === "error", 3000);
+    expect(expiryErr.type === "error" && expiryErr.payload.code).toBe("auth_expired");
+    const expiryClose = await waitClose(ws2, 3000);
+    expect(expiryClose.code).toBe(4003);
+    const me = await fetchJson(`${addr.url}/api/me`, {
+      headers: { authorization: `Bearer ${rotated.body.token}` },
+    });
+    expect(me.status).toBe(401);
+  });
+
+  it("revokes hosts via admin endpoint, kicks host/clients and hides revoked hosts", async () => {
+    const { gateway, addr, persistent } = await startTestGateway({
+      config: { adminToken: "admin-secret", commandRateMax: 50 },
+    });
+    cleanup.push(() => gateway.stop());
+    const reg = await registerHost(addr.url, "h_rev");
+    await putPairingCode(addr.url, reg.token!, "343434");
+    const pair = await pairClient(addr.url, "343434");
+    const clientToken = pair.body.token as string;
+
+    const hostWs = trackWs(await connectWs(addr.wsUrl));
+    const hostC = collect(hostWs);
+    hostWs.send(JSON.stringify(makeMessage("hello", { role: "host", hostId: "h_rev", token: reg.token! })));
+    await hostC.wait((m) => m.type === "hello.ok");
+
+    const clientWs = trackWs(await connectWs(addr.wsUrl));
+    const clientC = collect(clientWs);
+    clientWs.send(JSON.stringify(makeMessage("hello", { role: "client", token: clientToken })));
+    await clientC.wait((m) => m.type === "hello.ok");
+    hostWs.send(
+      JSON.stringify(
+        makeMessage("snapshot", {
+          host: makeHostModel("h_rev", [makeSession("s_rev", "h_rev")]),
+          approvals: [],
+        }),
+      ),
+    );
+    await clientC.wait((m) => m.type === "snapshot" && m.payload.host.hostId === "h_rev");
+
+    const cmdEnv = makeMessage("command", {
+      cmdId: "cmd_rev_pending",
+      idempotencyKey: "idem_rev_pending",
+      hostId: "h_rev",
+      sessionId: null,
+      action: "new_session",
+      args: { agent: "fake", projectPath: "/tmp/rev" },
+      issuedBy: "u1",
+      issuedAt: Date.now(),
+    });
+    clientWs.send(JSON.stringify(cmdEnv));
+    await hostC.wait((m) => m.type === "command" && m.payload.cmdId === "cmd_rev_pending");
+
+    const revokeUrl = `${addr.url}/api/hosts/h_rev/revoke`;
+    expect((await fetchJson(revokeUrl, { method: "POST" })).status).toBe(401);
+    expect(
+      (await fetchJson(revokeUrl, { method: "POST", headers: { authorization: "Bearer wrong" } })).status,
+    ).toBe(401);
+    expect(
+      (
+        await fetchJson(`${addr.url}/api/hosts/missing/revoke`, {
+          method: "POST",
+          headers: { authorization: "Bearer admin-secret" },
+        })
+      ).status,
+    ).toBe(404);
+
+    const revoke = await fetchJson(revokeUrl, {
+      method: "POST",
+      headers: { authorization: "Bearer admin-secret" },
+    });
+    expect(revoke.status).toBe(200);
+    expect(revoke.body.ok).toBe(true);
+    expect(typeof revoke.body.revokedAt).toBe("number");
+
+    const hostErr = await hostC.wait((m) => m.type === "error");
+    expect(hostErr.type === "error" && hostErr.payload.code).toBe("host_revoked");
+    expect((await waitClose(hostWs)).code).toBe(4003);
+
+    const pendingAck = await clientC.wait((m) => m.type === "ack" && m.payload.refId === cmdEnv.id);
+    expect(pendingAck.type === "ack" && pendingAck.payload.error?.code).toBe("host_offline");
+    const offline = await clientC.wait(
+      (m) =>
+        m.type === "event" &&
+        m.payload.events.some((e) => e.type === "host.status" && (e.payload as any).status === "offline"),
+    );
+    expect(offline.type).toBe("event");
+
+    const hosts = await fetchJson(`${addr.url}/api/hosts`, {
+      headers: { authorization: `Bearer ${clientToken}` },
+    });
+    expect(hosts.status).toBe(200);
+    expect(hosts.body.hosts).toEqual([]);
+    const boot = await fetchJson(`${addr.url}/api/bootstrap`, {
+      headers: { authorization: `Bearer ${clientToken}` },
+    });
+    expect(boot.status).toBe(404);
+
+    const host2 = trackWs(await connectWs(addr.wsUrl));
+    const host2C = collect(host2);
+    host2.send(JSON.stringify(makeMessage("hello", { role: "host", hostId: "h_rev", token: reg.token! })));
+    const host2Err = await host2C.wait((m) => m.type === "error");
+    expect(host2Err.type === "error" && host2Err.payload.code).toBe("host_revoked");
+    expect((await waitClose(host2)).code).toBe(4003);
+    const audits = await persistent.listAudit();
+    expect(audits.some((a) => a.action === "host_revoke" && a.outcome === "ok" && a.hostId === "h_rev")).toBe(true);
+
+    const noAdmin = await startTestGateway();
+    cleanup.push(() => noAdmin.gateway.stop());
+    const disabled = await fetchJson(`${noAdmin.addr.url}/api/hosts/h_x/revoke`, {
+      method: "POST",
+      headers: { authorization: "Bearer anything" },
+    });
+    expect(disabled.status).toBe(403);
+    expect(disabled.body.error.code).toBe("invalid_command");
+  });
+
+  it("does not consume pairing codes of revoked or missing hosts", async () => {
+    const { gateway, addr, state } = await startTestGateway({
+      config: { adminToken: "adm" },
+    });
+    cleanup.push(() => gateway.stop());
+    const reg = await registerHost(addr.url, "h_rev2");
+    await putPairingCode(addr.url, reg.token!, "454545");
+    const revoke = await fetchJson(`${addr.url}/api/hosts/h_rev2/revoke`, {
+      method: "POST",
+      headers: { authorization: "Bearer adm" },
+    });
+    expect(revoke.status).toBe(200);
+    const pair = await pairClient(addr.url, "454545");
+    expect(pair.status).toBe(403);
+    expect(pair.body.error.code).toBe("host_revoked");
+    expect(await state.peekPairingCode("454545")).toBe("h_rev2");
+    expect(await state.consumePairingCode("454545")).toBe("h_rev2");
+  });
+
+  it("uses only the rightmost X-Forwarded-For hop when trustProxy is enabled", async () => {
+    const { gateway, addr } = await startTestGateway({
+      config: { trustProxy: true, pairingRateMax: 1, pairingRateWindowMs: 60_000 },
+    });
+    cleanup.push(() => gateway.stop());
+    const attempt = (xff: string) =>
+      fetchJson(`${addr.url}/api/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": xff },
+        body: JSON.stringify({ code: "999999" }),
+      });
+    expect((await attempt("1.2.3.4")).status).toBe(401);
+    expect((await attempt("8.8.8.8, 1.2.3.4")).status).toBe(429);
+    expect((await attempt("1.2.3.4, 8.8.8.8")).status).toBe(401);
+  });
+
+  it("marks approvals removed from host snapshots as superseded and limits bootstrap approvals", async () => {
+    const { gateway, addr, state } = await startTestGateway();
+    cleanup.push(() => gateway.stop());
+    const reg = await registerHost(addr.url, "h_sup");
+    await putPairingCode(addr.url, reg.token!, "565656");
+    const pair = await pairClient(addr.url, "565656");
+    const clientToken = pair.body.token as string;
+    const hostWs = trackWs(await connectWs(addr.wsUrl));
+    const hostC = collect(hostWs);
+    hostWs.send(JSON.stringify(makeMessage("hello", { role: "host", hostId: "h_sup", token: reg.token! })));
+    await hostC.wait((m) => m.type === "hello.ok");
+    const clientWs = trackWs(await connectWs(addr.wsUrl));
+    const clientC = collect(clientWs);
+    clientWs.send(JSON.stringify(makeMessage("hello", { role: "client", token: clientToken })));
+    await clientC.wait((m) => m.type === "hello.ok");
+
+    hostWs.send(
+      JSON.stringify(
+        makeMessage("snapshot", {
+          host: makeHostModel("h_sup", [makeSession("s_sup", "h_sup")]),
+          approvals: [APPROVAL],
+        }),
+      ),
+    );
+    await clientC.wait(
+      (m) => m.type === "snapshot" && m.payload.approvals.some((a) => a.approvalId === APPROVAL.approvalId),
+    );
+    hostWs.send(
+      JSON.stringify(
+        makeMessage("snapshot", {
+          host: makeHostModel("h_sup", [makeSession("s_sup", "h_sup")]),
+          approvals: [],
+        }),
+      ),
+    );
+    const supSnap = await clientC.wait(
+      (m) =>
+        m.type === "snapshot" &&
+        m.payload.approvals.some(
+          (a) => a.approvalId === APPROVAL.approvalId && a.status === "superseded",
+        ),
+    );
+    expect(supSnap.type).toBe("snapshot");
+    if (supSnap.type === "snapshot") {
+      const sup = supSnap.payload.approvals.find((a) => a.approvalId === APPROVAL.approvalId)!;
+      expect(sup.revision).toBe(APPROVAL.revision + 1);
+      expect(sup.decidedBy).toBe("host");
+    }
+    const stored = await state.getHostApprovals("h_sup");
+    expect(stored.find((a) => a.approvalId === APPROVAL.approvalId)?.status).toBe("superseded");
+
+    const now = Date.now();
+    const approvals: Approval[] = [];
+    for (let i = 0; i < 3; i++) {
+      approvals.push({
+        ...APPROVAL,
+        approvalId: `a_pending_${i}`,
+        status: "pending",
+        expiresAt: now + 60_000,
+        createdAt: now - i,
+      });
+    }
+    approvals.push({
+      ...APPROVAL,
+      approvalId: "a_expired",
+      status: "pending",
+      expiresAt: now - 1,
+      createdAt: now - 10,
+    });
+    for (let i = 0; i < 205; i++) {
+      approvals.push({
+        ...APPROVAL,
+        approvalId: `a_resolved_${i}`,
+        status: "approved",
+        expiresAt: now + 60_000,
+        createdAt: now - 100 - i,
+      });
+    }
+    await state.setHostApprovals("h_sup", approvals);
+    const boot = await fetchJson(`${addr.url}/api/bootstrap`, {
+      headers: { authorization: `Bearer ${clientToken}` },
+    });
+    expect(boot.status).toBe(200);
+    expect(boot.body.approvals).toHaveLength(200);
+    const ids = boot.body.approvals.map((a: Approval) => a.approvalId);
+    expect(ids).toContain("a_pending_0");
+    expect(ids).toContain("a_pending_1");
+    expect(ids).toContain("a_pending_2");
+    expect(ids).not.toContain("a_expired");
+  });
 });

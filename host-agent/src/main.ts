@@ -1,4 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { randomInt } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -21,16 +31,46 @@ interface LockFile {
 
 function acquireSingleInstanceLock(dataDir: string, hostId: string): () => void {
   const lockPath = path.join(dataDir, "host.lock.json");
-  if (existsSync(lockPath)) {
+  const lock: LockFile = { pid: process.pid, startedAt: Date.now(), hostId };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let fd: number | undefined;
     try {
-      const existing = JSON.parse(readFileSync(lockPath, "utf8")) as LockFile;
-      if (typeof existing.pid === "number" && existing.pid !== process.pid) {
+      fd = openSync(lockPath, "wx", 0o600);
+      writeFileSync(fd, JSON.stringify(lock, null, 2));
+      closeSync(fd);
+      fd = undefined;
+      return () => {
+        try {
+          if (!existsSync(lockPath)) return;
+          const current = JSON.parse(readFileSync(lockPath, "utf8")) as LockFile;
+          if (current.pid === process.pid) rmSync(lockPath, { force: true });
+        } catch {
+          // ignore cleanup error
+        }
+      };
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EEXIST") throw err;
+      let existing: LockFile | null = null;
+      try {
+        existing = JSON.parse(readFileSync(lockPath, "utf8")) as LockFile;
+      } catch {
+        existing = null;
+      }
+      if (existing && typeof existing.pid === "number" && existing.pid !== process.pid) {
         let alive = false;
         try {
           process.kill(existing.pid, 0);
           alive = true;
-        } catch {
-          alive = false;
+        } catch (probeErr) {
+          alive = (probeErr as NodeJS.ErrnoException | undefined)?.code === "EPERM";
         }
         if (alive) {
           throw new Error(
@@ -38,22 +78,14 @@ function acquireSingleInstanceLock(dataDir: string, hostId: string): () => void 
           );
         }
       }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith("宿主已有实例")) throw err;
-      // stale or corrupted lock file: takeover
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // another instance may have taken over; retry atomic create
+      }
     }
   }
-  const lock: LockFile = { pid: process.pid, startedAt: Date.now(), hostId };
-  writeFileSync(lockPath, JSON.stringify(lock, null, 2));
-  return () => {
-    try {
-      if (!existsSync(lockPath)) return;
-      const current = JSON.parse(readFileSync(lockPath, "utf8")) as LockFile;
-      if (current.pid === process.pid) rmSync(lockPath, { force: true });
-    } catch {
-      // ignore cleanup error
-    }
-  };
+  throw new Error(`无法获取宿主单实例锁: ${lockPath}`);
 }
 
 function ensurePairingFile(dataDir: string, hostId: string): { code: string; expiresAt: number } {
@@ -131,6 +163,8 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     port: config.port,
     staticDir: config.staticDir,
     sdkBundlePath: config.sdkBundlePath,
+    localToken: config.localToken,
+    allowedOrigins: config.allowedOrigins,
     heartbeatIntervalMs: config.heartbeatIntervalMs,
   });
 
@@ -141,6 +175,13 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     releaseLock();
     db.close();
     throw err;
+  }
+  const tokenPath = path.join(config.dataDir, "local-token");
+  writeFileSync(tokenPath, addr.token, { mode: 0o600 });
+  try {
+    chmodSync(tokenPath, 0o600);
+  } catch {
+    // best effort permission tightening
   }
 
   let cloudLink: HostCloudLink | undefined;
@@ -167,7 +208,7 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
   );
 
   console.log(`[host-agent] hostId=${hostId} name=${identity.name}`);
-  console.log(`[host-agent] debug-web: ${addr.url}/  ws: ${addr.wsUrl}`);
+  console.log(`[host-agent] debug-web: ${addr.url}/  ws: ${addr.wsUrl}（本机鉴权已启用，令牌见 local-token）`);
   console.log(`[host-agent] dataDir=${config.dataDir}`);
   console.log(`[host-agent] pairing code=${pairing.code} expiresAt=${new Date(pairing.expiresAt).toISOString()} (已写入 pairing.json)`);
   console.log(`[host-agent] adapters=${JSON.stringify(probes)}`);

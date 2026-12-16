@@ -151,6 +151,27 @@ export function sortMessages(messages: readonly MessageRecord[]): MessageRecord[
   return [...messages].sort(comparatorMessages);
 }
 
+function commandFingerprint(
+  action: string,
+  hostId: string,
+  sessionId: string | null,
+  args: Record<string, unknown>,
+): string {
+  const entries = Object.keys(args)
+    .filter((key) => key !== "clientMessageId")
+    .sort()
+    .map((key) => [key, args[key]]);
+  return JSON.stringify([action, hostId, sessionId, entries]);
+}
+
+const COMMAND_RETRY_TTL_MS = 120_000;
+
+interface RetryFingerprint {
+  idempotencyKey: string;
+  clientMessageId?: string;
+  expiresAt: number;
+}
+
 export class Core {
   private state: CoreState;
   private listeners = new Set<(state: CoreState) => void>();
@@ -189,6 +210,7 @@ export class Core {
 
   private queue: Promise<unknown> = Promise.resolve();
   private pending = new Map<string, InternalPendingCommand>();
+  private retryFingerprints = new Map<string, RetryFingerprint>();
   private outOfOrder = new Map<string, Map<number, EventWithReceivedAt>>();
   private nextOrdinal = 1;
 
@@ -536,8 +558,13 @@ export class Core {
       draft.resyncInFlight = false;
     });
     let ws: WebSocketLike;
+    let wsUrl = this.wsUrl;
+    if (this.mode === "local" && this.token) {
+      const sep = wsUrl.includes("?") ? "&" : "?";
+      wsUrl = `${wsUrl}${sep}token=${encodeURIComponent(this.token)}`;
+    }
     try {
-      ws = this.wsFactory(this.wsUrl);
+      ws = this.wsFactory(wsUrl);
     } catch (err) {
       this.handleAttemptFailure(`创建连接失败: ${err instanceof Error ? err.message : String(err)}`);
       return;
@@ -956,6 +983,13 @@ export class Core {
       }
       draft.approvals = nextApprovals;
       if (typeof raw.serverTs === "number") draft.serverTs = raw.serverTs;
+      if (raw.lastSeq && typeof raw.lastSeq === "object") {
+        for (const [sid, seq] of Object.entries(raw.lastSeq)) {
+          if (typeof seq === "number" && Number.isFinite(seq) && seq >= 0) {
+            draft.lastSeq[sid] = Math.max(draft.lastSeq[sid] ?? 0, seq);
+          }
+        }
+      }
       if (raw.push === "webpush" || raw.push === "none") draft.push = raw.push;
       if (typeof raw.focusSessionId === "string") draft.focusSessionId = raw.focusSessionId;
       if (typeof raw.focusApprovalId === "string") draft.focusApprovalId = raw.focusApprovalId;
@@ -1380,10 +1414,9 @@ export class Core {
       };
       return;
     }
-    const hasSame = data.messages.some((m) => m.messageId === messageId);
-    const key = hasSame ? `${messageId}#${ev.seq}` : messageId;
+    if (data.messages.some((m) => m.messageId === messageId && m.final)) return;
     data.messages.push({
-      key,
+      key: messageId,
       messageId,
       role: "assistant",
       content: delta,
@@ -1407,13 +1440,22 @@ export class Core {
     const interrupted = payload.interrupted === true;
     const hasSame = data.messages.some((m) => m.messageId === messageId);
 
+    const clientMessageId = typeof payload?.clientMessageId === "string" ? payload.clientMessageId : "";
     if (role === "user") {
-      const oi = data.messages.findIndex(
-        (m) => m.optimistic && m.role === "user" && m.content === content,
-      );
+      let oi = clientMessageId
+        ? data.messages.findIndex(
+            (m) => m.optimistic && m.role === "user" && m.clientMessageId === clientMessageId,
+          )
+        : -1;
+      if (oi < 0) {
+        oi = data.messages.findIndex(
+          (m) => m.optimistic && m.role === "user" && m.content === content,
+        );
+      }
       if (oi >= 0) {
         const prev = data.messages[oi];
         const key = hasSame ? `${messageId}#${ev.seq}` : messageId;
+        const effectiveClientMessageId = clientMessageId || prev.clientMessageId;
         data.messages.splice(oi, 1, {
           key,
           messageId,
@@ -1425,6 +1467,7 @@ export class Core {
           lastSeq: ev.seq,
           updatedAt: ev.ts,
           ordinal: prev.ordinal,
+          ...(effectiveClientMessageId ? { clientMessageId: effectiveClientMessageId } : {}),
         });
         return;
       }
@@ -1720,7 +1763,9 @@ export class Core {
   ): Promise<CommandAck> {
     this.ensureOnlineForAction();
     const createdAt = this.now();
-    const idempotencyKey = newId();
+    const fingerprint = commandFingerprint(action, hostId, sessionId, args);
+    const retry = this.lookupRetryFingerprint(fingerprint);
+    const idempotencyKey = retry?.idempotencyKey ?? newId();
     const cmdId = newId();
     const envelopeId = newId();
     let resolveFn!: (ack: CommandAck) => void;
@@ -1828,12 +1873,38 @@ export class Core {
   private handleCommandTimeout(idempotencyKey: string): void {
     const entry = this.pending.get(idempotencyKey);
     if (!entry) return;
+    const fingerprint = commandFingerprint(entry.action, entry.hostId, entry.sessionId, entry.args);
+    this.retryFingerprints.set(fingerprint, {
+      idempotencyKey: entry.idempotencyKey,
+      ...(typeof entry.args.clientMessageId === "string"
+        ? { clientMessageId: entry.args.clientMessageId }
+        : {}),
+      expiresAt: this.now() + COMMAND_RETRY_TTL_MS,
+    });
     this.settleCommandFailure(entry, {
       code: "timeout",
       message: "命令确认超时",
       details: { action: entry.action },
       at: this.now(),
     });
+  }
+
+  private lookupRetryFingerprint(fingerprint: string): RetryFingerprint | undefined {
+    const record = this.retryFingerprints.get(fingerprint);
+    if (!record) return undefined;
+    if (record.expiresAt <= this.now()) {
+      this.retryFingerprints.delete(fingerprint);
+      return undefined;
+    }
+    return record;
+  }
+
+  private clearRetryFingerprint(entry: InternalPendingCommand): void {
+    const fingerprint = commandFingerprint(entry.action, entry.hostId, entry.sessionId, entry.args);
+    const record = this.retryFingerprints.get(fingerprint);
+    if (record?.idempotencyKey === entry.idempotencyKey) {
+      this.retryFingerprints.delete(fingerprint);
+    }
   }
 
   private handleAck(payload: any): void {
@@ -1931,6 +2002,7 @@ export class Core {
   private settleCommandSuccess(entry: InternalPendingCommand, ack: CommandAck): void {
     if (!this.pending.has(entry.idempotencyKey)) return;
     this.pending.delete(entry.idempotencyKey);
+    this.clearRetryFingerprint(entry);
     if (entry.timer !== null) clearTimeout(entry.timer);
     this.mutate((draft) => {
       delete draft.pending[entry.idempotencyKey];
@@ -1965,6 +2037,7 @@ export class Core {
   ): void {
     if (!this.pending.has(entry.idempotencyKey)) return;
     this.pending.delete(entry.idempotencyKey);
+    if (error.code !== "timeout") this.clearRetryFingerprint(entry);
     if (entry.timer !== null) clearTimeout(entry.timer);
     this.mutate((draft) => {
       delete draft.pending[entry.idempotencyKey];
@@ -2023,7 +2096,12 @@ export class Core {
     }
     const hostId = this.resolveHostId(input.hostId, input.sessionId);
     if (!hostId) throw new CoreActionError("invalid_command", "无法确定目标主机");
-    const clientMessageId = input.clientMessageId ?? newId();
+    const probeArgs: Record<string, unknown> = { text };
+    if (input.attachments) probeArgs.attachments = input.attachments;
+    const retry = this.lookupRetryFingerprint(
+      commandFingerprint("send_message", hostId, input.sessionId, probeArgs),
+    );
+    const clientMessageId = retry?.clientMessageId ?? input.clientMessageId ?? newId();
     const args: Record<string, unknown> = { text, clientMessageId };
     if (input.attachments) args.attachments = input.attachments;
     return this.createPending("send_message", hostId, input.sessionId, args, (entry, draft) => {

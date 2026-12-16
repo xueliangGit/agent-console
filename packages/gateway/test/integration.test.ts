@@ -65,7 +65,7 @@ function trackSocket(ws: WebSocket): WebSocket {
   return ws;
 }
 
-async function setup(opts?: { config?: Partial<GatewayConfig> }) {
+async function setup(opts?: { config?: Partial<GatewayConfig>; log?: (message: string) => void }) {
   const dir = await import("node:fs").then((fs) => fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "gw-int-")));
   cleanups.push(async () => {
     const fs = await import("node:fs");
@@ -126,7 +126,7 @@ async function setup(opts?: { config?: Partial<GatewayConfig> }) {
     heartbeatJitterMs: 0,
     uploadBatchMs: 20,
     snapshotThrottleMs: 30,
-    log: () => {},
+    log: opts?.log ?? (() => {}),
   });
   cloud.start();
   cleanups.push(() => cloud.stop());
@@ -569,6 +569,109 @@ describe("gateway + host-cloud-link integration", () => {
     );
     expect(pairedFresh.hostIds).toEqual([TEST_HOST_ID]);
   }, 20000);
+
+  it("stops reconnecting after admin host revocation and reports auth_error", async () => {
+    const { holder, pairing, cloud } = await setup({ config: { adminToken: "admin-secret" } });
+    const url = holder.addr.url;
+    await waitFor(() => holder.gateway.state.isHostOnline(TEST_HOST_ID), { timeout: 4000 });
+    const paired = await pairUntil(url, pairing.current.code);
+    const client = await openClient(holder.addr.wsUrl, paired.token);
+
+    const revoke = await fetchJson(`${url}/api/hosts/${TEST_HOST_ID}/revoke`, {
+      method: "POST",
+      headers: { authorization: "Bearer admin-secret" },
+    });
+    expect(revoke.status).toBe(200);
+    await waitFor(() => cloud.currentStatus === "auth_error", {
+      timeout: 3000,
+      label: "cloud auth_error after revoke",
+    });
+    await client.c.wait(
+      (m) =>
+        m.type === "event" &&
+        m.payload.events.some(
+          (e) => e.type === "host.status" && (e.payload as any).status === "offline",
+        ),
+      3000,
+    );
+
+    await new Promise((r) => setTimeout(r, 300));
+    const health = await fetchJson(`${url}/healthz`);
+    expect(health.body.hostsConnected).toBe(0);
+    expect(cloud.currentStatus).toBe("auth_error");
+
+    pairing.current = { code: "246811", expiresAt: Date.now() + 60_000 };
+    await cloud.refreshPairing();
+    const pairAttempt = await fetchJson(`${url}/api/pair`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: "246811" }),
+    });
+    expect(pairAttempt.status).toBe(401);
+  }, 10000);
+
+  it("replays missed events from the host archive when gateway state is empty", async () => {
+    const { core, holder, config, persistent, cloud, pairing } = await setup();
+    const url = holder.addr.url;
+    await waitFor(() => holder.gateway.state.isHostOnline(TEST_HOST_ID), { timeout: 4000 });
+    await pairUntil(url, pairing.current.code);
+    const createAck = await core.handleCommand(
+      makeCommand({ action: "new_session", args: { agent: "fake", projectPath: "/tmp/replay-test" } }, null),
+    );
+    const sessionId = (createAck.result as { sessionId: string }).sessionId;
+    const ev = core.store.emit(sessionId, "session.status", { status: "running" });
+    await waitFor(
+      async () => (await holder.gateway.state.getEventsAfter(sessionId, 0)).lastSeq >= ev.seq,
+      { timeout: 4000, label: "event received by gateway" },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+
+    const freshState = new MemoryStateStore();
+    await restartGateway(holder, config, freshState, persistent);
+    await waitFor(() => cloud.isConnected, { timeout: 5000, label: "host connected after restart" });
+    await waitFor(
+      async () => (await freshState.getEventsAfter(sessionId, 0)).lastSeq >= ev.seq,
+      { timeout: 5000, label: "replayed event on fresh gateway" },
+    );
+    const stored = await freshState.getEventsAfter(sessionId, 0);
+    expect(stored.events.some((e) => e.seq === ev.seq && e.type === "session.status")).toBe(true);
+  }, 15000);
+
+  it("logs degradation when the host archive gap cannot be replayed", async () => {
+    const logs: string[] = [];
+    const { core, holder, config, persistent, cloud, pairing } = await setup({
+      log: (m) => logs.push(m),
+    });
+    const url = holder.addr.url;
+    await waitFor(() => holder.gateway.state.isHostOnline(TEST_HOST_ID), { timeout: 4000 });
+    await pairUntil(url, pairing.current.code);
+    const createAck = await core.handleCommand(
+      makeCommand({ action: "new_session", args: { agent: "fake", projectPath: "/tmp/degrade-test" } }, null),
+    );
+    const sessionId = (createAck.result as { sessionId: string }).sessionId;
+
+    await cloud.stop();
+    let lastSeq = 0;
+    for (let i = 0; i < 205; i += 1) {
+      lastSeq = core.store.emit(sessionId, "session.status", { status: "running" }).seq;
+    }
+    const freshState = new MemoryStateStore();
+    await restartGateway(holder, config, freshState, persistent);
+    cloud.start();
+    await waitFor(
+      () => logs.some((line) => line.includes("无法覆盖网关缺口") || line.includes("降级")),
+      { timeout: 5000, label: "degraded replay log" },
+    );
+    await waitFor(
+      async () => {
+        const snap = await holder.gateway.state.getHostSnapshot(TEST_HOST_ID);
+        return (snap?.sessions.find((s) => s.sessionId === sessionId)?.lastSeq ?? 0) >= lastSeq;
+      },
+      { timeout: 5000, label: "snapshot with high lastSeq" },
+    );
+    const ring = await freshState.getEventsAfter(sessionId, 0);
+    expect(ring.events).toHaveLength(0);
+  }, 15000);
 });
 
 describe("normalizeGatewayUrl", () => {

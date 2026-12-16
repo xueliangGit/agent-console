@@ -81,6 +81,7 @@ export class MemoryStateStore implements GatewayStateStore {
   async appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<boolean> {
     const currentLast = this.lastSeq.get(sessionId) ?? 0;
     if (event.seq <= currentLast) return false;
+    if (currentLast > 0 && event.seq !== currentLast + 1) return false;
     this.lastSeq.set(sessionId, event.seq);
     const now = Date.now();
     let ring = this.rings.get(sessionId);
@@ -120,6 +121,11 @@ export class MemoryStateStore implements GatewayStateStore {
     if (existing && existing.value !== hostId) return false;
     this.pairing.set(code, { value: hostId, expiresAt: Date.now() + ttlMs });
     return true;
+  }
+
+  async peekPairingCode(code: string): Promise<string | null> {
+    const existing = this.prune(this.pairing, code);
+    return existing ? existing.value : null;
   }
 
   async consumePairingCode(code: string): Promise<string | null> {

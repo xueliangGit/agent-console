@@ -48,9 +48,20 @@ function showNotice(text, isError = false) {
   showNotice.timer = setTimeout(() => el.classList.add("hidden"), 6000);
 }
 
+function localToken() {
+  return document.querySelector('meta[name="agent-console-local-token"]')?.content || "";
+}
+
+function authHeaders(extra = {}) {
+  const token = localToken();
+  return token ? { ...extra, authorization: `Bearer ${token}` } : extra;
+}
+
 function wsUrl() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${location.host}/ws`;
+  const token = localToken();
+  const base = `${proto}//${location.host}/ws`;
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
 function connect() {
@@ -194,7 +205,7 @@ async function hydrateHistory() {
   try {
     const res = await fetch("/api/resync", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({ hostId: state.hostId, afterSeq }),
     });
     const data = await res.json();
@@ -348,7 +359,7 @@ function scheduleRefresh(immediate = false) {
 
 async function refreshBootstrap() {
   try {
-    const res = await fetch("/api/bootstrap");
+    const res = await fetch("/api/bootstrap", { headers: authHeaders() });
     const snap = await res.json();
     applySnapshot(snap);
     render();
@@ -359,7 +370,7 @@ async function refreshBootstrap() {
 
 async function refreshProbes() {
   try {
-    const res = await fetch("/api/probes");
+    const res = await fetch("/api/probes", { headers: authHeaders() });
     const data = await res.json();
     state.adapters = data.adapters || [];
     const select = $("new-agent");

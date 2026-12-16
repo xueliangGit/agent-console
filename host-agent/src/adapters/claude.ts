@@ -288,10 +288,7 @@ class ClaudeRuntime implements AdapterSession {
         ...(typeof msg.total_cost_usd === "number" ? { estimatedCostUsd: msg.total_cost_usd } : {}),
       };
       this.sink({ kind: "usage", usage });
-      const interrupted = msg.subtype === "error_during_execution";
-      if (!msg.is_error || interrupted) {
-        this.sink({ kind: "status", status: "idle", step: null });
-      }
+      this.sink({ kind: "status", status: "idle", step: null });
       return;
     }
     if (type === "control_response") {

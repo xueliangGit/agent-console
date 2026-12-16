@@ -123,11 +123,14 @@ describe("MemoryStateStore", () => {
     expect(await store.setPairingCode("123456", "h_1", 1000)).toBe(true);
     expect(await store.setPairingCode("123456", "h_2", 1000)).toBe(false);
     expect(await store.setPairingCode("123456", "h_1", 1000)).toBe(true);
+    expect(await store.peekPairingCode("123456")).toBe("h_1");
     expect(await store.consumePairingCode("123456")).toBe("h_1");
+    expect(await store.peekPairingCode("123456")).toBeNull();
     expect(await store.consumePairingCode("123456")).toBeNull();
 
     expect(await store.setPairingCode("654321", "h_1", 1000)).toBe(true);
     vi.advanceTimersByTime(1001);
+    expect(await store.peekPairingCode("654321")).toBeNull();
     expect(await store.consumePairingCode("654321")).toBeNull();
   });
 
@@ -161,6 +164,7 @@ describe("MemoryStateStore", () => {
     const store = new MemoryStateStore();
     expect(await store.appendEvent("s1", makeEvent(1), 5000, 3)).toBe(true);
     expect(await store.appendEvent("s1", makeEvent(1), 5000, 3)).toBe(false);
+    expect(await store.appendEvent("s1", makeEvent(3), 5000, 3)).toBe(false);
     expect(await store.appendEvent("s1", makeEvent(2), 5000, 3)).toBe(true);
     expect(await store.appendEvent("s1", makeEvent(3), 5000, 3)).toBe(true);
     expect(await store.appendEvent("s1", makeEvent(4), 5000, 3)).toBe(true);

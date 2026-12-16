@@ -21,6 +21,7 @@ import {
   type SignalSink,
 } from "../adapters/types.js";
 import type { SessionStore } from "../state/session-store.js";
+import type { HostDatabase } from "../storage/db.js";
 import { ApprovalManager } from "./approval-manager.js";
 
 export interface RunnerOps {
@@ -28,6 +29,7 @@ export interface RunnerOps {
   servicesFor(sessionId: string): RuntimeServices;
   resolveProject?: typeof resolveProjectIdentity;
   maxConcurrentSessions?: number;
+  db?: HostDatabase;
 }
 
 interface RuntimeEntry {
@@ -62,6 +64,7 @@ export class CommandRunner {
   private runtimes = new Map<string, RuntimeEntry>();
   private idempotency = new Map<string, CommandAck>();
   private idempotencyOrder: string[] = [];
+  private inFlight = new Map<string, Promise<CommandAck>>();
 
   constructor(
     private readonly store: SessionStore,
@@ -69,14 +72,43 @@ export class CommandRunner {
     private readonly approvals: ApprovalManager,
     private readonly hostId: string,
     private readonly ops: RunnerOps,
-  ) {}
+  ) {
+    if (ops.db) {
+      try {
+        for (const entry of ops.db.loadCommandIdempotency(IDEMPOTENCY_WINDOW)) {
+          this.idempotency.set(entry.key, entry.ack);
+          this.idempotencyOrder.push(entry.key);
+        }
+      } catch (err) {
+        console.error(
+          "[runner] 加载命令幂等缓存失败:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+  }
 
   private remember(key: string, ack: CommandAck): void {
     if (!this.idempotency.has(key)) this.idempotencyOrder.push(key);
     this.idempotency.set(key, ack);
+    try {
+      this.ops.db?.saveCommandIdempotency(key, ack);
+    } catch (err) {
+      console.error(
+        "[runner] 持久化命令幂等结果失败:",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
     while (this.idempotencyOrder.length > IDEMPOTENCY_WINDOW) {
       const oldest = this.idempotencyOrder.shift();
-      if (oldest !== undefined) this.idempotency.delete(oldest);
+      if (oldest !== undefined) {
+        this.idempotency.delete(oldest);
+        try {
+          this.ops.db?.deleteCommandIdempotency(oldest);
+        } catch {
+          // best effort cleanup
+        }
+      }
     }
   }
 
@@ -115,41 +147,57 @@ export class CommandRunner {
       if (cached) {
         return { ...cached, status: "duplicate", cmdId: cmd.cmdId };
       }
-    }
-
-    let ack: CommandAck;
-    if (cmd.hostId !== this.hostId) {
-      ack = commandAck(
-        cmd,
-        "rejected",
-        undefined,
-        errorInfo("host_offline", `命令目标主机不匹配: ${cmd.hostId}`),
-      );
-    } else {
-      try {
-        ack = await this.execute(cmd);
-      } catch (err) {
-        if (err instanceof UnsupportedCapabilityError) {
-          ack = commandAck(cmd, "rejected", undefined, errorInfo("unsupported_capability", err.message));
-        } else if (err instanceof AdapterError) {
-          ack = commandAck(
-            cmd,
-            "rejected",
-            undefined,
-            errorInfo(err.code as ErrorCode, err.message, err.details),
-          );
-        } else {
-          ack = commandAck(
-            cmd,
-            "rejected",
-            undefined,
-            errorInfo("internal_error", err instanceof Error ? err.message : String(err)),
-          );
-        }
+      const inflight = this.inFlight.get(cmd.idempotencyKey);
+      if (inflight) {
+        const ack = await inflight;
+        return { ...ack, status: "duplicate", cmdId: cmd.cmdId };
       }
     }
-    this.remember(cmd.idempotencyKey, ack);
-    return ack;
+
+    const pending = (async () => {
+      let ack: CommandAck;
+      if (cmd.hostId !== this.hostId) {
+        ack = commandAck(
+          cmd,
+          "rejected",
+          undefined,
+          errorInfo("host_offline", `命令目标主机不匹配: ${cmd.hostId}`),
+        );
+      } else {
+        try {
+          ack = await this.execute(cmd);
+        } catch (err) {
+          if (err instanceof UnsupportedCapabilityError) {
+            ack = commandAck(cmd, "rejected", undefined, errorInfo("unsupported_capability", err.message));
+          } else if (err instanceof AdapterError) {
+            ack = commandAck(
+              cmd,
+              "rejected",
+              undefined,
+              errorInfo(err.code as ErrorCode, err.message, err.details),
+            );
+          } else {
+            ack = commandAck(
+              cmd,
+              "rejected",
+              undefined,
+              errorInfo("internal_error", err instanceof Error ? err.message : String(err)),
+            );
+          }
+        }
+      }
+      this.remember(cmd.idempotencyKey, ack);
+      return ack;
+    })();
+
+    if (cmd.idempotencyKey) this.inFlight.set(cmd.idempotencyKey, pending);
+    try {
+      return await pending;
+    } finally {
+      if (cmd.idempotencyKey && this.inFlight.get(cmd.idempotencyKey) === pending) {
+        this.inFlight.delete(cmd.idempotencyKey);
+      }
+    }
   }
 
   private requireSession(cmd: Command, sessionId: string | null): Session | CommandAck {
@@ -248,6 +296,7 @@ export class CommandRunner {
       localUser: process.env.USER ?? process.env.LOGNAME,
     });
 
+    let spawned: AdapterSession | undefined;
     try {
       const handle = await adapter.spawn({
         sessionId,
@@ -257,6 +306,7 @@ export class CommandRunner {
         sink: this.ops.createSink(sessionId),
         services: this.ops.servicesFor(sessionId),
       });
+      spawned = handle;
       this.runtimes.set(sessionId, { adapterId: adapter.id, handle });
       if (cmd.args.initialPrompt) {
         await this.sendIntoSession(session, cmd.args.initialPrompt);
@@ -266,13 +316,21 @@ export class CommandRunner {
         session: this.store.getSession(sessionId) ?? session,
       });
     } catch (err) {
+      if (spawned) {
+        try {
+          await spawned.dispose();
+        } catch {
+          // best effort cleanup
+        }
+      }
+      this.runtimes.delete(sessionId);
       const message = err instanceof Error ? err.message : String(err);
       this.store.emit(sessionId, "session.ended", { reason: "error", summary: message });
       return commandAck(cmd, "rejected", { sessionId }, errorInfo("internal_error", message));
     }
   }
 
-  private async sendIntoSession(session: Session, text: string): Promise<void> {
+  private async sendIntoSession(session: Session, text: string, clientMessageId?: string): Promise<void> {
     const entry = this.runtimes.get(session.sessionId);
     if (!entry || !entry.handle.alive) {
       throw new AdapterError("session_not_found", "会话进程未在运行");
@@ -287,6 +345,7 @@ export class CommandRunner {
       messageId: generateUserMessageId(),
       content: text,
       role: "user",
+      ...(clientMessageId ? { clientMessageId } : {}),
     });
     await entry.handle.send(text);
   }
@@ -328,7 +387,7 @@ export class CommandRunner {
       );
     }
     try {
-      await this.sendIntoSession(s, cmd.args.text);
+      await this.sendIntoSession(s, cmd.args.text, cmd.args.clientMessageId);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.store.emit(s.sessionId, "message.rejected", {

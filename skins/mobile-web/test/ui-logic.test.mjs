@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
+  allowRuleStatus,
+  allowRuleStatusLabel,
+  allowRulesHtml,
   approvalButtons,
   approvalCardHtml,
   approvalRiskLabel,
@@ -289,11 +293,132 @@ test("highRiskModalHtml contains wrapping command block and hold button", () => 
   );
   assert.match(html, /modal-cmd/);
   assert.match(html, /cmd-block/);
+  assert.match(html, /high-risk-backdrop/);
+  assert.match(html, /high-risk-modal/);
+  assert.match(html, /aria-modal="true"/);
   assert.match(html, /id="hold-approve-btn"/);
   assert.match(html, /data-long-press="true"/);
   assert.match(html, /&lt;command&gt;/);
   assert.match(html, /data-action="reject"/);
   assert.equal(highRiskModalHtml(null), "");
+});
+
+test("allowRulesHtml lists active/revoked/expired rules with revoke only for active", () => {
+  const now = 10_000;
+  const rules = [
+    {
+      ruleId: "r_revoked",
+      sessionId: "s1",
+      tool: "Write",
+      commandPattern: "<script>",
+      createdAt: 1000,
+      expiresAt: 50_000,
+      revokedAt: 5000,
+    },
+    {
+      ruleId: "r_active",
+      sessionId: "s1",
+      tool: "Bash",
+      commandPattern: "ls -la",
+      createdAt: 2000,
+      expiresAt: 70_000,
+      revokedAt: null,
+    },
+    {
+      ruleId: "r_expired",
+      sessionId: "s2",
+      tool: "Bash",
+      commandPattern: "pwd",
+      createdAt: 1000,
+      expiresAt: 9000,
+      revokedAt: null,
+    },
+  ];
+  assert.equal(allowRuleStatus(rules[1], now), "active");
+  assert.equal(allowRuleStatus(rules[0], now), "revoked");
+  assert.equal(allowRuleStatus(rules[2], now), "expired");
+  assert.equal(allowRuleStatusLabel(rules[1], now), "生效中");
+  assert.equal(allowRuleStatusLabel(rules[0], now), "已撤销");
+  assert.equal(allowRuleStatusLabel(rules[2], now), "已过期");
+
+  const html = allowRulesHtml(rules, now, { includeSession: true });
+  assert.match(html, /放行规则（1 生效 \/ 3）/);
+  assert.match(html, /data-action="revoke-allow" data-rule-id="r_active" data-session-id="s1"/);
+  assert.equal((html.match(/data-action="revoke-allow"/g) ?? []).length, 1);
+  assert.match(html, /已撤销/);
+  assert.match(html, /已过期/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /会话 s1/);
+  assert.match(html, /会话 s2/);
+  assert.ok(html.indexOf("r_active") < html.indexOf("r_expired"));
+  assert.equal(allowRulesHtml([], now), "");
+  assert.equal(allowRulesHtml(null, now), "");
+});
+
+test("mobile layout uses fixed viewport shell with internal message scrolling", () => {
+  const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const block = (selector) => {
+    const match = css.match(new RegExp(`(?:^|\\n)${selector}\\s*\\{([^}]*)\\}`));
+    assert.ok(match, `missing CSS block ${selector}`);
+    return match[1];
+  };
+  const appCss = block("\\.app");
+  assert.match(appCss, /height:\s*100dvh/);
+  assert.match(appCss, /overflow:\s*hidden/);
+  assert.doesNotMatch(appCss, /min-height:/);
+  const bodyCss = [...css.matchAll(/(?:^|\n)body\s*\{([^}]*)\}/g)]
+    .map((match) => match[1])
+    .find((blockText) => /100dvh/.test(blockText));
+  assert.ok(bodyCss, "missing body height 100dvh block");
+  assert.match(bodyCss, /height:\s*100dvh/);
+  const htmlBlock = css.match(/html,\s*body\s*\{([^}]*)\}/);
+  assert.ok(htmlBlock && /height:\s*100%/.test(htmlBlock[1]));
+  assert.match(block("\\.messages"), /flex:\s*1/);
+  assert.match(block("\\.messages"), /min-height:\s*0/);
+  assert.match(block("\\.messages"), /overflow-y:\s*auto/);
+  assert.match(block("\\.composer"), /flex:\s*none/);
+  assert.match(block("\\.chat-topbar"), /flex:\s*none/);
+  assert.match(block("\\.approvals-section"), /flex:\s*none/);
+  assert.match(block("\\.session-extras"), /flex:\s*none/);
+  const messagesIndex = html.indexOf('id="messages"');
+  const composerIndex = html.indexOf('id="composer"');
+  assert.ok(messagesIndex > 0 && composerIndex > messagesIndex);
+});
+
+test("high-risk screen is full-bleed red rather than centered dark card", () => {
+  const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  const block = (selector) => {
+    const match = css.match(new RegExp(`${selector}\\s*\\{([^}]*)\\}`));
+    assert.ok(match, `missing CSS block ${selector}`);
+    return match[1];
+  };
+  const backdrop = block("\\.high-risk-backdrop");
+  assert.match(backdrop, /padding:\s*0/);
+  assert.match(backdrop, /align-items:\s*stretch/);
+  assert.match(backdrop, /background:\s*#7f1d1d/);
+  const modal = block("\\.high-risk-modal");
+  assert.match(modal, /width:\s*100%/);
+  assert.match(modal, /height:\s*100%/);
+  assert.match(modal, /border-radius:\s*0/);
+  assert.match(modal, /border:\s*none/);
+});
+
+test("mobile app restores token expiry, clears stale errors and wires rule revoke", () => {
+  const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  assert.match(app, /setCredentials\(\{[\s\S]*?tokenExpiresAt:\s*creds\.tokenExpiresAt/);
+  assert.match(app, /state\.me\?\.tokenExpiresAt/);
+  const inputFn = app.slice(
+    app.indexOf("function onDocumentInput"),
+    app.indexOf("function onVisibilityChange"),
+  );
+  assert.match(inputFn, /id === "pair-code"/);
+  assert.match(inputFn, /clearConnectMessages\(\)/);
+  assert.match(app, /core\.revokeAllow\(ruleId/);
+  assert.match(app, /action === "revoke-allow"/);
+  assert.match(app, /allowRulesHtml\(/);
+  assert.match(app, /prevScrollTop/);
 });
 
 test("long press machine requires full duration and cancels on release", () => {

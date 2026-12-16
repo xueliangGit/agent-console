@@ -354,6 +354,26 @@ describe("Claude Code adapter with mock CLI (hooks + stream-json)", () => {
     );
   }, 25_000);
 
+  it("returns to idle after a non-exit error result and accepts the next turn", async () => {
+    const { core } = setup();
+    const { sessionId } = await newClaudeSession(core, "soft-error");
+    const send = await core.handleCommand(
+      makeCommand({ action: "send_message", args: { text: "!soft-error" } }, sessionId),
+    );
+    expect(send.status).toBe("accepted");
+    await waitFor(() => core.store.getSession(sessionId)?.status === "idle", {
+      timeout: 8000,
+      label: "idle after soft error result",
+    });
+    await core.handleCommand(
+      makeCommand({ action: "send_message", args: { text: "no-tool after soft error" } }, sessionId),
+    );
+    await waitFor(() => allMessageContent(core, sessionId).includes("已完成：no-tool after soft error"), {
+      timeout: 8000,
+      label: "turn after soft error",
+    });
+  }, 15_000);
+
   it("marks dangerMode and approval none when CLAUDE_DANGEROUS_MODE=1", async () => {
     setEnv("CLAUDE_BIN", mockCliPath());
     setEnv("CLAUDE_DANGEROUS_MODE", "1");

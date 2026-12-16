@@ -8,6 +8,7 @@ export interface GatewayConfig {
   host: string;
   port: number;
   enrollSecret?: string;
+  adminToken?: string;
   stateBackend: "memory" | "redis";
   redisUrl?: string;
   redisKeyPrefix: string;
@@ -58,6 +59,7 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
     host: env.GATEWAY_HOST || "0.0.0.0",
     port,
     enrollSecret: env.GATEWAY_ENROLL_SECRET || undefined,
+    adminToken: env.GATEWAY_ADMIN_TOKEN || undefined,
     stateBackend,
     redisUrl: env.REDIS_URL || undefined,
     redisKeyPrefix: env.REDIS_KEY_PREFIX || "ac:",

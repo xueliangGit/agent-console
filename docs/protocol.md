@@ -19,9 +19,9 @@ Event 类型（13）：`message.delta`、`message.final`、`tool.requested`、`t
 
 - `message.final` 的 `role` 为 `assistant | user | system`。Host 在把用户文本转发给适配器前，先写入一条 `role:"user"` 的 `message.final`（messageId 使用 `u_` 前缀），用于持久化用户消息并支持 bootstrap/resync 与多端回放；适配器随后产生 assistant 的 `message.delta` / `message.final`。
 - `message.final.payload.interrupted?: boolean` 为可选终态标记。会话在流式输出中途被 `stop` 或进程退出（`session.ended`）时，Host 会在写入 `session.ended` 前，为所有未完成的 streaming 消息补发一条 `message.final`：`messageId` 与原流一致、`content` 为已累积内容、`role` 保持原值、`interrupted:true`，seq 位于 `session.ended` 之前；reducer 与客户端收到 `session.ended`（或 done/failed 状态）时也应对仍 open 的消息做终态收敛。debug-web 对 `interrupted` 消息显示 `interrupted` 标签而非 `streaming`，resume 后保持终态。
-- `messageId` 必须在会话内全局唯一，适配器重建/恢复进程后不得复用旧 ID（结构化适配器应在 ID 中包含进程世代信息；Claude 适配器见 `docs/adapters.md`）。客户端保存消息历史时不能简单按 `messageId` 覆盖旧消息，应以 `seq` 或带 `seq` 的不冲突键区分同 ID 的不同事件。
+- `messageId` 必须在会话内全局唯一，适配器重建/恢复进程后不得复用旧 ID（结构化适配器应在 ID 中包含进程世代信息；Claude 适配器见 `docs/adapters.md`）。Host reducer 以 `messageId` 为 map 键，同 ID 的 `message.final` 会覆盖当前消息且不保留历史，因此适配器不得复用 ID；Core SDK 在客户端投影中做更宽松的兼容：未完成 streaming 被 final 替换、已存在 final 后迟到的 delta 被忽略、同 ID 出现新的 final 时以 `messageId#seq` 作为不冲突 key 保留历史、用户消息 final 优先按 `clientMessageId` 匹配并替换乐观消息（否则按内容匹配，仍替换单条）；`finalizeOpenMessages` 在会话结束/停止/快照失效时把未完成消息标记 `final+interrupted`。
 
-Command 动作（8，含评审新增 `revoke_allow`）：`send_message`、`approve`、`reject`、`always_allow`、`stop`、`new_session`、`resume`、`revoke_allow`。`approve/reject/always_allow` 可带 `expectedRevision`；`stop` 可带 `expectedStatus`。Host 保留最近 100 条 `idempotencyKey` 去重。
+Command 动作（8，含评审新增 `revoke_allow`）：`send_message`、`approve`、`reject`、`always_allow`、`stop`、`new_session`、`resume`、`revoke_allow`。`approve/reject/always_allow` 可带 `expectedRevision`；`stop` 可带 `expectedStatus`。Host 保留最近 100 条 `idempotencyKey` 去重并持久化到 SQLite `command_idempotency` 表（重启后可命中），并发同 key 请求通过 `inFlight` Promise 合并并复用既有 ack。
 
 ## 2. 统一信封
 
@@ -31,11 +31,13 @@ Command 动作（8，含评审新增 `revoke_allow`）：`send_message`、`appro
 
 ## 3. 同步三段式
 
-1. `GET /api/bootstrap`（或 hello.ok 内 snapshot）：全量 host / hosts（内嵌 sessions）/ approvals / lastSeq / push / focusSessionId。
+1. `GET /api/bootstrap`（或 hello.ok 内 snapshot）：全量 host / hosts（内嵌 sessions）/ approvals / lastSeq / push / focusSessionId。`lastSeq` 取 `Math.max(base.lastSeq, ring.lastSeq)`；审批最多返回 200 条（pending 优先，resolved 保留最近），过期 pending 被过滤。
 2. client-link 从当前 `now` 接收 `event` 增量（单调 seq）。
-3. 重连带本地 seq 调 `POST /api/resync` `{ hostId, afterSeq }`；主机环形缓冲可覆盖时返回 `mode: "delta"` + 缺失事件，取不到返回 `mode: "needSnapshot"`，客户端回退 bootstrap。
+3. 重连带本地 seq 调 `POST /api/resync` `{ hostId, afterSeq }`；事件环可覆盖时返回 `mode: "delta"` + 缺失事件，取不到返回 `mode: "needSnapshot"`；判定规则：若 `afterSeq > seq` 或 `ring.earliestSeq === null` 或 `ring.earliestSeq > afterSeq + 1`（存在无法补齐的缺口）则 `needSnapshot` 并返回 `omittedCount`，否则返回去重排序后的 delta 事件，客户端回退 bootstrap 并标记 `gapAfterSnapshot`。事件环仅保留短期内存/Redis 缓冲（200 条/10 分钟 TTL），不提供持久事件历史与分页。
+4. Host 重连 `hello` 时上报各会话 `lastSeq`；若某会话 Host 侧 seq 高于网关事件环 `lastSeq`，`hello.ok` 返回 `resume:false` 与 `replay:{sessionId: ring.lastSeq}`，Host 用本地 SQLite/环事件补发；若本地环也无法覆盖缺口（`needSnapshot`），Host 记录含“无法覆盖网关缺口…降级”的日志并等待后续快照/resync。Host 事件上报后网关按会话 seq 去重 append，并在 `ack.payload.result` 返回 `{accepted, deduped}`。
+5. Host 快照中缺失的旧 pending 审批在网关侧标记为 `superseded`（revision 递增、decidedOn:"superseded"），并通过 `snapshot` 消息同步给客户端。
 
-常量：审批 TTL 8 分钟；always_allow 默认 24 小时；心跳 20s ±5s；在线 TTL 60s；会话事件环形缓冲 200 条；幂等窗口 100 条。
+常量：审批 TTL 8 分钟；always_allow 默认 24 小时；心跳默认 20s、`HEARTBEAT_INTERVAL_MS=20000`、`HEARTBEAT_JITTER_MS=5000`（hello.ok 下发 `heartbeatIntervalMs`/`heartbeatJitterMs`，Host cloud-link 按 ±5s 抖动发送 ping，连接静默超过 3 个周期断开）；在线 TTL 60s；会话事件环形缓冲 200 条 / TTL 10 分钟；幂等窗口 100 条；网关会话快照 TTL `GATEWAY_SESSION_TTL_MS` 默认 300000。
 
 ## 4. 标识
 
@@ -58,41 +60,43 @@ Command 动作（8，含评审新增 `revoke_allow`）：`send_message`、`appro
 | `GET` | `/healthz` | 无 | `{ok, protocolVersion, serverTs, stateBackend, persistentBackend, hostsConnected, clientsConnected}` |
 | `POST` | `/api/host/register` | `x-enroll-secret` 头或 body `enrollSecret`（仅当配置 `GATEWAY_ENROLL_SECRET`） | Host 注册，返回 `{hostToken, hostId, createdAt}`；重复注册更新主机信息并轮换 token |
 | `PUT` | `/api/host/pairing-code` | Host `Authorization: Bearer <hostToken>` | 上报 6 位配对码 `{code, expiresAt}`；TTL 受 `GATEWAY_PAIRING_TTL_MS` 限制；冲突返回 409 |
-| `POST` | `/api/pair` | 无（按 IP 限流 `GATEWAY_PAIR_RATE_MAX`/窗口） | 手机配对 `{code, clientId?, clientName?}`，消费一次性配对码，返回 `{token, tokenType:"Bearer", clientId, hostIds, expiresAt, host}`；已带有效令牌可合并 hostIds |
+| `POST` | `/api/pair` | 无（按 IP 限流 `GATEWAY_PAIR_RATE_MAX`/窗口） | 手机配对 `{code, clientId?, clientName?}`。顺序：IP 限流 → 校验参数 → peek 配对码 → 查询持久化 host（不存在 404 `host_offline` / 已吊销 403 `host_revoked`）→ 一次性消费配对码（无效/过期 401 `auth_expired`）→ 创建或合并已有 `hostIds` 的客户端令牌，返回 `{token, tokenType:"Bearer", clientId, hostIds, expiresAt, host}`；已带有效令牌可合并 hostIds 并撤销旧令牌 |
 | `GET` | `/api/me` | 客户端 Bearer | 当前令牌信息与可访问主机摘要 |
 | `POST` | `/api/auth/revoke` | 客户端 Bearer | 撤销当前令牌并断开该令牌的 WS 连接 |
+| `POST` | `/api/hosts/:hostId/revoke` | 管理员 Bearer `GATEWAY_ADMIN_TOKEN` | 吊销主机：未配置该环境变量返回 403 `invalid_command`，缺少/错误凭证返回 401 `auth_expired`，主机不存在 404 `host_offline`；成功 200 `{ok:true, hostId, revokedAt}`。吊销后持久化 `hosts.revoked_at`、关闭 Host 连接（4003）、通知/客户端连接 `auth_expired` 不重连、客户端令牌读取与主机列表过滤该主机、新配对 403 `host_revoked` |
 | `GET` | `/api/bootstrap` | 客户端 Bearer | 全量同步快照，支持 `hostId`、`focusSessionId`、`focusApprovalId` 查询参数 |
-| `POST` | `/api/resync` | 客户端 Bearer | body `{hostId, afterSeq}`；调用 `ResyncRequestSchema`，返回 `{mode:"delta", events}` 或 `{mode:"needSnapshot"}` |
-| `GET` | `/api/hosts` | 客户端 Bearer | 当前令牌可访问的主机及内嵌会话 |
+| `POST` | `/api/resync` | 客户端 Bearer | body `{hostId, afterSeq}`；调用 `ResyncRequestSchema`，返回 `{mode:"delta", events, lastSeq, ...}` 或 `{mode:"needSnapshot", events:[], sessions, approvals, lastSeq, omittedCount, ...}` |
+| `GET` | `/api/hosts` | 客户端 Bearer | 当前令牌可访问的主机及内嵌会话（已吊销主机不返回） |
 | `GET` | `/ws` | WS `hello` 必须携带对应 token | Host/Client WebSocket 通道（对 `/ws` 升级，其他路径拒绝） |
 | `GET` | `/sdk/core-sdk.js` | 无 | 构建后的浏览器 IIFE `CoreSDK`（`GATEWAY_SDK_BUNDLE`，`cache-control: no-cache`） |
 | `GET` | `/*` | 无 | 移动端 PWA 静态资源（`GATEWAY_STATIC_DIR`，默认 `skins/mobile-web/public`）；SPA 无扩展名路径回退 `index.html`，防目录穿越；`/favicon.ico` 返回 204 |
 
-鉴权失败统一返回错误信封/JSON，错误码沿用第 2 节（`auth_expired`、`host_revoked`、`rate_limited` 等）。`GATEWAY_TRUST_PROXY=1` 时从 `X-Forwarded-For` 取客户端 IP。持久化后端 `memory | sqlite | postgres` 保存 hosts/sessions/approvals/audit_logs；状态后端 `memory | redis` 保存配对码、客户端令牌、在线存在、会话快照、事件环与限流计数。多网关实例通过共享 Redis 的 `GATEWAY_RELAY_CHANNEL`（默认 `ac:relay`）转发跨实例命令。
+鉴权失败统一返回错误信封/JSON，错误码沿用第 2 节（`auth_expired`、`host_revoked`、`rate_limited` 等）。`GATEWAY_TRUST_PROXY=1` 时从 `X-Forwarded-For` 取客户端 IP。持久化后端 `memory | sqlite | postgres` 保存 hosts/sessions/approvals/audit_logs；状态后端 `memory | redis` 保存配对码、客户端令牌、在线存在、会话快照、事件环、限流计数与 relay 频道；仅当 `GATEWAY_STATE=redis` 时才连接 `REDIS_URL`，`memory` 模式即使配置了 `REDIS_URL` 也不会使用 Redis。多网关实例通过共享 Redis 的 `GATEWAY_RELAY_CHANNEL`（默认 `ac:relay`）转发跨实例命令。审计 `audit_logs` 非 append-only/防篡改存储，memory 后端最多 5000 条，写入失败仅记录 `console.error` 不阻断协议处理，无独立对外查询 API。
 
 ### 6.2 WebSocket 角色与消息
 
-- **Host**：`hello {role:"host", hostId, token, name, os, arch, agentVersion, channel, lastSeq, resume:true}` → 网关校验 hostToken/吊销状态 → `hello.ok`。随后 Host 发送 `snapshot {host, approvals}`、`event {events:[...]}` 批量事件（200ms 合批，等待 `ack` 确认，断线未确认事件回退重发），并处理网关下发的 `command` 后返回 `ack {refId, ok, command, error?}`。
-- **Client（手机/PWA）**：`hello {role:"client", token?}` → `hello.ok` 携带 `snapshot`（bootstrap 形状）与 `heartbeatIntervalMs`/`heartbeatJitterMs`/`push`。`push` 当前固定为 `"none"`（未实现 Web Push）；本地网关 `hello` 只需要 `role:"client"`（无 token，仅绑定 127.0.0.1）。
-- 心跳：网关周期发送 `ping`，客户端回 `pong`；静默超过 3 个周期断开。`hello` 超时 5s 断开。网关对已离线主机返回 `host_offline`，对已吊销主机发 `host_revoked` 并关闭连接（4003），令牌失效返回 `auth_expired`。
-- Host 事件按会话内单调 `seq` 上报；网关为客户端重排/缓冲并维护每会话事件环（默认 200 条 / 10 分钟），用于 delta resync。
+- **Host**：`hello {role:"host", hostId, token, name, os, arch, agentVersion, channel, lastSeq, resume:true}` → 网关校验 hostToken/吊销状态 → `hello.ok`（含 `heartbeatIntervalMs`、`heartbeatJitterMs`，若需补发则带 `resume:false` 与 `replay` 映射）。随后 Host 发送 `snapshot {host, approvals}`、`event {events:[...]}` 批量事件（200ms 合批，等待 `ack` 确认，`ack.payload.result` 含 `{accepted, deduped}`；断线未确认事件回退重发），并处理网关下发的 `command` 后返回 `ack {refId, ok, command, error?}`。
+- **Client（手机/PWA）**：`hello {role:"client", token?}` → `hello.ok` 携带 `snapshot`（bootstrap 形状）与 `heartbeatIntervalMs`/`heartbeatJitterMs`/`push`。`push` 当前固定为 `"none"`（未实现 Web Push）。云端模式必须携带 Bearer token；本地网关 `hello` 可通过 `?token=`、`Authorization: Bearer` 或 `x-agent-console-token` 携带本地 token（从页面 meta `agent-console-local-token` 读取）。
+- 心跳：网关周期发送 `ping`，客户端回 `pong`；静默超过 3 个周期断开。Host cloud-link 按 `HEARTBEAT_INTERVAL_MS ± HEARTBEAT_JITTER_MS`（默认 20s ±5s）发送 ping/pong，`hello` 超时 5s 断开。网关对已离线主机返回 `host_offline`，对已吊销主机发 `host_revoked` 并关闭连接（4003），令牌失效返回 `auth_expired`。
+- Host 事件按会话内单调 `seq` 上报；网关为客户端重排/缓冲并维护每会话事件环（默认 200 条 / 10 分钟），用于 delta resync；`snapshot` 中缺失的旧 pending 审批由网关标记为 `superseded` 并同步给客户端。
 
 ### 6.3 命令幂等、审批竞态与重试约定
 
-- 每个逻辑命令生成稳定 `idempotencyKey`；网络超时或重连后重试必须复用同一 `idempotencyKey`，但生成新的 `cmdId` 与新信封 `id`（信封 `id` 用于 ack 的 `refId` 关联；Host 以 `idempotencyKey` 在最近 100 条内去重并返回既有结果，避免重复执行）。Core SDK 的重试遵循该约定。
+- 每个逻辑命令生成稳定 `idempotencyKey`；网络超时或重连后重试必须复用同一 `idempotencyKey`，但生成新的 `cmdId` 与新信封 `id`（信封 `id` 用于 ack 的 `refId` 关联；Host 以 `idempotencyKey` 在最近 100 条内去重并返回既有结果，同时通过 SQLite `command_idempotency` 持久化、并用 `inFlight` Promise 合并并发同 key 请求，避免重复执行）。Core SDK 的重试遵循该约定：命令默认 15s 超时（`commandTimeoutMs` 可配，`connectApproval` 等支持选项）；超时后把 action/host/session/args 指纹（排除 clientMessageId）保留 120s（`COMMAND_RETRY_TTL_MS`），期间同指纹重试复用原 `idempotencyKey` 并生成新 `cmdId`/信封 id；成功或非超时失败清理指纹，超时保留指纹。
 - `approve/reject/always_allow` 携带 `expectedRevision`；revision 不匹配返回 `approval_conflict` 并附带权威审批状态，客户端应采纳权威状态并提示重新核对。高危命令不允许 `always_allow`（Host 规则拒绝，移动端也不展示该按钮）。
-- 客户端重连后携带各会话本地 `lastSeq` 调 `/api/resync`：`delta` 时只补缺失事件并保持 seq 连续性，出现缺口或 `needSnapshot` 时回退 `/api/bootstrap` 全量快照并标记 `gapAfterSnapshot`（会话状态中供 UI 提示）。
+- 客户端重连后携带各会话本地 `lastSeq` 调 `/api/resync`：`delta` 时只补缺失事件并保持 seq 连续性，出现缺口或 `needSnapshot` 时回退 `/api/bootstrap` 全量快照并标记 `gapAfterSnapshot`（会话状态中供 UI 提示）。bootstrap 合并时 lastSeq 不回退（取 `Math.max`）。
+- 本地 Host 网关接口鉴权：启动时使用 `AGENT_CONSOLE_LOCAL_TOKEN` 或随机生成 token，并在所有返回的 HTML（含 SPA 回退）注入 `<meta name="agent-console-local-token" content="...">`；`/api/probes`、`/api/bootstrap`、`/api/resync` 与 `/ws` 必须携带 Bearer、`x-agent-console-token` 或 `?token=`，否则 401/拒绝升级；`/api/health`、`/favicon.ico`、静态资源与 `/sdk/core-sdk.js` 无需 token。所有 HTTP 与 WS 升级校验 Host 头（仅 localhost/IP 或 `AGENT_CONSOLE_ALLOWED_ORIGINS` 中主机名）与 Origin（同源或配置的 allowed origins），不满足返回 403；CORS 仅对可信 Origin 返回允许头。
 - `packages/core-sdk` 封装连接/重试/断线重连、16ms 微批渲染、乐观用户消息（失败时清理并展示 `message.rejected`）、IndexedDB 离线缓存适配器（`cache` 选项）与状态派生 `canSendMessage/canApprove/canAlwaysAllow`。
 
 ### 6.4 本地 Host 网关接口（`host-agent/src/uplink/local-gateway.ts`，默认 `127.0.0.1:8787`）
 
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| `GET` | `/api/health` | 主机信息、协议版本、已注册适配器摘要 |
-| `GET` | `/api/probes` | `{adapters:[{id, displayName, capabilities, probe, discovered}]}`，移动端新建会话据此展示适配器能力（不硬编码名称） |
-| `GET` | `/api/bootstrap`、`POST /api/resync` | 与云端同形状的同步接口 |
-| `GET` | `/sdk/core-sdk.js` | 读取 `AGENT_CONSOLE_SDK_BUNDLE`（默认 `packages/core-sdk/dist/browser/core-sdk.js`），未构建返回 404 文案 |
-| `GET` | `/ws` | 本地客户端 WebSocket（无 token 鉴权，仅限本机/可信环境） |
-| `GET` | `/*` | `AGENT_CONSOLE_STATIC_DIR` 静态目录（默认 debug-web，可切移动端 PWA），无扩展名回退 `index.html`，防目录穿越 |
+| 方法 | 路径 | 鉴权 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/health` | 无 | 主机信息、协议版本、已注册适配器摘要（仍需可信 Host/Origin） |
+| `GET` | `/api/probes` | 本地 token | `{adapters:[{id, displayName, capabilities, probe, discovered}]}`，移动端新建会话据此展示适配器能力（不硬编码名称） |
+| `GET` | `/api/bootstrap`、`POST /api/resync` | 本地 token | 与云端同形状的同步接口 |
+| `GET` | `/sdk/core-sdk.js` | 无 | 读取 `AGENT_CONSOLE_SDK_BUNDLE`（默认 `packages/core-sdk/dist/browser/core-sdk.js`），未构建返回 404 文案 |
+| `GET` | `/ws` | 本地 token（Bearer / `x-agent-console-token` / `?token=`） | 本地客户端 WebSocket，仍校验 Host/Origin |
+| `GET` | `/*` | 无（HTML 注入本地 token meta） | `AGENT_CONSOLE_STATIC_DIR` 静态目录（默认 debug-web，可切移动端 PWA），无扩展名回退 `index.html`，防目录穿越 |
 
-本地网关通过 WS 推送 `event` 与 `ack refId:"session.update"`（会话状态增量），与云端协议兼容。
+本地网关 token 可通过 `AGENT_CONSOLE_LOCAL_TOKEN` 固定（未设置时每次启动随机生成），页面/app.js 从 `<meta name="agent-console-local-token">` 读取并自动附加到 API/WS；`AGENT_CONSOLE_ALLOWED_ORIGINS` 可配置额外允许来源。本地网关通过 WS 推送 `event` 与 `ack refId:"session.update"`（会话状态增量），与云端协议兼容。

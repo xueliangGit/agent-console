@@ -10,11 +10,13 @@ export async function startGatewayServer(env: NodeJS.ProcessEnv = process.env) {
   const addr = await gateway.start();
   console.log(`[gateway] id=${gateway.gatewayId} listening=${addr.url} ws=${addr.wsUrl}`);
   console.log(
-    `[gateway] state=${config.stateBackend}${config.redisUrl ? `(${config.redisUrl})` : ""} db=${config.persistentBackend}${
+    `[gateway] state=${config.stateBackend}${config.redisUrl ? "(REDIS_URL)" : ""} db=${config.persistentBackend}${
       config.databaseUrl ? "(DATABASE_URL)" : config.sqlitePath ? `(${config.sqlitePath})` : ""
     }`,
   );
-  console.log(`[gateway] staticDir=${config.staticDir} enrollSecret=${config.enrollSecret ? "enabled" : "disabled"}`);
+  console.log(
+    `[gateway] staticDir=${config.staticDir} enrollSecret=${config.enrollSecret ? "enabled" : "disabled"} adminApi=${config.adminToken ? "enabled" : "disabled"}`,
+  );
   console.log(
     `[gateway] pairingTtlMs=${config.pairingTtlMs} clientTokenTtlMs=${config.clientTokenTtlMs} hostOnlineTtlMs=${config.hostOnlineTtlMs} eventRing=${config.eventRingMax}/${config.eventRingTtlMs}ms`,
   );

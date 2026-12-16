@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import type { Approval, AllowRule, Event, Host, Session } from "@agent-console/protocol";
+import type { Approval, AllowRule, CommandAck, Event, Host, Session } from "@agent-console/protocol";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 
 const require = createRequire(import.meta.url);
@@ -44,6 +44,11 @@ export class HostDatabase {
       CREATE TABLE IF NOT EXISTS allow_rules (
         rule_id TEXT PRIMARY KEY,
         json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS command_idempotency (
+        idempotency_key TEXT PRIMARY KEY,
+        json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
       );
     `);
   }
@@ -118,9 +123,38 @@ export class HostDatabase {
 
   loadApprovals(sessionId?: string): Approval[] {
     const rows = sessionId
-      ? (this.db.prepare("SELECT json FROM approvals WHERE session_id = ? ORDER BY created_at ASC").all(sessionId) as Array<{ json: string }>)
-      : (this.db.prepare("SELECT json FROM approvals").all() as Array<{ json: string }>);
+      ? (this.db
+          .prepare("SELECT json FROM approvals WHERE session_id = ? ORDER BY expires_at ASC, rowid ASC")
+          .all(sessionId) as Array<{ json: string }>)
+      : (this.db.prepare("SELECT json FROM approvals ORDER BY expires_at ASC, rowid ASC").all() as Array<{
+          json: string;
+        }>);
     return rows.map((r) => JSON.parse(r.json) as Approval);
+  }
+
+  saveCommandIdempotency(idempotencyKey: string, ack: CommandAck, createdAt = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO command_idempotency(idempotency_key, json, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(idempotency_key) DO UPDATE SET json = excluded.json, created_at = excluded.created_at`,
+      )
+      .run(idempotencyKey, JSON.stringify(ack), createdAt);
+  }
+
+  loadCommandIdempotency(limit: number): Array<{ key: string; ack: CommandAck }> {
+    const rows = this.db
+      .prepare(
+        "SELECT idempotency_key, json FROM command_idempotency ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      )
+      .all(limit) as Array<{ idempotency_key: string; json: string }>;
+    return rows.reverse().map((r) => ({
+      key: r.idempotency_key,
+      ack: JSON.parse(r.json) as CommandAck,
+    }));
+  }
+
+  deleteCommandIdempotency(idempotencyKey: string): void {
+    this.db.prepare("DELETE FROM command_idempotency WHERE idempotency_key = ?").run(idempotencyKey);
   }
 
   saveAllowRule(rule: AllowRule): void {

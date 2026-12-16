@@ -38,6 +38,8 @@ export const HelloOkPayloadSchema = z.object({
   heartbeatIntervalMs: z.number().int().positive().default(20_000),
   heartbeatJitterMs: z.number().int().nonnegative().default(5_000),
   push: z.enum(["webpush", "none"]).default("none"),
+  resume: z.boolean().optional(),
+  replay: z.record(z.number().int().nonnegative()).optional(),
   snapshot: BootstrapSnapshotSchema.optional(),
 });
 export type HelloOkPayload = z.infer<typeof HelloOkPayloadSchema>;

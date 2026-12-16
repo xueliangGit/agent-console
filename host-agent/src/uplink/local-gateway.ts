@@ -1,5 +1,7 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
+import net from "node:net";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import {
@@ -22,8 +24,18 @@ export interface LocalGatewayOptions {
   port: number;
   staticDir?: string;
   sdkBundlePath?: string;
+  localToken?: string;
+  allowedOrigins?: string[];
   heartbeatIntervalMs?: number;
   heartbeatJitterMs?: number;
+}
+
+export interface LocalGatewayAddress {
+  host: string;
+  port: number;
+  url: string;
+  wsUrl: string;
+  token: string;
 }
 
 interface ClientState {
@@ -52,8 +64,13 @@ export class LocalGateway {
   private unsubscribe?: () => void;
   private heartbeatTimer?: NodeJS.Timeout;
   private helloTimeoutMs = 5000;
+  readonly localToken: string;
 
   constructor(private readonly options: LocalGatewayOptions) {
+    this.localToken =
+      options.localToken && options.localToken.trim()
+        ? options.localToken.trim()
+        : randomBytes(24).toString("base64url");
     this.server = createServer((req, res) => {
       void this.handleHttp(req, res).catch((err) => {
         if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
@@ -67,15 +84,145 @@ export class LocalGateway {
         socket.destroy();
         return;
       }
+      if (!this.isTrustedHost(req)) {
+        this.rejectUpgrade(socket, 403, "Forbidden");
+        return;
+      }
+      if (!this.isTrustedOrigin(req)) {
+        this.rejectUpgrade(socket, 403, "Forbidden");
+        return;
+      }
+      if (!this.isValidToken(this.tokenFromRequest(req, url))) {
+        this.rejectUpgrade(socket, 401, "Unauthorized");
+        return;
+      }
       this.wss.handleUpgrade(req, socket, head, (ws) => this.handleConnection(ws));
     });
   }
 
+  private rejectUpgrade(socket: import("node:stream").Duplex, status: number, text: string): void {
+    try {
+      socket.write(
+        `HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${text.length}\r\n\r\n${text}`,
+      );
+    } catch {
+      // ignore write failures
+    }
+    socket.destroy();
+  }
+
+  private hostnameFromHostHeader(req: IncomingMessage): string | null {
+    const raw = req.headers.host;
+    if (!raw) return null;
+    try {
+      const parsed = new URL(`http://${raw}`);
+      return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    } catch {
+      return null;
+    }
+  }
+
+  private configuredAllowedHosts(): Set<string> {
+    const out = new Set<string>();
+    for (const origin of this.options.allowedOrigins ?? []) {
+      try {
+        out.add(new URL(origin).hostname.toLowerCase().replace(/^\[|\]$/g, ""));
+      } catch {
+        // ignore invalid configured origin
+      }
+    }
+    const bound = this.options.host;
+    if (bound && bound !== "0.0.0.0" && bound !== "::") {
+      out.add(bound.toLowerCase().replace(/^\[|\]$/g, ""));
+    }
+    return out;
+  }
+
+  private isTrustedHost(req: IncomingMessage): boolean {
+    const hostname = this.hostnameFromHostHeader(req);
+    if (!hostname) return false;
+    if (hostname === "localhost" || hostname === "::1") return true;
+    if (net.isIP(hostname) !== 0) return true;
+    return this.configuredAllowedHosts().has(hostname);
+  }
+
+  private isTrustedOrigin(req: IncomingMessage): boolean {
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    let originUrl: URL;
+    try {
+      originUrl = new URL(origin);
+    } catch {
+      return false;
+    }
+    const rawHost = req.headers.host?.toLowerCase();
+    if (rawHost && originUrl.host.toLowerCase() === rawHost) return true;
+    const normalized = `${originUrl.protocol}//${originUrl.host}`.toLowerCase();
+    return (this.options.allowedOrigins ?? []).some((o) => {
+      try {
+        const u = new URL(o);
+        return `${u.protocol}//${u.host}`.toLowerCase() === normalized;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  private tokenFromRequest(req: IncomingMessage, url?: URL): string | null {
+    const auth = req.headers.authorization;
+    if (typeof auth === "string") {
+      const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+      if (match) return match[1].trim();
+    }
+    const headerToken = req.headers["x-agent-console-token"];
+    if (typeof headerToken === "string" && headerToken.trim()) return headerToken.trim();
+    const queryToken = url?.searchParams.get("token");
+    if (queryToken && queryToken.trim()) return queryToken.trim();
+    return null;
+  }
+
+  private isValidToken(candidate: string | null): boolean {
+    if (!candidate) return false;
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(this.localToken);
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  private applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+    const origin = req.headers.origin;
+    if (!origin) return;
+    if (!this.isTrustedOrigin(req)) return;
+    res.setHeader("access-control-allow-origin", origin);
+    res.setHeader("vary", "Origin");
+    res.setHeader("access-control-allow-methods", "GET, POST, PUT, OPTIONS");
+    res.setHeader(
+      "access-control-allow-headers",
+      "content-type, authorization, x-agent-console-token",
+    );
+  }
+
+  private injectLocalToken(html: string): string {
+    const meta = `<meta name="agent-console-local-token" content="${this.localToken}" />`;
+    if (html.includes('name="agent-console-local-token"')) return html;
+    if (/<head[^>]*>/i.test(html)) {
+      return html.replace(/<head[^>]*>/i, (head) => `${head}\n  ${meta}`);
+    }
+    return `${meta}\n${html}`;
+  }
+
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
-    res.setHeader("access-control-allow-origin", "*");
-    res.setHeader("access-control-allow-methods", "GET, POST, PUT, OPTIONS");
-    res.setHeader("access-control-allow-headers", "content-type, authorization");
+    if (!this.isTrustedHost(req)) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "forbidden host" }));
+      return;
+    }
+    if (req.headers.origin && !this.isTrustedOrigin(req)) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "forbidden origin" }));
+      return;
+    }
+    this.applyCorsHeaders(req, res);
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
       return;
@@ -101,6 +248,13 @@ export class LocalGateway {
         }),
       );
       return;
+    }
+    if (url.pathname === "/api/probes" || url.pathname === "/api/bootstrap" || url.pathname === "/api/resync") {
+      if (!this.isValidToken(this.tokenFromRequest(req, url))) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
     }
     if (req.method === "GET" && url.pathname === "/api/probes") {
       const list = await Promise.all(
@@ -178,19 +332,23 @@ export class LocalGateway {
       try {
         const data = await readFile(resolved);
         const ext = path.extname(resolved);
+        const body =
+          ext === ".html"
+            ? this.injectLocalToken(data.toString("utf8"))
+            : data;
         res.writeHead(200, {
           "content-type": MIME[ext] ?? "application/octet-stream",
           "cache-control": rel === "/index.html" || rel === "/sw.js" ? "no-cache" : "public, max-age=300",
           "x-content-type-options": "nosniff",
         });
-        res.end(data);
+        res.end(body);
         return;
       } catch {
         if (!path.extname(rel)) {
           try {
             const fallback = await readFile(path.join(base, "index.html"));
             res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-cache" });
-            res.end(fallback);
+            res.end(this.injectLocalToken(fallback.toString("utf8")));
             return;
           } catch {
             // fall through
@@ -366,7 +524,7 @@ export class LocalGateway {
     );
   }
 
-  async start(): Promise<{ host: string; port: number; url: string; wsUrl: string }> {
+  async start(): Promise<LocalGatewayAddress> {
     await new Promise<void>((resolve, reject) => {
       this.server.once("error", reject);
       this.server.listen(this.options.port, this.options.host ?? "127.0.0.1", () => resolve());
@@ -398,7 +556,13 @@ export class LocalGateway {
     }, interval);
     this.heartbeatTimer.unref?.();
 
-    return { host, port, url: `http://${host}:${port}`, wsUrl: `ws://${host}:${port}/ws` };
+    return {
+      host,
+      port,
+      url: `http://${host}:${port}`,
+      wsUrl: `ws://${host}:${port}/ws`,
+      token: this.localToken,
+    };
   }
 
   async stop(): Promise<void> {

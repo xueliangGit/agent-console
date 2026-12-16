@@ -63,7 +63,7 @@ chmod 600 .env
 # 编辑 .env，至少修改：
 #   GATEWAY_ENROLL_SECRET=$(openssl rand -base64 32)
 #   GATEWAY_DOMAIN=console.example.com
-#   POSTGRES_PASSWORD=<强密码，避免 URL 特殊字符或做转义>
+#   POSTGRES_PASSWORD=<强密码；避免 @ : / # ? % 等 URL 保留字符，Compose 会直接拼入 DATABASE_URL>
 docker compose up -d --build
 docker compose ps
 curl -fsS https://console.example.com/healthz
@@ -71,7 +71,7 @@ curl -fsS https://console.example.com/healthz
 
 说明：
 
-- Compose 会覆盖为 `GATEWAY_STATE=redis`、`GATEWAY_DB=postgres`、`GATEWAY_TRUST_PROXY=1`，连接串由 `POSTGRES_PASSWORD` 拼装；`.env` 中其余参数仍生效。
+- Compose 会覆盖为 `GATEWAY_STATE=redis`、`GATEWAY_DB=postgres`、`GATEWAY_TRUST_PROXY=1`，连接串由 `POSTGRES_PASSWORD` 直接拼装为 `postgres://agent_console:<password>@postgres:5432/agent_console`；`.env` 中其余参数仍生效。若自行设置 `DATABASE_URL`（例如托管 PostgreSQL），密码中的 `@ : / # ? %` 等特殊字符必须先做 URL 编码。
 - 数据在命名卷 `redis-data`、`postgres-data`、`caddy-data`、`caddy-config`；重建容器不会丢数据，`docker compose down -v` 才会删除卷。
 - 镜像构建在 `packages/gateway/Dockerfile` 中完成协议包、网关、core-sdk 浏览器包构建，并在镜像内包含 `skins/mobile-web/public` 与 `/sdk/core-sdk.js`。
 - 内存占用约：gateway 200–400MB、postgres 100–200MB、redis 20–50MB、caddy 20–40MB，2C4G 足够单机小规模使用。
@@ -143,7 +143,7 @@ CLAUDE_BIN=$PWD/host-agent/scripts/mock-claude-cli.mjs \
 pnpm host
 ```
 
-本机访问 `http://127.0.0.1:8787/`，移动端 PWA 选择「本机」模式填写 `http://127.0.0.1:8787`。本地模式没有 token 鉴权，Host 网关只应绑定 `127.0.0.1`；如需手机在可信内网访问，请自行加 HTTPS 反向代理并限制来源，**不要把 8787 暴露到公网**。
+本机访问 `http://127.0.0.1:8787/`，移动端 PWA 选择「本机」模式填写 `http://127.0.0.1:8787`。本地网关现在会校验本地 token：未设置 `AGENT_CONSOLE_LOCAL_TOKEN` 时启动随机生成（每次进程重启变化），页面 HTML 会注入 `<meta name="agent-console-local-token" content="...">`，客户端从 meta 读取后通过 `Authorization: Bearer`、`x-agent-console-token` 或 WebSocket `?token=` 携带；`/api/health` 与静态资源本身无需 token，但所有请求都会校验 Host 头与 Origin（允许同源或 `AGENT_CONSOLE_ALLOWED_ORIGINS`）。移动端页面已自动读取 meta 中的 token，debug-web 亦同。Host 网关只应绑定 `127.0.0.1`；如需手机在可信内网访问，请自行加 HTTPS 反向代理并限制来源，**不要把 8787 暴露到公网**。
 
 ## 3. 域名与 TLS
 
@@ -180,11 +180,12 @@ pnpm host
 | --- | --- | --- |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | `0.0.0.0` / `8788` | 监听地址与端口 |
 | `GATEWAY_ENROLL_SECRET` | 未设置 | Host 注册密钥；设置后 `/api/host/register` 需 header `x-enroll-secret` 或 body `enrollSecret` 匹配。生产必须设置 |
-| `GATEWAY_STATE` | `memory` | `memory` \| `redis`；设为 `redis` 需 `REDIS_URL` |
+| `GATEWAY_ADMIN_TOKEN` | 未设置 | 设置后启用管理员接口 `POST /api/hosts/:hostId/revoke`（需 `Authorization: Bearer <token>`）；未设置时该接口返回 403 |
+| `GATEWAY_STATE` | `memory` | `memory` \| `redis`；仅当设为 `redis` 时才使用 `REDIS_URL` 连接 Redis，设为 `memory` 时即使配置了 `REDIS_URL` 也不会使用 Redis |
 | `REDIS_URL` / `REDIS_KEY_PREFIX` | 无 / `ac:` | Redis 连接串与键前缀 |
 | `GATEWAY_DB` | 未设置时按 `DATABASE_URL` 推断，否则 `sqlite` | `memory` \| `sqlite` \| `postgres` |
 | `GATEWAY_SQLITE_PATH` | `<repo>/.gateway-data/gateway.sqlite` | SQLite 文件路径 |
-| `DATABASE_URL` / `GATEWAY_DATABASE_URL` | 无 | PostgreSQL 连接串（`GATEWAY_DB=postgres` 时必须） |
+| `DATABASE_URL` / `GATEWAY_DATABASE_URL` | 无 | PostgreSQL 连接串（`GATEWAY_DB=postgres` 时必须）；密码特殊字符需 URL 编码 |
 | `GATEWAY_STATIC_DIR` | `<repo>/skins/mobile-web/public` | PWA 静态目录 |
 | `GATEWAY_SDK_BUNDLE` | `<repo>/packages/core-sdk/dist/browser/core-sdk.js` | 浏览器端 core-sdk 产物 |
 | `GATEWAY_TRUST_PROXY` | `0` | 位于可信反代后设为 `1`，从 `X-Forwarded-For` 取客户端 IP |
@@ -192,6 +193,7 @@ pnpm host
 | `GATEWAY_PAIRING_TTL_MS` | `300000`（5 分钟） | 配对码有效期上限 |
 | `GATEWAY_CLIENT_TOKEN_TTL_MS` | `7200000`（2 小时） | 手机客户端令牌有效期 |
 | `GATEWAY_HOST_ONLINE_TTL_MS` | `60000` | Host 在线判定 TTL |
+| `GATEWAY_SESSION_TTL_MS` | `300000`（5 分钟） | 会话快照状态 TTL |
 | `GATEWAY_EVENT_RING_MAX` / `_TTL_MS` | `200` / `600000` | 会话事件环形缓冲条数与 TTL（用于 delta resync） |
 | `GATEWAY_PAIR_RATE_MAX` / `_WINDOW_MS` | `10` / `60000` | 每个 IP 配对尝试限流 |
 | `GATEWAY_COMMAND_RATE_MAX` / `_WINDOW_MS` | `120` / `60000` | 每客户端命令限流 |
@@ -203,11 +205,16 @@ pnpm host
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `AGENT_CONSOLE_DATA_DIR` | `<repo>/.host-data` | 数据目录：SQLite、`pairing.json`、`cloud-credentials.json`、锁文件 |
+| `AGENT_CONSOLE_DB` | `<dataDir>/host.sqlite` | Host SQLite 文件路径（覆盖默认值） |
 | `AGENT_CONSOLE_HOST` / `AGENT_CONSOLE_PORT` | `127.0.0.1` / `8787` | 本地网关监听地址/端口；保持仅回环 |
+| `AGENT_CONSOLE_LOCAL_TOKEN` | 未设置时启动随机生成 | 本地网关鉴权 token；页面 HTML 会注入同名 meta，客户端通过 Bearer/`x-agent-console-token`/WS `?token=` 携带；`/api/health`、静态资源与 SDK 产物无需 token |
+| `AGENT_CONSOLE_ALLOWED_ORIGINS` | 未设置 | 逗号分隔的允许 Origin 列表（如 `http://192.168.1.10:8787,https://host.example.com`），用于本地网关 Origin/Host 校验与 CORS |
 | `AGENT_CONSOLE_STATIC_DIR` | `<repo>/skins/debug-web/public` | 本地静态目录；使用移动端 PWA 时设为 `<repo>/skins/mobile-web/public` |
 | `AGENT_CONSOLE_SDK_BUNDLE` | `<repo>/packages/core-sdk/dist/browser/core-sdk.js` | 本地网关 `/sdk/core-sdk.js` 产物路径 |
 | `AGENT_CONSOLE_NAME` | 主机名 | 主机显示名 |
 | `AGENT_CONSOLE_HOST_ID` | 首次生成并持久化 | 固定 hostId |
+| `AGENT_CONSOLE_CHANNEL` | `stable` | 发布通道：`stable` \| `beta` |
+| `AGENT_CONSOLE_HEARTBEAT_MS` | 未设置（默认 20000） | Host 心跳间隔（毫秒） |
 | `AGENT_CONSOLE_MAX_SESSIONS` | `5` | 活跃会话上限 |
 | `AGENT_CONSOLE_APPROVAL_TTL_MS` | 8 分钟 | 审批过期时间 |
 | `AGENT_CONSOLE_GATEWAY_URL` | 未设置 | 设置后启用云端出站链路（`https://域名` 或 `wss://域名/ws`） |
@@ -303,7 +310,6 @@ EnvironmentFile=/home/me/.config/agent-console/host.env
 ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning host-agent/dist/main.js
 Restart=always
 RestartSec=5
-RestartSec=5
 
 [Install]
 WantedBy=default.target
@@ -378,12 +384,12 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
 
 ### 6.4 云端断开开关与安全边界
 
-- **PWA 端断开开关**：顶部连接状态胶囊 → 连接详情弹窗 → 「断开并清除本机凭据」。会断开 WebSocket、清除 IndexedDB 中加密保存的云端令牌并将模式重置为未配对；离线缓存仍保留在 IndexedDB（可在浏览器站点数据中清除），如需让服务端令牌立刻失效，可在持有令牌时调用 `POST /api/auth/revoke`（Bearer），否则令牌最多 2 小时后自然过期。
-- **Host 端停止出站**：停止服务（`systemctl --user stop agent-console-host` / `launchctl bootout ...` / 停止 WSL 内服务），或删除 `<dataDir>/cloud-credentials.json` 后重启以重新注册。若怀疑泄露，轮换 `GATEWAY_ENROLL_SECRET` 并重启网关+重新注册 Host；在 PostgreSQL 中把对应 `hosts.revoked_at` 置为当前时间戳可拒绝该 hostToken 连接与配对（`host_revoked`）。
+- **PWA 端断开开关**：顶部连接状态胶囊 → 连接详情弹窗 → 「解除配对并退出」（本机模式为「断开连接」）。会断开 WebSocket、清除 IndexedDB 中加密保存的云端令牌并将模式重置为未配对；离线缓存仍保留在 IndexedDB（可在浏览器站点数据中清除）。该按钮只在本地清除凭据，不会调用服务端撤销，如需让服务端令牌立刻失效，可在持有令牌时调用 `POST /api/auth/revoke`（Bearer），否则令牌最多 2 小时后自然过期。
+- **Host 端停止出站**：停止服务（`systemctl --user stop agent-console-host` / `launchctl bootout ...` / 停止 WSL 内服务），或删除 `<dataDir>/cloud-credentials.json` 后重启以重新注册。若怀疑泄露，轮换 `GATEWAY_ENROLL_SECRET` 并重启网关+重新注册 Host；也可通过管理员接口吊销主机：先设置 `GATEWAY_ADMIN_TOKEN`，再调用 `POST /api/hosts/:hostId/revoke` 并带上 `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`（未配置时返回 403 `invalid_command`，缺少/错误凭证返回 401 `auth_expired`，主机不存在返回 404）。吊销会持久化 `hosts.revoked_at`、立即关闭该 Host 连接（WS close 4003）、通知宿主端停止重试并进入 `auth_error`，同时客户端令牌中过滤该主机、新配对返回 403 `host_revoked`；也可直接在 PostgreSQL 中更新 `hosts.revoked_at`（需重启网关后生效）。
 - **仅出站**：Host 不开放任何公网入站端口；手机也只主动发起 HTTPS/WSS 出站连接。云端与 Host 之间由 Host 主动连接建立通道，网关不需要回连 Host。
 - **密钥存储**：Host 端 `cloud-credentials.json`、`pairing.json` 权限 `0600`；PWA 端令牌通过 WebCrypto AES-GCM 256 加密后存入 IndexedDB，密钥为不可导出的 `CryptoKey`，`localStorage` 仅保存非敏感设置（模式、URL、设备名、clientId），不落明文 token。
 - **自动锁定**：PWA 进入后台 ≥ 5 分钟返回时自动锁定并清除云端凭据（需重新配对）；< 5 分钟返回会自动 reconnect/resync。该逻辑在支持 Page Visibility 的移动浏览器中生效。
-- **审批安全**：高危命令（如 `rm -rf` 类）审批在 PWA 中全屏展示命令原文，必须长按确认按钮 1.5 秒（环形进度走完）才发送批准，松手/移出/取消即中止；审批内容 revision 变化会强制重新核对；高危不支持「总是允许」。审批默认 8 分钟过期，批准/拒绝带 `expectedRevision` 防竞态。
+- **审批安全**：高危命令（如 `rm -rf` 类）审批在 PWA 中进入全屏红色确认页（`role="dialog" aria-modal="true"`）展示命令原文，必须长按确认按钮 1.5 秒（环形进度走完）才发送批准，松手/移出/取消即中止；审批内容 revision 变化会强制重新核对；高危不支持「总是允许」。审批默认 8 分钟过期，批准/拒绝带 `expectedRevision` 防竞态。低/中风险审批获得「总是允许」后可在会话页或连接详情弹窗查看允许规则，并看到有效期倒计时/已撤销/已过期状态，对 active 规则可点击撤销。
 - **其他**：配对码一次性且短时有效；网关按 IP 限流配对与按客户端限流命令；生产必须启用 HTTPS，避免在不可信网络使用自签 HTTP 或把 Host 8787 暴露公网；不要让 Agent 账号凭据经过本系统，CLI 登录态保存在使用者本机。
 
 ## 7. 手机 HTTPS 与 PWA 安装
@@ -395,7 +401,7 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
    - iOS Safari：分享按钮 →「添加到主屏幕」。
    - 安装要求 HTTPS 安全上下文与 Service Worker 正常注册；`manifest.webmanifest` 已声明 standalone、竖屏与 192/512 图标。
 4. 离线与更新：Service Worker 预缓存应用外壳（`/`、`/index.html`、`/styles.css`、`/app.js`、`/ui-logic.js`、`/credential-store.js`、manifest、图标）；不缓存 `/api/`、`/ws`、`/healthz`；`/sdk/core-sdk.js` 采用网络优先并回退缓存；导航请求网络优先回退 `index.html`。若更新后页面仍显示旧版，刷新或清除站点数据/重装 PWA。
-5. 本地模式注意：Host 默认静态目录是 debug-web，启用移动端页面需 `AGENT_CONSOLE_STATIC_DIR=<repo>/skins/mobile-web/public` 并先 `pnpm build`（生成 `/sdk/core-sdk.js`）。本地网关无 token 鉴权、HTTP 非安全上下文下 PWA 不会注册 SW 且凭据仅内存保存；仅限本机/可信内网调试。
+5. 本地模式注意：Host 默认静态目录是 debug-web，启用移动端页面需 `AGENT_CONSOLE_STATIC_DIR=<repo>/skins/mobile-web/public` 并先 `pnpm build`（生成 `/sdk/core-sdk.js`）。本地网关会校验本地 token（随机生成或 `AGENT_CONSOLE_LOCAL_TOKEN`）：HTML 页面注入 `<meta name="agent-console-local-token">`，`/api/probes`、`/api/bootstrap`、`/api/resync` 与 `/ws` 需 Bearer / `x-agent-console-token` / `?token=`，`/api/health` 与静态资源无需 token；同时校验 Host 头与 Origin（必要时配置 `AGENT_CONSOLE_ALLOWED_ORIGINS`）。HTTP 非安全上下文下 PWA 不会注册 SW 且凭据仅内存保存；仅限本机/可信内网调试，勿暴露 8787 公网。
 6. 功能与安全边界：PWA 只展示网关返回的状态与能力，不包含任何 Agent CLI 登录流程；高危审批保护见 6.4；自动锁 5 分钟；断网时显示离线提示与手动重试按钮，不会在后台偷偷发送命令。
 
 ## 8. 扩容到 2–3 台 4C8G 网关
@@ -443,7 +449,7 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
 - 网关与 Host 日志都输出到 stdout/stderr，带 `[gateway]`、`[host-agent]`、`[cloud-link]` 前缀；关键事件包含启动配置（注意 `main.ts` 会打印连接串/路径，生产请控制日志访问权限）、注册、配对码上报、连接/断开、错误码。
 - Docker：`docker compose logs -f gateway`、`docker compose logs -f caddy`，建议在 compose 或 daemon 配置日志轮转（`json-file` `max-size`/`max-file`）。
 - 裸机：`journalctl -u agent-console-gateway -f`；Host：`journalctl --user -u agent-console-host -f`（macOS 查看 `~/Library/Logs/agent-console-host*.log`）。
-- 审计：网关把 `host_register`、`pair`（成功/无效码/限流）、`revoke_token` 等写入持久化 `audit_logs` 表，可用于排查异常配对尝试（查询示例：`SELECT ts, actor, action, outcome FROM audit_logs ORDER BY ts DESC LIMIT 50;`）。
+- 审计：网关把 `host_register`、`host_revoke`、`pair`（成功/无效码/限流/吊销）、`revoke_token` 等写入持久化 `audit_logs` 表，可用于排查异常配对尝试（查询示例：`SELECT ts, actor, action, outcome FROM audit_logs ORDER BY ts DESC LIMIT 50;`）。当前限制：`appendAudit` 失败只记录 `console.error`，不阻断协议处理；memory 持久化后端最多保留最近 5000 条，SQLite/PostgreSQL 追加写入但不做 append-only/防篡改保护，也没有独立的对外查询 API（仅 `PersistentStore.listAudit` 内部接口）。
 
 ### 9.3 监控
 

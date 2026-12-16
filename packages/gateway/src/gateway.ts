@@ -249,7 +249,9 @@ export class CloudGateway {
     const host = addr.address === "::" || addr.address === "0.0.0.0" ? "127.0.0.1" : addr.address;
     const port = addr.port;
 
-    this.heartbeatTimer = setInterval(() => this.heartbeatTick(), this.config.heartbeatIntervalMs);
+    this.heartbeatTimer = setInterval(() => {
+      void this.heartbeatTick().catch(() => {});
+    }, this.config.heartbeatIntervalMs);
     this.heartbeatTimer.unref?.();
     this.offlineTimer = setInterval(() => {
       void this.sweepOffline().catch(() => {});
@@ -356,7 +358,10 @@ export class CloudGateway {
   private clientIp(req: IncomingMessage): string {
     if (this.config.trustProxy) {
       const fwd = req.headers["x-forwarded-for"];
-      if (typeof fwd === "string" && fwd.trim()) return fwd.split(",")[0].trim();
+      if (typeof fwd === "string" && fwd.trim()) {
+        const parts = fwd.split(",").map((part) => part.trim()).filter(Boolean);
+        if (parts.length > 0) return parts[parts.length - 1];
+      }
     }
     return req.socket.remoteAddress ?? "unknown";
   }
@@ -389,11 +394,54 @@ export class CloudGateway {
     return auth;
   }
 
+  private closeClientConn(conn: ClientConn, message: string, closeReason: string): void {
+    this.clientConns.delete(conn.ws);
+    this.sendError(conn.ws, { code: "auth_expired", message });
+    try {
+      conn.ws.close(4003, closeReason);
+    } catch {
+      // ignore close failures
+    }
+  }
+
+  private closeClientConnsForToken(
+    tokenHash: string,
+    _code: "auth_expired",
+    message: string,
+    closeReason: string,
+  ): void {
+    for (const conn of [...this.clientConns.values()]) {
+      if (conn.tokenHash === tokenHash) {
+        this.closeClientConn(conn, message, closeReason);
+      }
+    }
+  }
+
+  private async ensureClientConnValid(conn: ClientConn): Promise<boolean> {
+    const stillValid = await this.state.getClientToken(conn.tokenHash);
+    if (!stillValid || stillValid.expiresAt <= this.now()) {
+      if (stillValid) await this.state.deleteClientToken(conn.tokenHash).catch(() => {});
+      this.closeClientConn(
+        conn,
+        "会话令牌已过期或已失效，请重新配对",
+        stillValid ? "token expired" : "token revoked",
+      );
+      return false;
+    }
+    conn.token = stillValid;
+    return true;
+  }
+
   private async audit(record: AuditRecord): Promise<void> {
     try {
       await this.persistent.appendAudit(record);
-    } catch {
-      // audit failures must not break protocol handling
+    } catch (err) {
+      // audit failures must not break protocol handling, but should be visible in logs
+      console.error(
+        `[gateway] audit append failed action=${record.action} outcome=${record.outcome}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
   }
 
@@ -514,6 +562,24 @@ export class CloudGateway {
         throw new HttpError(400, "invalid_command", "配对码需为 6 位数字");
       }
       const existingAuth = await this.authenticateClientToken(this.bearerToken(req) ?? undefined);
+      const peekedHostId = await this.state.peekPairingCode(body.data.code);
+      if (!peekedHostId) {
+        await this.audit({
+          ts: this.now(),
+          actor: ip,
+          actorType: "client",
+          action: "pair",
+          outcome: "invalid_code",
+        });
+        throw new HttpError(401, "auth_expired", "配对码无效或已过期");
+      }
+      const persistedHost = await this.persistent.getHost(peekedHostId);
+      if (!persistedHost) {
+        throw new HttpError(404, "host_offline", "配对码对应主机不存在");
+      }
+      if (persistedHost.revokedAt) {
+        throw new HttpError(403, "host_revoked", "主机已被吊销");
+      }
       const hostId = await this.state.consumePairingCode(body.data.code);
       if (!hostId) {
         await this.audit({
@@ -524,13 +590,6 @@ export class CloudGateway {
           outcome: "invalid_code",
         });
         throw new HttpError(401, "auth_expired", "配对码无效或已过期");
-      }
-      const persistedHost = await this.persistent.getHost(hostId);
-      if (!persistedHost) {
-        throw new HttpError(404, "host_offline", "配对码对应主机不存在");
-      }
-      if (persistedHost.revokedAt) {
-        throw new HttpError(403, "host_revoked", "主机已被吊销");
       }
       const now = this.now();
       const clientId =
@@ -547,7 +606,15 @@ export class CloudGateway {
         expiresAt,
       };
       await this.state.saveClientToken(tokenHash, info, this.config.clientTokenTtlMs);
-      if (existingAuth) await this.state.deleteClientToken(existingAuth.tokenHash);
+      if (existingAuth) {
+        await this.state.deleteClientToken(existingAuth.tokenHash);
+        this.closeClientConnsForToken(
+          existingAuth.tokenHash,
+          "auth_expired",
+          "令牌已被新配对替换",
+          "token rotated",
+        );
+      }
       await this.audit({
         ts: now,
         actor: clientId,
@@ -597,12 +664,7 @@ export class CloudGateway {
     if (req.method === "POST" && url.pathname === "/api/auth/revoke") {
       const auth = await this.requireClient(req);
       await this.state.deleteClientToken(auth.tokenHash);
-      for (const conn of [...this.clientConns.values()]) {
-        if (conn.tokenHash === auth.tokenHash) {
-          this.sendError(conn.ws, { code: "auth_expired", message: "令牌已撤销" });
-          conn.ws.close(4003, "revoked");
-        }
-      }
+      this.closeClientConnsForToken(auth.tokenHash, "auth_expired", "令牌已撤销", "revoked");
       await this.audit({
         ts: this.now(),
         actor: auth.info.clientId,
@@ -634,6 +696,21 @@ export class CloudGateway {
       }
       const result = await this.resyncForToken(auth.info, body.data);
       this.sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === "POST" && /^\/api\/hosts\/[^/]+\/revoke$/.test(url.pathname)) {
+      if (!this.config.adminToken) {
+        throw new HttpError(403, "invalid_command", "未配置 GATEWAY_ADMIN_TOKEN，主机吊销接口未启用");
+      }
+      const provided = this.requireBearer(req);
+      if (!constantTimeEqual(provided, this.config.adminToken)) {
+        throw new HttpError(401, "auth_expired", "管理员凭证无效");
+      }
+      const hostId = decodeURIComponent(url.pathname.split("/")[3] ?? "");
+      if (!hostId) throw new HttpError(400, "invalid_command", "缺少 hostId");
+      await this.revokeHost(hostId);
+      this.sendJson(res, 200, { ok: true, hostId, revokedAt: (await this.persistent.getHost(hostId))?.revokedAt ?? this.now() });
       return;
     }
 
@@ -722,12 +799,13 @@ export class CloudGateway {
   }
 
   private async getHostView(hostId: string): Promise<Host | null> {
+    const persisted = await this.persistent.getHost(hostId);
+    if (persisted?.revokedAt) return null;
     const online = await this.state.isHostOnline(hostId);
     const snap = await this.state.getHostSnapshot(hostId);
     if (snap) {
       return { ...snap, status: online ? "online" : "offline" };
     }
-    const persisted = await this.persistent.getHost(hostId);
     if (!persisted) return null;
     const sessions = await this.persistent.listSessions(hostId);
     const host = persistedHostToHost(persisted, sessions);
@@ -737,6 +815,63 @@ export class CloudGateway {
   private async listHostViews(hostIds: string[]): Promise<Host[]> {
     const views = await Promise.all(hostIds.map((id) => this.getHostView(id)));
     return views.filter((h): h is Host => Boolean(h));
+  }
+
+  private async forceCloseHostConn(hostId: string, message: string, closeReason: string): Promise<void> {
+    const conn = this.hostConns.get(hostId);
+    this.hostConns.delete(hostId);
+    this.rejectPendingForHost(hostId);
+    await this.state.clearHostOnline(hostId).catch(() => {});
+    const snap = await this.state.getHostSnapshot(hostId);
+    if (snap) {
+      const now = this.now();
+      await this.state.setHostSnapshot({ ...snap, status: "offline", revokedAt: now });
+      await this.persistent
+        .updateHostStatus(hostId, "offline", snap.lastSeenAt ?? now, snap.clockSkewMs)
+        .catch(() => {});
+      await this.broadcastHostStatus(hostId, "offline", snap.lastSeenAt ?? now, snap.clockSkewMs);
+    }
+    if (conn) {
+      this.sendError(conn.ws, { code: "host_revoked", message });
+      try {
+        conn.ws.close(4003, closeReason);
+      } catch {
+        // ignore close failures
+      }
+    }
+  }
+
+  private async revokeHost(hostId: string): Promise<void> {
+    const host = await this.persistent.getHost(hostId);
+    if (!host) throw new HttpError(404, "host_offline", `主机不存在: ${hostId}`);
+    const now = this.now();
+    if (!host.revokedAt) {
+      await this.persistent.saveHost({ ...host, revokedAt: now, status: "offline", updatedAt: now });
+    }
+    await this.forceCloseHostConn(hostId, "主机已被吊销", "host revoked");
+    await this.audit({
+      ts: now,
+      actor: "admin",
+      actorType: "system",
+      hostId,
+      action: "host_revoke",
+      outcome: "ok",
+    });
+  }
+
+  private async handleHostRevoked(conn: HostConn): Promise<boolean> {
+    const persisted = await this.persistent.getHost(conn.hostId);
+    if (!persisted?.revokedAt) return false;
+    await this.audit({
+      ts: this.now(),
+      actor: conn.hostId,
+      actorType: "host",
+      hostId: conn.hostId,
+      action: "host_connect",
+      outcome: "revoked",
+    });
+    await this.forceCloseHostConn(conn.hostId, "主机已被吊销", "host revoked");
+    return true;
   }
 
   private async buildBootstrap(
@@ -773,12 +908,23 @@ export class CloudGateway {
       }
     }
 
+    const approvalValues = [...approvals.values()]
+      .filter((a) => !(a.status === "pending" && a.expiresAt <= this.now()))
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const pendingApprovals = approvalValues.filter((a) => a.status === "pending");
+    const resolvedApprovals = approvalValues.filter((a) => a.status !== "pending");
+    const approvalLimit = 200;
+    const cappedResolved = resolvedApprovals.slice(-Math.max(0, approvalLimit - pendingApprovals.length));
+    const limitedApprovals = [...pendingApprovals, ...cappedResolved]
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, approvalLimit);
+
     return BootstrapSnapshotSchema.parse({
       protocolVersion: PROTOCOL_VERSION,
       serverTs: this.now(),
       host: primary,
       hosts,
-      approvals: [...approvals.values()].sort((a, b) => a.createdAt - b.createdAt),
+      approvals: limitedApprovals,
       lastSeq,
       push: "none",
       focusSessionId: opts?.focusSessionId,
@@ -1048,6 +1194,15 @@ export class CloudGateway {
       action: "host_connect",
       outcome: "ok",
     });
+    const replay: Record<string, number> = {};
+    if (payload.lastSeq) {
+      for (const [sessionId, hostSeq] of Object.entries(payload.lastSeq)) {
+        if (typeof hostSeq !== "number" || hostSeq <= 0) continue;
+        const ring = await this.state.getEventsAfter(sessionId, 0);
+        if (hostSeq > ring.lastSeq) replay[sessionId] = ring.lastSeq;
+      }
+    }
+    const hasReplay = Object.keys(replay).length > 0;
     this.sendRaw(
       ws,
       makeMessage("hello.ok", {
@@ -1057,6 +1212,8 @@ export class CloudGateway {
         heartbeatIntervalMs: this.config.heartbeatIntervalMs,
         heartbeatJitterMs: HEARTBEAT_JITTER_MS,
         push: "none",
+        resume: !hasReplay,
+        ...(hasReplay ? { replay } : {}),
       }),
     );
   }
@@ -1099,6 +1256,7 @@ export class CloudGateway {
   }
 
   private async handleHostMessage(conn: HostConn, message: ProtocolMessage): Promise<void> {
+    if (await this.handleHostRevoked(conn)) return;
     switch (message.type) {
       case "snapshot": {
         const parsed = SnapshotPayloadSchema.safeParse(message.payload);
@@ -1131,7 +1289,7 @@ export class CloudGateway {
         }
         if (accepted.length > 0) {
           const outMsg = makeMessage("event", { events: accepted });
-          this.broadcastToHostClients(conn.hostId, outMsg);
+          await this.broadcastToHostClients(conn.hostId, outMsg);
           await this.publishRelay({ kind: "event", origin: this.gatewayId, hostId: conn.hostId, events: accepted });
         }
         this.sendAck(conn.ws, {
@@ -1167,6 +1325,24 @@ export class CloudGateway {
     const now = this.now();
     const prevSnap = await this.state.getHostSnapshot(hostId);
     const prevApprovals = await this.state.getHostApprovals(hostId);
+    const persistedApprovals = await this.persistent.listApprovals([hostId]);
+    const knownApprovals = new Map<string, Approval>();
+    for (const a of [...persistedApprovals, ...prevApprovals]) knownApprovals.set(a.approvalId, a);
+    const incomingIds = new Set(approvals.map((a) => a.approvalId));
+    const superseded: Approval[] = [];
+    for (const prev of knownApprovals.values()) {
+      if (prev.status === "pending" && !incomingIds.has(prev.approvalId)) {
+        superseded.push({
+          ...prev,
+          status: "superseded",
+          revision: prev.revision + 1,
+          decidedOn: "superseded",
+          decidedBy: "host",
+          reason: "主机快照中已不存在该待审批项",
+        });
+      }
+    }
+    const nextApprovals = [...approvals, ...superseded];
     const appHost: Host = HostSchema.parse({
       ...host,
       hostId,
@@ -1175,7 +1351,7 @@ export class CloudGateway {
     });
     await this.state.setHostSnapshot(appHost);
     await this.state.setHostOnline(hostId, this.config.hostOnlineTtlMs);
-    await this.state.setHostApprovals(hostId, approvals);
+    await this.state.setHostApprovals(hostId, nextApprovals);
 
     const persistedHost = await this.persistent.getHost(hostId);
     if (persistedHost) {
@@ -1204,22 +1380,22 @@ export class CloudGateway {
       }
     }
 
-    const prevApprovalMap = new Map(prevApprovals.map((a) => [a.approvalId, a]));
-    for (const approval of approvals) {
+    const prevApprovalMap = new Map(knownApprovals);
+    for (const approval of nextApprovals) {
       const prev = prevApprovalMap.get(approval.approvalId);
       if (!prev || prev.status !== approval.status || prev.revision !== approval.revision) {
         await this.persistent.saveApproval(approval, hostId);
       }
     }
 
-    const outMsg = makeMessage("snapshot", { host: appHost, approvals });
-    this.broadcastToHostClients(hostId, outMsg);
+    const outMsg = makeMessage("snapshot", { host: appHost, approvals: nextApprovals });
+    await this.broadcastToHostClients(hostId, outMsg);
     await this.publishRelay({
       kind: "snapshot",
       origin: this.gatewayId,
       hostId,
       host: appHost,
-      approvals,
+      approvals: nextApprovals,
     });
 
     if (!prevSnap || prevSnap.status !== "online") {
@@ -1228,15 +1404,9 @@ export class CloudGateway {
   }
 
   private async handleClientMessage(conn: ClientConn, message: ProtocolMessage): Promise<void> {
+    if (!(await this.ensureClientConnValid(conn))) return;
     switch (message.type) {
       case "command": {
-        const stillValid = await this.state.getClientToken(conn.tokenHash);
-        if (!stillValid || stillValid.expiresAt <= this.now()) {
-          await this.state.deleteClientToken(conn.tokenHash).catch(() => {});
-          this.sendError(conn.ws, { code: "auth_expired", message: "会话令牌已过期，请重新配对" });
-          conn.ws.close(4003, "token expired");
-          return;
-        }
         await this.forwardClientCommand(conn, message.payload, message.id);
         return;
       }
@@ -1474,11 +1644,12 @@ export class CloudGateway {
     }
   }
 
-  private broadcastToHostClients(hostId: string, message: ProtocolMessage): void {
+  private async broadcastToHostClients(hostId: string, message: ProtocolMessage): Promise<void> {
     const wire = encodeMessage(message);
-    for (const conn of this.clientConns.values()) {
+    for (const conn of [...this.clientConns.values()]) {
       if (!conn.token.hostIds.includes(hostId)) continue;
       if (conn.ws.readyState !== WebSocket.OPEN) continue;
+      if (!(await this.ensureClientConnValid(conn))) continue;
       try {
         conn.ws.send(wire);
       } catch {
@@ -1510,7 +1681,7 @@ export class CloudGateway {
       },
     } as Event;
     const msg = makeMessage("event", { events: [event] });
-    this.broadcastToHostClients(hostId, msg);
+    await this.broadcastToHostClients(hostId, msg);
     await this.publishRelay({
       kind: "host_status",
       origin: this.gatewayId,
@@ -1537,7 +1708,7 @@ export class CloudGateway {
         const hostId = String(msg.hostId ?? "");
         const events = Array.isArray(msg.events) ? (msg.events as Event[]) : [];
         if (!hostId || !events.length) return;
-        this.broadcastToHostClients(hostId, makeMessage("event", { events }));
+        await this.broadcastToHostClients(hostId, makeMessage("event", { events }));
         return;
       }
       case "snapshot": {
@@ -1545,7 +1716,7 @@ export class CloudGateway {
         const host = HostSchema.safeParse(msg.host);
         const approvals = z.array(ApprovalSchema).safeParse(msg.approvals ?? []);
         if (!hostId || !host.success || !approvals.success) return;
-        this.broadcastToHostClients(
+        await this.broadcastToHostClients(
           hostId,
           makeMessage("snapshot", { host: host.data, approvals: approvals.data }),
         );
@@ -1555,7 +1726,7 @@ export class CloudGateway {
         const hostId = String(msg.hostId ?? "");
         const ev = EventSchema.safeParse(msg.event);
         if (!hostId || !ev.success) return;
-        this.broadcastToHostClients(hostId, makeMessage("event", { events: [ev.data] }));
+        await this.broadcastToHostClients(hostId, makeMessage("event", { events: [ev.data] }));
         return;
       }
       case "command": {
@@ -1599,10 +1770,14 @@ export class CloudGateway {
     }
   }
 
-  private heartbeatTick(): void {
+  private async heartbeatTick(): Promise<void> {
     const now = this.now();
     for (const [ws, entry] of [...this.connections.entries()]) {
       if (ws.readyState !== WebSocket.OPEN) continue;
+      if (entry.role === "client") {
+        if (!(await this.ensureClientConnValid(entry.conn))) continue;
+      }
+      if (entry.role === "host" && (await this.handleHostRevoked(entry.conn))) continue;
       if (entry.role !== "pending" && now - entry.lastSeen > this.config.heartbeatIntervalMs * 3) {
         ws.terminate();
         continue;

@@ -228,6 +228,86 @@ describe("Core optimistic send_message", () => {
     await flushMicrotasks();
     await p;
   });
+
+  it("reuses idempotencyKey and clientMessageId when retrying after a timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const { core, ws } = await connectCore({ commandTimeoutMs: 100 });
+      const first = core.sendMessage({ sessionId: "s1", text: "retry after timeout" });
+      const firstRejection = expect(first).rejects.toMatchObject({ code: "timeout" });
+      const cmd1 = ws.lastCommand();
+      await vi.advanceTimersByTimeAsync(100);
+      await firstRejection;
+      expect(core.getState().sessionData.s1?.messages ?? []).toHaveLength(0);
+
+      const second = core.sendMessage({ sessionId: "s1", text: "retry after timeout" });
+      const env2 = ws.envelopes("command").slice(-1)[0];
+      const cmd2 = env2.payload;
+      expect(cmd2.idempotencyKey).toBe(cmd1.idempotencyKey);
+      expect(cmd2.cmdId).not.toBe(cmd1.cmdId);
+      expect(cmd2.args.clientMessageId).toBe(cmd1.args.clientMessageId);
+      expect(core.getState().sessionData.s1?.messages).toHaveLength(1);
+
+      ws.receive(
+        ackEnvelope({ refId: env2.id, command: { ...cmd2, status: "accepted", result: { sessionId: "s1" } } }),
+      );
+      await flushMicrotasks();
+      await second;
+
+      const third = core.sendMessage({ sessionId: "s1", text: "retry after timeout" });
+      const cmd3 = ws.lastCommand();
+      expect(cmd3.idempotencyKey).not.toBe(cmd2.idempotencyKey);
+      expect(cmd3.args.clientMessageId).not.toBe(cmd2.args.clientMessageId);
+      ws.receive(ackEnvelope({ command: { ...cmd3, status: "accepted" } }));
+      await flushMicrotasks();
+      await third;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears retry identity after rejection and expires it after the retry TTL", async () => {
+    vi.useFakeTimers();
+    try {
+      const clock = { now: 5_000 };
+      const { core, ws } = await connectCore({ commandTimeoutMs: 100, now: () => clock.now });
+      const rejected = core.sendMessage({ sessionId: "s1", text: "reject then send" });
+      const rejectedAssertion = expect(rejected).rejects.toMatchObject({ code: "host_offline" });
+      const cmd1 = ws.lastCommand();
+      ws.receive(
+        ackEnvelope({
+          command: { ...cmd1, status: "rejected", error: { code: "host_offline", message: "offline" } },
+        }),
+      );
+      await flushMicrotasks();
+      await rejectedAssertion;
+
+      const fresh = core.sendMessage({ sessionId: "s1", text: "reject then send" });
+      const cmd2 = ws.lastCommand();
+      expect(cmd2.idempotencyKey).not.toBe(cmd1.idempotencyKey);
+      expect(cmd2.args.clientMessageId).not.toBe(cmd1.args.clientMessageId);
+      ws.receive(ackEnvelope({ command: { ...cmd2, status: "accepted" } }));
+      await flushMicrotasks();
+      await fresh;
+
+      const timedOut = core.sendMessage({ sessionId: "s1", text: "ttl retry" });
+      const timedOutAssertion = expect(timedOut).rejects.toMatchObject({ code: "timeout" });
+      const cmd3 = ws.lastCommand();
+      await vi.advanceTimersByTimeAsync(100);
+      await timedOutAssertion;
+
+      clock.now += 120_001;
+      const expired = core.sendMessage({ sessionId: "s1", text: "ttl retry" });
+      const cmd4 = ws.lastCommand();
+      expect(cmd4.idempotencyKey).not.toBe(cmd3.idempotencyKey);
+      expect(cmd4.args.clientMessageId).not.toBe(cmd3.args.clientMessageId);
+      ws.receive(ackEnvelope({ command: { ...cmd4, status: "accepted" } }));
+      await flushMicrotasks();
+      await expired;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Core session commands", () => {

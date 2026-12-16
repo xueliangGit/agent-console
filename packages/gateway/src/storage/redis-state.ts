@@ -6,6 +6,7 @@ const APPEND_SCRIPT = `
 local current = tonumber(redis.call('GET', KEYS[2]) or '0')
 local seq = tonumber(ARGV[1])
 if seq <= current then return 0 end
+if current > 0 and seq ~= current + 1 then return 0 end
 redis.call('SET', KEYS[2], seq)
 redis.call('RPUSH', KEYS[1], ARGV[2])
 redis.call('LTRIM', KEYS[1], -tonumber(ARGV[4]), -1)
@@ -140,6 +141,11 @@ export class RedisStateStore implements GatewayStateStore {
       return true;
     }
     return false;
+  }
+
+  async peekPairingCode(code: string): Promise<string | null> {
+    const value = await this.redis.get(this.key(`pairing:code:${code}`));
+    return typeof value === "string" ? value : null;
   }
 
   async consumePairingCode(code: string): Promise<string | null> {

@@ -33,6 +33,7 @@ export interface GatewayStateStore {
   appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<boolean>;
   getEventsAfter(sessionId: string, afterSeq: number): Promise<SessionRingResult>;
   setPairingCode(code: string, hostId: string, ttlMs: number): Promise<boolean>;
+  peekPairingCode(code: string): Promise<string | null>;
   consumePairingCode(code: string): Promise<string | null>;
   deletePairingCode(code: string): Promise<void>;
   saveClientToken(tokenHash: string, info: ClientTokenInfo, ttlMs: number): Promise<void>;

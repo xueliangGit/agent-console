@@ -27,7 +27,7 @@ Host Agent host-agent (本地 127.0.0.1:8787)
   └─ 适配器 → Agent CLI（使用者自行登录）/ PTY 兜底
 ```
 
-- Host 本地网关默认只监听 `127.0.0.1:8787`，无公网入站端口需求；云端接入由 `AGENT_CONSOLE_GATEWAY_URL` 触发主动出站连接。
+- Host 本地网关默认只监听 `127.0.0.1:8787`，无公网入站端口需求；云端接入由 `AGENT_CONSOLE_GATEWAY_URL` 触发主动出站连接。本地网关启用本地 token 鉴权（`AGENT_CONSOLE_LOCAL_TOKEN` 或启动随机生成并注入页面 meta），并校验 Host/Origin（可配 `AGENT_CONSOLE_ALLOWED_ORIGINS`）。
 - 移动端 PWA（`skins/mobile-web`）与云端/本地网关共用同一份 `core-sdk` 浏览器包（`/sdk/core-sdk.js`，全局 `CoreSDK`）。
 - 详细部署、TLS、自启动、备份监控、扩容与排障见 [`docs/deployment.md`](docs/deployment.md)。
 
@@ -42,8 +42,8 @@ agent-console/
 │   └── implementation-report.md # 实现报告（架构要点、M0-M4 完成情况、测试与限制）
 ├── packages/
 │   ├── protocol/                # @agent-console/protocol（模型/信封/身份/19 测试）
-│   ├── gateway/                 # @agent-console/gateway（云端网关/存储/34 测试/Dockerfile/migrations）
-│   └── core-sdk/                # @agent-console/core-sdk（客户端核心 + 浏览器 IIFE + 88 测试）
+│   ├── gateway/                 # @agent-console/gateway（云端网关/存储/42 测试/Dockerfile/migrations）
+│   └── core-sdk/                # @agent-console/core-sdk（客户端核心 + 浏览器 IIFE + 96 测试）
 ├── host-agent/                  # @agent-console/host-agent
 │   ├── src/
 │   │   ├── main.ts config.ts core.ts
@@ -53,10 +53,10 @@ agent-console/
 │   │   ├── storage/db.ts
 │   │   └── uplink/              # local-gateway.ts（本地 HTTP/WS/静态）+ cloud-link.ts（云端出站）
 │   ├── scripts/                 # claude-hook-forwarder.mjs、mock-claude-cli.mjs
-│   └── test/                    # 33 测试（reducer/runner/store/gateway/pty/e2e-claude）
+│   └── test/                    # 42 测试（reducer/runner/store/gateway/pty/e2e-claude）
 ├── skins/
 │   ├── debug-web/               # 本机调试台（默认 Host 静态目录，9 个 ui-logic 单测）
-│   └── mobile-web/              # 移动端 PWA（public/ + 16 个 ui-logic 单测）
+│   └── mobile-web/              # 移动端 PWA（public/ + 20 个 ui-logic 单测）
 ├── deploy/                      # Caddyfile、nginx.conf
 ├── scripts/check-kernel-purity.mjs
 ├── docker-compose.yml           # gateway + redis + postgres + caddy
@@ -77,13 +77,13 @@ pnpm build
 pnpm check:kernel
 ```
 
-当前测试构成（共 199 个用例）：
+当前测试构成（共 228 个用例）：
 
 - `@agent-console/protocol`：19 个契约测试（模型、状态迁移、Event/Command/信封往返、标识与同步）。
-- `@agent-console/host-agent`：33 个测试（reducer、CommandRunner/审批、SessionStore 环与持久化、LocalGateway HTTP/WS/心跳/移动端静态与 SDK、PTY、mock CLI 端到端）。
-- `@agent-console/gateway`：34 个测试（auth/storage、网关 WS/HTTP/限流/鉴权/审批、网关 + host cloud-link 集成与重连恢复）。
-- `@agent-console/core-sdk`：88 个测试（连接/鉴权、事件 seq 与批处理、动作与乐观更新、审批、重连/心跳/命令重试、缓存、URL/pair 工具）。
-- `@agent-console/mobile-web`：16 个 `ui-logic` 测试 + 脚本语法检查（排序/优先级、审批按钮与长按状态机、能力展示、转义与卡片渲染等）。
+- `@agent-console/host-agent`：42 个测试（reducer、CommandRunner 幂等持久化/审批、SessionStore 环与持久化、LocalGateway HTTP/WS/心跳/本地 token 鉴权/移动端静态与 SDK、PTY、mock CLI 端到端）。
+- `@agent-console/gateway`：42 个测试（auth/storage、网关 WS/HTTP/限流/鉴权/审批/管理员吊销、网关 + host cloud-link 集成与重连恢复/缺口降级）。
+- `@agent-console/core-sdk`：96 个测试（连接/鉴权、事件 seq 与批处理、动作与乐观更新、审批、重连/心跳/命令重试与超时指纹、缓存、URL/pair 工具）。
+- `@agent-console/mobile-web`：20 个 `ui-logic` 测试 + 脚本语法检查（排序/优先级、审批按钮与长按状态机、允许规则、高危全屏样式、能力展示、转义与卡片渲染、布局与接线检查等）。
 - `@agent-console/debug-web`：9 个 `ui-logic` 测试 + 脚本语法检查。
 
 `pnpm build` 会生成各包 `dist/` 与 `packages/core-sdk/dist/browser/core-sdk.js`；运行网关或 Host 本地移动端页面前需先构建，否则 `/sdk/core-sdk.js` 返回 404。
@@ -109,7 +109,7 @@ pnpm host
 
 启动日志输出 hostId、本地地址、配对码与适配器探测；`cloud-link` 会自动注册并上报配对码（有效期 5 分钟，写入 `<dataDir>/pairing.json`）。浏览器打开 `http://127.0.0.1:8788/` 进入移动端 PWA，选择「云端」，输入网关地址、6 位配对码与设备名即可连接。
 
-本机不经过云端也可调试：`pnpm host` 默认托管 debug-web（`http://127.0.0.1:8787/`）；设置 `AGENT_CONSOLE_STATIC_DIR=$PWD/skins/mobile-web/public` 可让本地 Host 托管移动端页面，在 PWA 选择「本机」模式连接 `http://127.0.0.1:8787`（本地模式无 token 鉴权，仅限本机/可信内网）。
+本机不经过云端也可调试：`pnpm host` 默认托管 debug-web（`http://127.0.0.1:8787/`）；设置 `AGENT_CONSOLE_STATIC_DIR=$PWD/skins/mobile-web/public` 可让本地 Host 托管移动端页面，在 PWA 选择「本机」模式连接 `http://127.0.0.1:8787`。本地网关会校验本地 token（`AGENT_CONSOLE_LOCAL_TOKEN`，未设置则每次启动随机生成并注入 HTML meta），页面会自动读取；仅限本机/可信内网。
 
 ### 本地调试台（debug-web）
 
@@ -122,13 +122,14 @@ pnpm host
 
 mock CLI 行为：消息含 `no-tool` 直接回复；否则默认发起 Bash `ls -la` 并触发 PreToolUse hook；含 `danger` 发起 `rm -rf /tmp/demo`（高危，不可 always_allow）；含 `write` 发起 Write `demo.txt`（产生 `diff.updated`）。
 
-也可直接 curl / WS 验证本地 Host：
+也可直接 curl / WS 验证本地 Host（`/api/probes`、`/api/bootstrap`、`/api/resync` 与 `/ws` 需携带本地 token；可设置 `AGENT_CONSOLE_LOCAL_TOKEN=dev-local` 启动，或从页面 meta 读取随机 token）：
 
 ```bash
 curl -s http://127.0.0.1:8787/api/health
-curl -s http://127.0.0.1:8787/api/probes
-curl -s http://127.0.0.1:8787/api/bootstrap
+curl -s -H 'authorization: Bearer dev-local' http://127.0.0.1:8787/api/probes
+curl -s -H 'authorization: Bearer dev-local' http://127.0.0.1:8787/api/bootstrap
 curl -s -X POST http://127.0.0.1:8787/api/resync \
+  -H 'authorization: Bearer dev-local' \
   -H 'content-type: application/json' -d '{"hostId":"*","afterSeq":{}}'
 ```
 
@@ -136,9 +137,9 @@ curl -s -X POST http://127.0.0.1:8787/api/resync \
 
 - 连接页支持「云端」（网关 URL + 6 位配对码 + 设备名）与「本机」（Host 本地地址）；云端令牌经 WebCrypto AES-GCM 加密存入 IndexedDB（不可导出密钥），`localStorage` 只存非敏感设置；安全上下文不可用时退化为仅内存并提示。
 - 主机/会话列表按「等待审批/等待输入」优先排序并显示待办徽标；会话卡片展示适配器能力标签、模型、路径、状态与阻塞原因。
-- 会话页：流式消息、工具/审批/错误/离线提示、停止/继续、待审批列表；低/中风险审批提供 批准 / 拒绝 / 总是允许 三按钮；高危审批进入全屏确认，展示命令原文，必须连续长按 1.5 秒（环形进度），松手/移出即取消，且不支持总是允许；审批 revision 变化或过期会强制重新核对/刷新。
+- 会话页：固定 100dvh 布局，仅消息区滚动（用户上滑查看历史时保持位置）；流式消息、工具/审批/错误/离线提示、停止/继续、待审批列表与允许规则列表（active 显示到期倒计时并可撤销）；低/中风险审批提供 批准 / 拒绝 / 总是允许 三按钮；高危审批进入全屏红色确认页（`role="dialog" aria-modal="true"`），展示命令原文，必须连续长按 1.5 秒（环形进度），松手/移出即取消，且不支持总是允许；审批 revision 变化或过期会强制重新核对/刷新。
 - 新建会话：选择主机、输入项目路径，适配器候选来自本地探测（`/api/probes`）或现有会话中出现的 Agent，展示能力摘要；不硬编码任何 Agent 名称。
-- 连接状态胶囊打开连接详情：状态、模式、同步状态、命令令牌过期倒计时、重连/手动 resync/断开并清除本机凭据。
+- 连接状态胶囊打开连接详情：状态、模式、同步状态、命令令牌过期倒计时、重连/手动 resync、全部允许规则与撤销、云端模式「解除配对并退出」/本机模式「断开连接」；连接表单输入变化会清除旧错误提示。
 - 后台 ≥ 5 分钟返回自动锁定并清除云端凭据；< 5 分钟返回自动 `resume()` 重连/重同步。
 - Service Worker 缓存应用外壳，不缓存 `/api/`、`/ws`、`/healthz`；`/sdk/core-sdk.js` 网络优先回退缓存；已提供 `manifest.webmanifest` 与 192/512 图标，可安装为 PWA（需 HTTPS）。
 
@@ -146,7 +147,7 @@ curl -s -X POST http://127.0.0.1:8787/api/resync \
 
 - 一键部署模板：`docker-compose.yml` + `packages/gateway/Dockerfile` + `deploy/Caddyfile`（自动 TLS/WS）/`deploy/nginx.conf`。
 - 配置模板：`.env.example`（网关、Compose、Host Agent 环境变量全部带注释）。
-- 完整步骤：域名/TLS、2C4G 单机（Compose 或裸机 Node + systemd）、Host Agent 在 macOS LaunchAgent / Linux systemd --user / Windows WSL2 的自启动、配对流程、手机 HTTPS + PWA 安装、安全边界（仅出站、无开放端口、密钥存储、断开开关）、2–3 台 4C8G 扩容、备份/日志/监控、升级回滚与故障排查，见 [`docs/deployment.md`](docs/deployment.md)。
+- 完整步骤：域名/TLS、2C4G 单机（Compose 或裸机 Node + systemd）、Host Agent 在 macOS LaunchAgent / Linux systemd --user / Windows WSL2 的自启动、配对流程、手机 HTTPS + PWA 安装、安全边界（仅出站、无开放端口、密钥存储、本地 token 鉴权、断开开关、管理员 host 吊销接口 `GATEWAY_ADMIN_TOKEN`）、2–3 台 4C8G 扩容、备份/日志/监控、升级回滚与故障排查，见 [`docs/deployment.md`](docs/deployment.md)。
 
 ## 真机验证步骤（安装 Claude Code CLI 后）
 
@@ -167,20 +168,21 @@ curl -s -X POST http://127.0.0.1:8787/api/resync \
 
 已验证：
 
-- `pnpm typecheck`、`pnpm test`（199 用例全部通过）、`pnpm build`、`pnpm check:kernel`（内核 `state/executor/uplink/storage/core` 无特定 Agent 名）。
-- 协议 19/19；host-agent 33/33（含 LocalGateway 对移动端静态壳 `/sdk/core-sdk.js`、`/api/probes`、SPA 回退与防穿越测试；mock CLI 端到端含 hooks 审批/拒绝/always_allow/撤销/diff/stop/resume/dangerMode；流式消息中断收尾）；gateway 34/34（auth、存储、WS/HTTP、限流/撤销、网关 + host cloud-link 集成与重连恢复）；core-sdk 88/88（连接/鉴权、seq 连续性、final 覆盖 delta、乐观更新、16ms 微批、审批乐观/冲突、重连与同幂等键换新 cmdId 重试、缓存、工具函数）；mobile-web 16/16 逻辑测试；debug-web 9/9。
-- 真实进程冒烟（SQLite + memory 网关、Host + mock CLI + cloud-link、Host 本地移动端静态）：`/healthz` 正常、host 主动注册并连接（`hostsConnected=1`）；网关与本地 Host 的 `/`、`/sw.js`、`/manifest.webmanifest`、`/sdk/core-sdk.js` 均可访问；Host `/api/probes` 返回适配器（`claude`、`pty`）；使用 `pairing.json` 配对码在网关完成配对（令牌 TTL 7200s），`/api/bootstrap` 返回 online 主机；错误令牌 401，`/api/auth/revoke` 后原令牌 401。
-- 修复/完善：Host 本地网关支持移动端静态托管、`/sdk/core-sdk.js`、`/api/probes`、SPA 回退与路径穿越防护；云缓存/本地缓存与安全断开；`host-agent/dist/main.js` 可直接作为进程入口。
+- `pnpm typecheck`、`pnpm test`（228 用例全部通过）、`pnpm build`、`pnpm check:kernel`（内核 `state/executor/uplink/storage/core` 无特定 Agent 名）。
+- 协议 19/19；host-agent 42/42（含 LocalGateway 对移动端静态壳 `/sdk/core-sdk.js`、`/api/probes`、SPA 回退与防穿越、本地 token 鉴权与 Origin/Host 校验；mock CLI 端到端含 hooks 审批/拒绝/always_allow/撤销/diff/stop/resume/dangerMode；流式消息中断收尾）；gateway 42/42（auth、存储、WS/HTTP、限流/撤销、管理员主机吊销、resync/replay、网关 + host cloud-link 集成与重连恢复/缺口降级）；core-sdk 96/96（连接/鉴权与本地 token、seq 连续性、final 覆盖/迟到 delta 忽略/乐观替换、乐观更新、16ms 微批、审批乐观/冲突、重连与 15s 超时后 120s 同幂等键换新 cmdId 重试、缓存、工具函数）；mobile-web 20/20 逻辑/静态/接线测试；debug-web 9/9。
+- 真实进程冒烟（SQLite + memory 网关、Host + mock CLI + cloud-link、Host 本地移动端静态；该记录在本地 token 鉴权改造前采集，当前本地鉴权由测试覆盖）：`/healthz` 正常、host 主动注册并连接（`hostsConnected=1`）；网关与本地 Host 的 `/`、`/sw.js`、`/manifest.webmanifest`、`/sdk/core-sdk.js` 均可访问；Host `/api/probes` 返回适配器（`claude`、`pty`）；使用 `pairing.json` 配对码在网关完成配对（令牌 TTL 7200s），`/api/bootstrap` 返回 online 主机；错误令牌 401，`/api/auth/revoke` 后原令牌 401。
+- 修复/完善：Host 本地网关支持移动端静态托管、`/sdk/core-sdk.js`、`/api/probes`、SPA 回退与路径穿越防护及本地 token 鉴权；云缓存/本地缓存与安全断开；`host-agent/dist/main.js` 可直接作为进程入口；移动端修复 U1 布局滚动、U2 令牌倒计时、U3 允许规则、U4 连接错误清理、U5 全屏红色高危确认。
 
 尚未验证 / 已知限制：
 
-- **界面未由本角色做浏览器/真机可视化实测**：当前执行环境无 Browser；移动端 PWA 与 debug-web 的界面交互由 `ui-logic` 单测、语法检查与真实 HTTP 静态托管验证覆盖，视觉、手势（尤其高危长按 1.5 秒）、PWA 安装与 Service Worker 缓存行为需由 Main 安排独立复核与浏览器/真机实测。
+- **界面未由本角色做修复后浏览器/真机复测**：当前执行环境无 Browser；移动端已按 Main 实测证据修复 U1-U5 并由 20 个 `ui-logic`/静态/接线测试覆盖，修复后的真机/移动端浏览器效果需由 Main 复测确认；debug-web 仍由单测与静态托管验证，视觉、手势（尤其高危长按 1.5 秒）、PWA 安装与 Service Worker 缓存行为需由 Main 安排独立复核与浏览器/真机实测。
 - **Redis / PostgreSQL / Docker 运行态未在本沙箱实跑**：环境未安装 redis-server、postgres 与 docker。RedisStateStore / PgPersistentStore 已实现并通过类型检查，测试覆盖了 MemoryStateStore、SqlitePersistentStore、PG schema 形状与网关/集成逻辑；实际 Redis pub/sub relay、PostgreSQL 持久化与 `docker compose up` 需在部署环境按 `docs/deployment.md` 实测。
 - **Web Push 未实现**：协议/hello.ok 的 `push` 当前固定为 `"none"`，无离线推送通知；仅支持前台在线 WebSocket + 断线重连。
 - 云端新建会话的适配器候选：网关暂无 `/api/probes` 聚合接口，云端模式下移动端从已有会话的 `agent`/能力信息推导候选；本地模式直接读取 Host `/api/probes`。后续可增加云端探测聚合。
-- 附件/图片上传、模型切换 UI、会话归档/搜索等协议预留字段尚未接入 UI/命令实现；PTY 模式仍为粗略状态推断与二元审批，不能生成放行规则/diff；未实现 Codex 专用适配器（按任务要求未做）。
-- 本地 Host 模式无令牌鉴权，仅绑定回环；HTTP 非安全上下文下 PWA 不注册 Service Worker、凭据不落盘；请勿暴露 8787 公网，手机访问建议走云端 HTTPS 域名。
-- PWA「断开并清除凭据」会清除加密令牌与设置模式，但 IndexedDB 中的离线会话缓存仍保留（需清除站点数据才能一并删除）；自动锁定 5 分钟后同样保留离线缓存。
+- 附件/图片上传、模型切换 UI、会话归档/搜索等协议预留字段尚未接入 UI/命令实现；PTY 模式仅基于文本输出推断 waiting_approval/waiting_input/idle/running，不创建正式 Approval 记录，也不支持审批命令、放行规则或 diff（`approval:"pty"`/`binomial` 仅为能力声明）；未实现 Codex 专用适配器（按任务要求未做）。
+- 本地 Host 模式已启用本地 token 鉴权与 Host/Origin 校验（`AGENT_CONSOLE_LOCAL_TOKEN` 或随机生成并注入页面 meta；`AGENT_CONSOLE_ALLOWED_ORIGINS` 可配置来源），仍应仅绑定回环；HTTP 非安全上下文下 PWA 不注册 Service Worker、凭据不落盘；请勿暴露 8787 公网，手机访问建议走云端 HTTPS 域名。
+- PWA「解除配对并退出」/「断开连接」会清除加密令牌与设置模式，但 IndexedDB 中的离线会话缓存仍保留（需清除站点数据才能一并删除）；自动锁定 5 分钟后同样保留离线缓存；退出按钮不会自动撤销服务端令牌。
+- 事件环仅保留每会话最近 200 条/10 分钟用于 delta resync，不提供持久事件历史与分页；审计 `audit_logs` 非 append-only/防篡改存储，memory 后端限 5000 条，写入失败仅日志，无独立对外查询 API。
 - 多网关 relay / 2–3 台横向扩容为配置与实现就绪，未做真实多实例压测；暂无内置 Prometheus 指标端点（以 `/healthz`、日志与数据库审计为主）。
 - 真实 Claude Code CLI 兼容性尚未实测（本机未安装）；当前以 `host-agent/scripts/mock-claude-cli.mjs` 做端到端验证。
 
