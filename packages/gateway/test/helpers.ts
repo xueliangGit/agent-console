@@ -4,6 +4,7 @@ import { loadGatewayConfig, type GatewayConfig } from "../src/config.js";
 import { CloudGateway } from "../src/gateway.js";
 import { MemoryPersistentStore } from "../src/storage/memory.js";
 import { MemoryStateStore } from "../src/storage/memory-state.js";
+import type { PersistentStore } from "../src/storage/types.js";
 import { parseMessage, type ProtocolMessage } from "@agent-console/protocol";
 
 export const mobileWebDir = fileURLToPath(new URL("../../../skins/mobile-web/public", import.meta.url));
@@ -113,7 +114,7 @@ export function nextMessage(
 export async function startTestGateway(opts?: {
   config?: Partial<GatewayConfig>;
   state?: MemoryStateStore;
-  persistent?: MemoryPersistentStore;
+  persistent?: PersistentStore;
 }) {
   const state = opts?.state ?? new MemoryStateStore();
   const persistent = opts?.persistent ?? new MemoryPersistentStore();

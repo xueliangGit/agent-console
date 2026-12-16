@@ -172,7 +172,8 @@ export class SqlitePersistentStore implements PersistentStore {
   }
 
   async listApprovals(hostIds?: string[]): Promise<Approval[]> {
-    const rows = hostIds?.length
+    if (hostIds !== undefined && hostIds.length === 0) return [];
+    const rows = hostIds
       ? (this.db
           .prepare(
             `SELECT json FROM approvals WHERE host_id IN (${hostIds.map(() => "?").join(",")}) ORDER BY created_at ASC`,
@@ -207,7 +208,8 @@ export class SqlitePersistentStore implements PersistentStore {
   }
 
   async listAllowRules(hostIds?: string[]): Promise<AllowRule[]> {
-    const rows = hostIds?.length
+    if (hostIds !== undefined && hostIds.length === 0) return [];
+    const rows = hostIds
       ? (this.db
           .prepare(
             `SELECT json FROM allow_rules WHERE host_id IN (${hostIds.map(() => "?").join(",")}) ORDER BY created_at ASC`,

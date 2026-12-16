@@ -163,7 +163,8 @@ export class PgPersistentStore implements PersistentStore {
   }
 
   async listApprovals(hostIds?: string[]): Promise<Approval[]> {
-    const res = hostIds?.length
+    if (hostIds !== undefined && hostIds.length === 0) return [];
+    const res = hostIds
       ? await this.pool.query(
           `SELECT json FROM approvals WHERE host_id = ANY($1::text[]) ORDER BY created_at ASC`,
           [hostIds],
@@ -196,7 +197,8 @@ export class PgPersistentStore implements PersistentStore {
   }
 
   async listAllowRules(hostIds?: string[]): Promise<AllowRule[]> {
-    const res = hostIds?.length
+    if (hostIds !== undefined && hostIds.length === 0) return [];
+    const res = hostIds
       ? await this.pool.query(
           `SELECT json FROM allow_rules WHERE host_id = ANY($1::text[]) ORDER BY created_at ASC`,
           [hostIds],

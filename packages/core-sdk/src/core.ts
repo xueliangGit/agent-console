@@ -670,6 +670,17 @@ export class Core {
     this.clearSocketTimers();
     if (this.manualStop || this.terminal || this.state.authRequired) return;
     if (code === 4003) {
+      if (reason === "host revoked") {
+        const previous = this.state.lastError?.code === "host_revoked" ? this.state.lastError : null;
+        const message = previous?.message ?? "关联主机已被吊销，请重新配对主机";
+        this.rejectAllPending("host_revoked", message);
+        this.mutate((draft) => {
+          draft.connection = "offline";
+          draft.resyncInFlight = false;
+          draft.lastError = previous ?? { code: "host_revoked", message, at: this.now() };
+        });
+        return;
+      }
       this.handleAuthRequired({
         code: "auth_expired",
         message: reason || "令牌无效或已过期，请重新配对",

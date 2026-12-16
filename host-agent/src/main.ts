@@ -126,15 +126,30 @@ export function acquireSingleInstanceLock(dataDir: string, hostId: string): () =
       claimedLock.pid !== process.pid &&
       isProcessAlive(claimedLock.pid);
     if (replacedMeanwhile && (claimedAlive || existingRaw !== null)) {
+      let restored = false;
+      let linkFailure: NodeJS.ErrnoException | null = null;
       try {
         linkSync(claimPath, lockPath);
-      } catch {
-        // another instance may already hold a fresh lock
+        restored = true;
+      } catch (err) {
+        linkFailure = err as NodeJS.ErrnoException;
       }
-      try {
-        unlinkSync(claimPath);
-      } catch {
-        // ignore
+      if (restored) {
+        try {
+          unlinkSync(claimPath);
+        } catch {
+          // ignore
+        }
+      } else if (linkFailure?.code === "EEXIST" && !claimedAlive) {
+        try {
+          unlinkSync(claimPath);
+        } catch {
+          // ignore
+        }
+      } else {
+        throw new Error(
+          `无法恢复并发创建的宿主单实例锁，已保留副本 ${claimPath}: ${linkFailure?.message ?? String(linkFailure)}`,
+        );
       }
       if (claimedAlive && claimedLock) throw lockSummary(lockPath, claimedLock);
       continue;

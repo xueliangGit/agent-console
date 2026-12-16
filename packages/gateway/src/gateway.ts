@@ -859,6 +859,7 @@ export class CloudGateway {
       await this.broadcastHostStatus(hostId, "offline", snap.lastSeenAt ?? now, snap.clockSkewMs);
     }
     await this.notifyHostRevokedClients(hostId, message);
+    await this.publishRelay({ kind: "host_revoked", origin: this.gatewayId, hostId, message });
     if (conn) {
       this.sendError(conn.ws, { code: "host_revoked", message });
       try {
@@ -985,6 +986,16 @@ export class CloudGateway {
         throw new HttpError(403, "host_revoked", "主机已被吊销");
       }
       targetHostIds = [req.hostId];
+    }
+    if (targetHostIds.length === 0) {
+      return {
+        mode: "delta",
+        events: [],
+        allowRules: [],
+        lastSeq: {},
+        omittedCount: 0,
+        serverTs: this.now(),
+      };
     }
     const sessions: Session[] = [];
     const lastSeq: Record<string, number> = {};
@@ -1904,6 +1915,13 @@ export class CloudGateway {
           outcome: command.data.status,
           detail: { cmdId: command.data.cmdId, errorCode: command.data.error?.code },
         });
+        return;
+      }
+      case "host_revoked": {
+        const hostId = typeof msg.hostId === "string" ? msg.hostId : "";
+        if (!hostId) return;
+        const message = typeof msg.message === "string" && msg.message ? msg.message : "主机已被吊销";
+        await this.notifyHostRevokedClients(hostId, message);
         return;
       }
       default:

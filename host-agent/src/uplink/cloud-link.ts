@@ -413,15 +413,28 @@ export class HostCloudLink {
     const batch = refId ? this.outbox.get(refId) : undefined;
     if (refId && batch) {
       const result = payload.result as
-        | { accepted?: unknown; deduped?: unknown }
+        | { accepted?: unknown; deduped?: unknown; invalid?: unknown }
         | undefined;
+      const accepted = typeof result?.accepted === "number" ? result.accepted : 0;
+      const deduped = typeof result?.deduped === "number" ? result.deduped : 0;
+      const invalid =
+        typeof result?.invalid === "number" && Number.isFinite(result.invalid) && result.invalid >= 0
+          ? result.invalid
+          : 0;
       const settled =
         typeof result?.accepted === "number" &&
         typeof result?.deduped === "number" &&
-        result.accepted + result.deduped >= batch.length;
+        accepted + deduped + invalid >= batch.length;
       if (payload.ok && settled) {
         this.outbox.delete(refId);
-      } else if (!payload.ok && payload.error?.code === "seq_gap") {
+        if (invalid > 0) {
+          this.log(`网关拒绝了 ${invalid} 个无效事件，已丢弃该批 outbox（batch=${batch.length}）`);
+        }
+      } else if (payload.ok) {
+        this.log(
+          `网关 ack 未完全确认事件批（accepted=${accepted}, deduped=${deduped}, invalid=${invalid}, batch=${batch.length}），保留 outbox 等待重发`,
+        );
+      } else if (payload.error?.code === "seq_gap") {
         this.outbox.delete(refId);
         const details = payload.error.details as
           | { gaps?: Array<{ sessionId?: unknown; lastSeq?: unknown }> }

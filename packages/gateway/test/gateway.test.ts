@@ -18,6 +18,7 @@ import { hashToken } from "../src/auth.js";
 import { CloudGateway } from "../src/gateway.js";
 import { MemoryPersistentStore } from "../src/storage/memory.js";
 import { MemoryStateStore } from "../src/storage/memory-state.js";
+import { SqlitePersistentStore } from "../src/storage/sqlite.js";
 import { connectWs, fetchJson, startTestGateway, testConfig, waitClose, waitFor } from "./helpers.js";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -1388,5 +1389,109 @@ describe("gateway WS protocol", () => {
       "r_rule_1",
       "r_rule_2",
     ]);
+  });
+
+  it("returns an empty resync delta when all token hosts are revoked without leaking other hosts", async () => {
+    const persistent = new SqlitePersistentStore(":memory:");
+    const now = Date.now();
+    await persistent.saveHost({
+      hostId: "h_other",
+      name: "other-host",
+      os: "linux",
+      arch: "x64",
+      agentVersion: "0.1.0",
+      status: "online",
+      lastSeenAt: now,
+      tags: [],
+      channel: "stable",
+      tokenHash: hashToken("ac_host_other"),
+      createdAt: now,
+      updatedAt: now,
+    });
+    await persistent.saveApproval(
+      {
+        approvalId: "a_other",
+        sessionId: "s_other",
+        tool: "Bash",
+        command: "rm -rf /tmp/other",
+        risk: "high",
+        status: "pending",
+        expiresAt: now + 60_000,
+        createdAt: now,
+        revision: 1,
+      },
+      "h_other",
+    );
+    await persistent.saveAllowRule(
+      {
+        ruleId: "r_other",
+        sessionId: "s_other",
+        tool: "Bash",
+        commandPattern: "ls",
+        createdAt: now,
+        expiresAt: now + 60_000,
+        revokedAt: null,
+      },
+      "h_other",
+    );
+
+    const { gateway, addr } = await startTestGateway({ persistent });
+    cleanup.push(() => gateway.stop());
+    const reg = await registerHost(addr.url, "h_victim");
+    await putPairingCode(addr.url, reg.token!, "585858");
+    const pair = await pairClient(addr.url, "585858");
+    const clientToken = pair.body.token as string;
+    const stored = await persistent.getHost("h_victim");
+    await persistent.saveHost({ ...stored!, revokedAt: Date.now() });
+
+    const resync = await fetchJson(`${addr.url}/api/resync`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ hostId: "*", afterSeq: {} }),
+    });
+    expect(resync.status).toBe(200);
+    expect(resync.body.mode).toBe("delta");
+    expect(resync.body.events).toEqual([]);
+    expect(resync.body.allowRules).toEqual([]);
+    expect(resync.body.lastSeq).toEqual({});
+    expect(resync.body.omittedCount).toBe(0);
+    expect(JSON.stringify(resync.body)).not.toContain("r_other");
+    expect(JSON.stringify(resync.body)).not.toContain("a_other");
+  });
+
+  it("broadcasts host revocation across gateway instances via relay", async () => {
+    const state = new MemoryStateStore();
+    const persistent = new MemoryPersistentStore();
+    const a = await startTestGateway({
+      state,
+      persistent,
+      config: { adminToken: "admin-secret" },
+    });
+    const b = await startTestGateway({ state, persistent });
+    cleanup.push(() => b.gateway.stop());
+    cleanup.push(() => a.gateway.stop());
+
+    const reg = await registerHost(a.addr.url, "h_relay_rev");
+    await putPairingCode(a.addr.url, reg.token!, "595959");
+    const pair = await pairClient(b.addr.url, "595959");
+    expect(pair.status).toBe(200);
+    const clientToken = pair.body.token as string;
+
+    const clientWs = trackWs(await connectWs(b.addr.wsUrl));
+    const clientC = collect(clientWs);
+    clientWs.send(JSON.stringify(makeMessage("hello", { role: "client", token: clientToken })));
+    await clientC.wait((m) => m.type === "hello.ok");
+
+    const revoke = await fetchJson(`${a.addr.url}/api/hosts/h_relay_rev/revoke`, {
+      method: "POST",
+      headers: { authorization: "Bearer admin-secret" },
+    });
+    expect(revoke.status).toBe(200);
+
+    const err = await clientC.wait((m) => m.type === "error" && m.payload.code === "host_revoked");
+    expect(err.type === "error" && err.payload.details).toMatchObject({ hostId: "h_relay_rev" });
+    const closed = await waitClose(clientWs);
+    expect(closed.code).toBe(4003);
+    expect(closed.reason).toBe("host revoked");
   });
 });

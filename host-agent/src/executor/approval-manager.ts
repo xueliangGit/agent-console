@@ -43,24 +43,12 @@ export class ApprovalManager {
     return assessRisk(tool, command);
   }
 
-  private isLiteralRule(rule: AllowRule): boolean {
-    if (!rule.sourceApprovalId) return true;
-    const approval = this.store.getApproval(rule.sourceApprovalId);
-    return !approval || rule.commandPattern === approval.command;
-  }
-
   matchesRule(rule: AllowRule, sessionId: string, tool: string, command: string, now: number): boolean {
     if (rule.revokedAt != null) return false;
     if (rule.expiresAt <= now) return false;
     if (rule.sessionId && rule.sessionId !== sessionId) return false;
     if (rule.tool !== tool) return false;
-    if (rule.commandPattern === command) return true;
-    if (this.isLiteralRule(rule)) return false;
-    try {
-      return new RegExp(rule.commandPattern).test(command);
-    } catch {
-      return false;
-    }
+    return rule.commandPattern === command;
   }
 
   findMatchingRule(sessionId: string, tool: string, command: string): AllowRule | undefined {

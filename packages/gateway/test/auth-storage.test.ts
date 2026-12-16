@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Approval, Event, Host, Session } from "@agent-console/protocol";
+import type { AllowRule, Approval, Event, Host, Session } from "@agent-console/protocol";
 import { SessionSchema } from "@agent-console/protocol";
 import { constantTimeEqual, generateToken, hashToken, isValidPairingCode } from "../src/auth.js";
 import { MemoryPersistentStore } from "../src/storage/memory.js";
@@ -68,6 +68,18 @@ function makeEvent(seq: number, sessionId = "s_abcd1234"): Event {
     type: "message.delta",
     payload: { messageId: "m1", delta: `d${seq}` },
   } as Event;
+}
+
+function makeAllowRule(ruleId = "r_1", sessionId = "s_abcd1234"): AllowRule {
+  return {
+    ruleId,
+    sessionId,
+    tool: "Bash",
+    commandPattern: "ls -la",
+    createdAt: now,
+    expiresAt: now + 60_000,
+    revokedAt: null,
+  };
 }
 
 function tokenInfo(over: Partial<ClientTokenInfo> = {}): ClientTokenInfo {
@@ -202,7 +214,7 @@ describe("MemoryStateStore", () => {
 });
 
 function exercisePersistentStore(store: PersistentStore, label: string) {
-  describe(`${label} four-table persistence`, () => {
+  describe(`${label} core table persistence`, () => {
     it("stores hosts with token lookup and status updates", async () => {
       const host = makeHost("h_p");
       await store.saveHost({
@@ -246,6 +258,15 @@ function exercisePersistentStore(store: PersistentStore, label: string) {
       const list = await store.listApprovals(["h_p"]);
       expect(list[0].status).toBe("approved");
       expect(list[0].revision).toBe(2);
+      expect(await store.listApprovals([])).toEqual([]);
+    });
+
+    it("filters allow rules by host and returns empty for empty host filters", async () => {
+      await store.saveAllowRule(makeAllowRule("r_1", "s_a"), "h_p");
+      await store.saveAllowRule(makeAllowRule("r_2", "s_b"), "h_other");
+      expect((await store.listAllowRules(["h_p"])).map((r) => r.ruleId)).toEqual(["r_1"]);
+      expect((await store.listAllowRules()).map((r) => r.ruleId).sort()).toEqual(["r_1", "r_2"]);
+      expect(await store.listAllowRules([])).toEqual([]);
     });
 
     it("appends audit records in order and honors limit", async () => {
@@ -288,7 +309,7 @@ describe("SqlitePersistentStore", () => {
     while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
   });
 
-  it("creates the four core tables and persists across reopen", async () => {
+  it("creates the core tables including allow_rules and persists across reopen", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "gateway-sqlite-"));
     dirs.push(dir);
     const file = path.join(dir, "gateway.sqlite");
@@ -297,7 +318,9 @@ describe("SqlitePersistentStore", () => {
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
       .map((r) => r.name)
       .sort();
-    expect(tables).toEqual(expect.arrayContaining(["approvals", "audit_logs", "hosts", "sessions"]));
+    expect(tables).toEqual(
+      expect.arrayContaining(["allow_rules", "approvals", "audit_logs", "hosts", "sessions"]),
+    );
     raw.close();
 
     const host = makeHost("h_sql");
@@ -317,6 +340,7 @@ describe("SqlitePersistentStore", () => {
     });
     await store.saveSession(makeSession("s_sql", "h_sql"));
     await store.saveApproval(makeApproval("a_sql", "s_sql"), "h_sql");
+    await store.saveAllowRule(makeAllowRule("r_sql", "s_sql"), "h_sql");
     await store.appendAudit({
       ts: now,
       actor: "h_sql",
@@ -331,6 +355,9 @@ describe("SqlitePersistentStore", () => {
     expect((await reopened.findHostByTokenHash("tok_sql"))?.hostId).toBe("h_sql");
     expect((await reopened.listSessions("h_sql"))[0].sessionId).toBe("s_sql");
     expect((await reopened.listApprovals(["h_sql"]))[0].approvalId).toBe("a_sql");
+    expect((await reopened.listApprovals([]))).toEqual([]);
+    expect((await reopened.listAllowRules(["h_sql"]))[0].ruleId).toBe("r_sql");
+    expect((await reopened.listAllowRules([]))).toEqual([]);
     expect((await reopened.listAudit())[0].action).toBe("host_connect");
     await reopened.close();
   });
@@ -343,9 +370,9 @@ describe("SqlitePersistentStore", () => {
 }
 
 describe("PG schema shape", () => {
-  it("declares hosts, sessions, approvals and audit_logs tables", async () => {
+  it("declares hosts, sessions, approvals, allow_rules and audit_logs tables", async () => {
     const { PG_SCHEMA_SQL } = await import("../src/storage/schema.js");
-    for (const table of ["hosts", "sessions", "approvals", "audit_logs"]) {
+    for (const table of ["hosts", "sessions", "approvals", "allow_rules", "audit_logs"]) {
       expect(PG_SCHEMA_SQL).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
     }
     expect(PG_SCHEMA_SQL).toContain("token_hash TEXT NOT NULL UNIQUE");

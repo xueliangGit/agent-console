@@ -392,6 +392,30 @@ describe("Core auth handling", () => {
     expect(onAuthRequired).toHaveBeenCalledTimes(1);
   });
 
+  it("websocket close 4003 host revoked preserves the token and skips auth_required", async () => {
+    const onAuthRequired = vi.fn();
+    const { core, recorder } = setup({ onAuthRequired });
+    core.connect();
+    const ws = recorder.latest();
+    ws.open();
+    ws.receive(helloOkEnvelope({ snapshot: snapshotPayload(makeHost()) }));
+    await flushMicrotasks();
+    ws.receive(errorEnvelope("host_revoked", "主机已被吊销", { hostId: "h1" }));
+    ws.serverClose(4003, "host revoked");
+    await flushMicrotasks();
+    const state = core.getState();
+    expect(state.connection).toBe("offline");
+    expect(state.authRequired).toBe(false);
+    expect(state.lastError?.code).toBe("host_revoked");
+    expect(state.lastError?.details).toEqual({ hostId: "h1" });
+    expect(onAuthRequired).not.toHaveBeenCalled();
+
+    core.connect();
+    expect(recorder.sockets).toHaveLength(2);
+    recorder.latest().open();
+    expect(recorder.latest().lastHello().payload.token).toBe("tok-1");
+  });
+
   it("resync HTTP 401 during hello triggers auth_required", async () => {
     const recorder = createSocketRecorder();
     const fetch = createFakeFetch((req) => {

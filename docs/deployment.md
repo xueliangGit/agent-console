@@ -143,7 +143,7 @@ CLAUDE_BIN=$PWD/host-agent/scripts/mock-claude-cli.mjs \
 pnpm host
 ```
 
-本机访问 `http://127.0.0.1:8787/`，移动端 PWA 选择「本机」模式填写 `http://127.0.0.1:8787`。本地网关会校验本地 token：未设置 `AGENT_CONSOLE_LOCAL_TOKEN` 时每次进程启动随机生成（重启后变化），并写入 `<dataDir>/local-token`（mode `0600`）；固定 token 可设置 `AGENT_CONSOLE_LOCAL_TOKEN`。页面 HTML 会注入 `<meta name="agent-console-local-token" content="...">`（属性值已转义），客户端从 meta 读取后通过 `Authorization: Bearer`、`x-agent-console-token` 或 WebSocket `?token=` 携带；`/api/health` 与静态资源本身无需 token。所有请求（含 `/api/health`）都会校验 Host 头与 Origin：Host 头仅信任 `localhost`、`127.0.0.1`、`::1`、绑定地址（忽略 `0.0.0.0`/`::`）与 `AGENT_CONSOLE_ALLOWED_ORIGINS` 中的主机名；Origin 允许同源或配置的 allowed origins。移动端页面已自动读取 meta 中的 token，debug-web 亦同。Host 网关只应绑定 `127.0.0.1`；如需手机在可信内网或 HTTPS 反向代理后访问，必须把外部域名/来源加入 `AGENT_CONSOLE_ALLOWED_ORIGINS`（否则 Host/Origin 校验返回 403），并限制来源，**不要把 8787 暴露到公网**；重启后随机 token 变化，需要刷新页面/重新读取 `local-token` 或固定 `AGENT_CONSOLE_LOCAL_TOKEN`。
+本机访问 `http://127.0.0.1:8787/`，移动端 PWA 选择「本机」模式填写 `http://127.0.0.1:8787`。本地网关会校验本地 token：启动时使用 `AGENT_CONSOLE_LOCAL_TOKEN`，未设置时每次进程启动随机生成（重启后变化）；无论固定还是随机，启动时都会把当前 token 写入 `<dataDir>/local-token`（mode `0600`），固定值不自动轮换，随机值每次重启变化。页面 HTML 会注入同值的 `<meta name="agent-console-local-token" content="...">`（属性值已转义），客户端从 meta 读取后通过 `Authorization: Bearer`、`x-agent-console-token` 或 WebSocket `?token=` 携带；`/api/health` 与静态资源本身无需 token。所有请求（含 `/api/health`）都会校验 Host 头与 Origin：Host 头仅信任 `localhost`、`127.0.0.1`、`::1`、绑定地址（忽略 `0.0.0.0`/`::`）与 `AGENT_CONSOLE_ALLOWED_ORIGINS` 中的主机名；Origin 允许同源或配置的 allowed origins。移动端页面已自动读取 meta 中的 token，debug-web 亦同。Host 网关只应绑定 `127.0.0.1`；如需手机在可信内网或 HTTPS 反向代理后访问，必须把外部域名/来源加入 `AGENT_CONSOLE_ALLOWED_ORIGINS`（否则 Host/Origin 校验返回 403），并限制来源，**不要把 8787 暴露到公网**；重启后随机 token 变化，需要刷新页面/重新读取 `local-token` 或固定 `AGENT_CONSOLE_LOCAL_TOKEN`。
 
 ## 3. 域名与 TLS
 
@@ -207,7 +207,7 @@ pnpm host
 | `AGENT_CONSOLE_DATA_DIR` | `<repo>/.host-data` | 数据目录：SQLite、`pairing.json`、`cloud-credentials.json`、`local-token`（mode 0600）、锁文件 |
 | `AGENT_CONSOLE_DB` | `<dataDir>/host.sqlite` | Host SQLite 文件路径（覆盖默认值） |
 | `AGENT_CONSOLE_HOST` / `AGENT_CONSOLE_PORT` | `127.0.0.1` / `8787` | 本地网关监听地址/端口；保持仅回环 |
-| `AGENT_CONSOLE_LOCAL_TOKEN` | 未设置时每次启动随机生成 | 本地网关鉴权 token；随机生成时写入 `<dataDir>/local-token`（mode 0600），每次重启变化，固定值需显式设置该变量。页面 HTML 会注入同名 meta（属性已转义），客户端通过 Bearer/`x-agent-console-token`/WS `?token=` 携带；`/api/health`、静态资源与 SDK 产物无需 token |
+| `AGENT_CONSOLE_LOCAL_TOKEN` | 未设置时每次启动随机生成 | 本地网关鉴权 token；无论固定或随机，启动时都会把当前 token 写入 `<dataDir>/local-token`（mode 0600）；固定值不自动轮换，随机值每次重启变化。页面 HTML 会注入同值 meta（属性已转义），客户端通过 Bearer/`x-agent-console-token`/WS `?token=` 携带；`/api/health`、静态资源与 SDK 产物无需 token |
 | `AGENT_CONSOLE_ALLOWED_ORIGINS` | 未设置 | 逗号分隔的允许 Origin 列表（如 `http://192.168.1.10:8787,https://host.example.com`），其主机名用于本地网关 Host 头校验，完整 Origin 用于 Origin 校验与 CORS；经 HTTPS 反向代理访问本地网关时必须配置，否则 403 |
 | `AGENT_CONSOLE_STATIC_DIR` | `<repo>/skins/debug-web/public` | 本地静态目录；使用移动端 PWA 时设为 `<repo>/skins/mobile-web/public` |
 | `AGENT_CONSOLE_SDK_BUNDLE` | `<repo>/packages/core-sdk/dist/browser/core-sdk.js` | 本地网关 `/sdk/core-sdk.js` 产物路径 |
@@ -385,7 +385,7 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
 ### 6.4 云端断开开关与安全边界
 
 - **PWA 端断开开关**：顶部连接状态胶囊 → 连接详情弹窗 → 「解除配对并退出」（本机模式为「断开连接」）。会断开 WebSocket、清除 IndexedDB 中加密保存的云端令牌并将模式重置为未配对；离线缓存仍保留在 IndexedDB（可在浏览器站点数据中清除）。该按钮只在本地清除凭据，不会调用服务端撤销，如需让服务端令牌立刻失效，可在持有令牌时调用 `POST /api/auth/revoke`（Bearer），否则令牌最多 2 小时后自然过期。
-- **Host 端停止出站**：停止服务（`systemctl --user stop agent-console-host` / `launchctl bootout ...` / 停止 WSL 内服务），或删除 `<dataDir>/cloud-credentials.json` 后重启以重新注册。若怀疑泄露，轮换 `GATEWAY_ENROLL_SECRET` 并重启网关+重新注册 Host；也可通过管理员接口吊销主机：先设置 `GATEWAY_ADMIN_TOKEN`，再调用 `POST /api/hosts/:hostId/revoke` 并带上 `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`（未配置时返回 403 `invalid_command`，缺少/错误凭证返回 401 `auth_expired`，主机不存在返回 404）。管理员接口运行时立即生效，无需重启网关：持久化 `hosts.revoked_at`、关闭该 Host 连接并发送 `host_revoked`（WS close 4003）、通知宿主端停止重试并进入 `auth_error`；向持有该主机的客户端连接发送 `host_revoked`（错误 details 含 hostId），若令牌仅剩被吊销主机则立即关闭该连接（4003），`/api/me`、`/api/hosts`、bootstrap/resync 与命令路由过滤已吊销主机，新配对返回 403 `host_revoked`。若绕过 API 直接在数据库更新 `hosts.revoked_at`，需重启网关后才会重新注入/生效。
+- **Host 端停止出站**：停止服务（`systemctl --user stop agent-console-host` / `launchctl bootout ...` / 停止 WSL 内服务），或删除 `<dataDir>/cloud-credentials.json` 后重启以重新注册。若怀疑泄露，轮换 `GATEWAY_ENROLL_SECRET` 并重启网关+重新注册 Host；也可通过管理员接口吊销主机：先设置 `GATEWAY_ADMIN_TOKEN`，再调用 `POST /api/hosts/:hostId/revoke` 并带上 `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`（未配置时返回 403 `invalid_command`，缺少/错误凭证返回 401 `auth_expired`，主机不存在返回 404）。管理员接口运行时立即生效，无需重启网关：持久化 `hosts.revoked_at`、关闭该 Host 连接并发送 `host_revoked`（WS close 4003 reason `host revoked`）、通知宿主端停止重试并进入 `auth_error`；向持有该主机的客户端连接发送 `host_revoked`（错误 details 含 hostId），若令牌仅剩被吊销主机则立即关闭该连接（4003），并通过 relay 广播 `host_revoked` 使其他网关实例同样通知其本地客户端；`/api/me`、`/api/hosts`、bootstrap/resync 与命令路由过滤已吊销主机，新配对返回 403 `host_revoked`。若绕过 API 直接在数据库更新 `hosts.revoked_at`，也无需重启即可收敛：各网关在 Host 消息与心跳 tick 中检查 `revokedAt`，最迟一个心跳周期内断开该 Host 并广播/通知客户端；若主机已离线，则客户端在后续 API、命令或重连时按持久化状态过滤收敛。
 - **仅出站**：Host 不开放任何公网入站端口；手机也只主动发起 HTTPS/WSS 出站连接。云端与 Host 之间由 Host 主动连接建立通道，网关不需要回连 Host。
 - **密钥存储**：Host 端 `cloud-credentials.json`、`pairing.json` 权限 `0600`；PWA 端令牌通过 WebCrypto AES-GCM 256 加密后存入 IndexedDB，密钥为不可导出的 `CryptoKey`，`localStorage` 仅保存非敏感设置（模式、URL、设备名、clientId），不落明文 token。
 - **自动锁定**：PWA 进入后台 ≥ 5 分钟返回时自动锁定并清除云端凭据（需重新配对）；< 5 分钟返回会自动 reconnect/resync。该逻辑在支持 Page Visibility 的移动浏览器中生效。
@@ -401,7 +401,7 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
    - iOS Safari：分享按钮 →「添加到主屏幕」。
    - 安装要求 HTTPS 安全上下文与 Service Worker 正常注册；`manifest.webmanifest` 已声明 standalone、竖屏与 192/512 图标。
 4. 离线与更新：Service Worker 预缓存应用外壳（`/`、`/index.html`、`/styles.css`、`/app.js`、`/ui-logic.js`、`/credential-store.js`、manifest、图标）；不缓存 `/api/`、`/ws`、`/healthz`；`/sdk/core-sdk.js` 采用网络优先并回退缓存；导航请求网络优先回退 `index.html`。若更新后页面仍显示旧版，刷新或清除站点数据/重装 PWA。
-5. 本地模式注意：Host 默认静态目录是 debug-web，启用移动端页面需 `AGENT_CONSOLE_STATIC_DIR=<repo>/skins/mobile-web/public` 并先 `pnpm build`（生成 `/sdk/core-sdk.js`）。本地网关会校验本地 token（`AGENT_CONSOLE_LOCAL_TOKEN` 固定，或每次启动随机生成并写入 `<dataDir>/local-token` mode 0600，重启后变化）：HTML 页面注入 `<meta name="agent-console-local-token">`，`/api/probes`、`/api/bootstrap`、`/api/resync` 与 `/ws` 需 Bearer / `x-agent-console-token` / `?token=`，`/api/health` 与静态资源无需 token；同时校验 Host 头（仅 localhost/回环/绑定地址/`AGENT_CONSOLE_ALLOWED_ORIGINS` 主机名）与 Origin（同源或 allowed origins）。若通过 HTTPS 反向代理访问，必须把代理域名加入 `AGENT_CONSOLE_ALLOWED_ORIGINS`，否则请求 403；HTTP 非安全上下文下 PWA 不会注册 SW 且凭据仅内存保存；仅限本机/可信内网调试，勿暴露 8787 公网。
+5. 本地模式注意：Host 默认静态目录是 debug-web，启用移动端页面需 `AGENT_CONSOLE_STATIC_DIR=<repo>/skins/mobile-web/public` 并先 `pnpm build`（生成 `/sdk/core-sdk.js`）。本地网关会校验本地 token（启动时使用 `AGENT_CONSOLE_LOCAL_TOKEN`，未设置则每次启动随机生成；无论固定或随机都会把当前 token 写入 `<dataDir>/local-token` mode 0600，固定值不自动轮换，随机值重启后变化）：HTML 页面注入同值 `<meta name="agent-console-local-token">`，`/api/probes`、`/api/bootstrap`、`/api/resync` 与 `/ws` 需 Bearer / `x-agent-console-token` / `?token=`，`/api/health` 与静态资源无需 token；同时校验 Host 头（仅 localhost/回环/绑定地址/`AGENT_CONSOLE_ALLOWED_ORIGINS` 主机名）与 Origin（同源或 allowed origins）。若通过 HTTPS 反向代理访问，必须把代理域名加入 `AGENT_CONSOLE_ALLOWED_ORIGINS`，否则请求 403；HTTP 非安全上下文下 PWA 不会注册 SW 且凭据仅内存保存；仅限本机/可信内网调试，勿暴露 8787 公网。
 6. 功能与安全边界：PWA 只展示网关返回的状态与能力，不包含任何 Agent CLI 登录流程；高危审批保护见 6.4；自动锁 5 分钟；断网时显示离线提示与手动重试按钮，不会在后台偷偷发送命令。
 
 ## 8. 扩容到 2–3 台 4C8G 网关
@@ -426,7 +426,7 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
 2. 在三台机器构建/拉取同一镜像，写入各自 env（除本机标识外相同）。
 3. 逐台启动网关并用内网 `curl http://<ip>:8788/healthz` 检查，再接上 LB。
 4. 用 `curl -fsS https://console.example.com/healthz` 验证，多请求几次确认实例池健康；手机重新配对/连接后，Host 可连任意实例。
-5. 注意：当前版本未内置 Prometheus 指标与连接级粘性要求，若网络不稳定建议 LB 开启基于客户端 IP 的会话保持（sticky）以降低 WS 重连；跨实例 relay 依赖共享 Redis 的 pub/sub。升级/排障时逐台摘除并重启，保持至少一台在线。
+5. 注意：当前版本未内置 Prometheus 指标与连接级粘性要求，若网络不稳定建议 LB 开启基于客户端 IP 的会话保持（sticky）以降低 WS 重连；跨实例 relay（命令/事件/快照/主机状态/`host_revoked`）依赖共享 Redis 的 pub/sub。升级/排障时逐台摘除并重启，保持至少一台在线。
 
 ## 9. 备份、日志与监控
 

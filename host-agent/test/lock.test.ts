@@ -1,7 +1,28 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { cleanupDir, tempDir } from "./helpers.js";
+
+const fsHooks = vi.hoisted(() => ({
+  onLink: null as ((existingPath: string, newPath: string) => void) | null,
+  onRename: null as ((oldPath: string, newPath: string) => void) | null,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    linkSync: (existingPath: string, newPath: string) => {
+      fsHooks.onLink?.(existingPath, newPath);
+      return actual.linkSync(existingPath, newPath);
+    },
+    renameSync: (oldPath: string, newPath: string) => {
+      fsHooks.onRename?.(oldPath, newPath);
+      return actual.renameSync(oldPath, newPath);
+    },
+  };
+});
+
 import { acquireSingleInstanceLock } from "../src/main.js";
 
 const dirs: string[] = [];
@@ -13,6 +34,8 @@ function makeDir(): string {
 }
 
 afterEach(() => {
+  fsHooks.onLink = null;
+  fsHooks.onRename = null;
   while (dirs.length) cleanupDir(dirs.pop()!);
 });
 
@@ -61,5 +84,38 @@ describe("single instance lock", () => {
     );
     release();
     expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it("restores a concurrent live lock when claim rename raced", () => {
+    const dir = makeDir();
+    const lockPath = path.join(dir, "host.lock.json");
+    const dead = 2 ** 22 - 1;
+    const live = JSON.stringify({ pid: process.ppid, startedAt: 2, hostId: "h_concurrent" }, null, 2);
+    writeFileSync(lockPath, JSON.stringify({ pid: dead, startedAt: 1, hostId: "h_stale" }, null, 2));
+    fsHooks.onRename = (oldPath) => {
+      if (oldPath === lockPath) writeFileSync(lockPath, live);
+    };
+    expect(() => acquireSingleInstanceLock(dir, "h_test")).toThrow(/宿主已有实例在运行/);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(JSON.parse(readFileSync(lockPath, "utf8")).hostId).toBe("h_concurrent");
+    expect(readdirSync(dir).filter((name) => name.includes(".stale."))).toEqual([]);
+  });
+
+  it("keeps the claimed lock copy when link recovery fails", () => {
+    const dir = makeDir();
+    const lockPath = path.join(dir, "host.lock.json");
+    const dead = 2 ** 22 - 1;
+    const live = JSON.stringify({ pid: process.ppid, startedAt: 2, hostId: "h_concurrent" }, null, 2);
+    writeFileSync(lockPath, JSON.stringify({ pid: dead, startedAt: 1, hostId: "h_stale" }, null, 2));
+    fsHooks.onRename = (oldPath) => {
+      if (oldPath === lockPath) writeFileSync(lockPath, live);
+    };
+    fsHooks.onLink = () => {
+      throw Object.assign(new Error("link denied"), { code: "EACCES" });
+    };
+    expect(() => acquireSingleInstanceLock(dir, "h_test")).toThrow(/已保留副本/);
+    const claims = readdirSync(dir).filter((name) => name.startsWith("host.lock.json.stale."));
+    expect(claims).toHaveLength(1);
+    expect(JSON.parse(readFileSync(path.join(dir, claims[0]), "utf8")).hostId).toBe("h_concurrent");
   });
 });

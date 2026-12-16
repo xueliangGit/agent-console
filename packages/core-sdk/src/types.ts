@@ -233,6 +233,7 @@ export interface SendMessageInput {
   text: string;
   attachments?: unknown[];
   clientMessageId?: string;
+  retry?: boolean;
 }
 
 export interface NewSessionInput {
@@ -241,6 +242,7 @@ export interface NewSessionInput {
   projectPath: string;
   title?: string;
   initialPrompt?: string;
+  retry?: boolean;
 }
 
 export class CoreActionError extends Error {

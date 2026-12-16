@@ -551,15 +551,17 @@ describe("CommandRunner + approvals", () => {
     const rules = core.store.listAllowRules();
     expect(rules).toHaveLength(1);
     expect(rules[0]).toMatchObject({
+      sessionId: "s1",
       tool: "Bash",
       commandPattern: "echo safe",
       sourceApprovalId: "a_scope_inject",
     });
     expect(core.approvals.matchesRule(rules[0], "s1", "Bash", "rm -rf /tmp/x", now)).toBe(false);
     expect(core.approvals.matchesRule(rules[0], "s1", "Bash", "echo safe", now)).toBe(true);
+    expect(core.approvals.matchesRule(rules[0], "s2", "Bash", "echo safe", now)).toBe(false);
   });
 
-  it("treats raw always_allow commands literally and keeps regex scopes working", () => {
+  it("treats all allow rules literally and rejects legacy regex patterns", () => {
     const { core } = setup();
     const now = Date.now();
     const rawRule = {
@@ -591,8 +593,9 @@ describe("CommandRunner + approvals", () => {
       commandPattern: "echo .*",
       sourceApprovalId: "a_scope",
     };
-    expect(core.approvals.matchesRule(regexRule, "s1", "Bash", "echo hello", now)).toBe(true);
-    expect(core.approvals.matchesRule(regexRule, "s1", "Bash", "printf hello", now)).toBe(false);
+    expect(core.approvals.matchesRule(regexRule, "s1", "Bash", "echo hello", now)).toBe(false);
+    expect(core.approvals.matchesRule(regexRule, "s1", "Bash", "echo something", now)).toBe(false);
+    expect(core.approvals.matchesRule(rawRule, "s1", "Bash", "printf hello", now)).toBe(false);
   });
 
   it("classifies separated rm recursive/force flags as high risk", () => {
