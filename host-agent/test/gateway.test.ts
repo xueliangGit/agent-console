@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -30,7 +31,13 @@ const debugWebDir = fileURLToPath(new URL("../../skins/debug-web/public", import
 
 async function startGateway(
   heartbeatIntervalMs = 5000,
-  opts?: { staticDir?: string; sdkBundlePath?: string },
+  opts?: {
+    staticDir?: string;
+    sdkBundlePath?: string;
+    localToken?: string;
+    host?: string;
+    allowedOrigins?: string[];
+  },
 ) {
   const adapter = new FakeAdapter();
   const registry = new AdapterRegistry();
@@ -40,9 +47,12 @@ async function startGateway(
   cores.push(core);
   const gateway = new LocalGateway({
     core,
+    host: opts?.host,
     port: 0,
     staticDir: opts?.staticDir ?? debugWebDir,
     sdkBundlePath: opts?.sdkBundlePath,
+    localToken: opts?.localToken,
+    allowedOrigins: opts?.allowedOrigins,
     heartbeatIntervalMs,
     heartbeatJitterMs: 0,
   });
@@ -82,6 +92,33 @@ function expectRejected(url: string, options?: ConstructorParameters<typeof WebS
 
 function connectAuthed(info: { wsUrl: string; token: string }, options?: ConstructorParameters<typeof WebSocket>[2]) {
   return connect(`${info.wsUrl}?token=${encodeURIComponent(info.token)}`, options);
+}
+
+function rawGet(
+  url: string,
+  headers: Record<string, string>,
+): Promise<{ status: number; body: string }> {
+  const target = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: `${target.pathname}${target.search}`,
+        method: "GET",
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () =>
+          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
 }
 
 function nextMessage(ws: WebSocket, predicate?: (m: ProtocolMessage) => boolean, timeoutMs = 3000): Promise<ProtocolMessage> {
@@ -339,6 +376,39 @@ describe("LocalGateway", () => {
       `${info.wsUrl}?token=${encodeURIComponent(info.token)}`,
       { origin: "http://evil.example" },
     );
+  });
+
+  it("rejects untrusted Host headers and accepts bound/loopback/allowed hosts", async () => {
+    const { info } = await startGateway(5000, {
+      host: "127.0.0.1",
+      allowedOrigins: ["https://console.example.com"],
+    });
+    const evilHost = await rawGet(`${info.url}/api/health`, { host: "203.0.113.7" });
+    expect(evilHost.status).toBe(403);
+    expect(evilHost.body).toContain("forbidden host");
+
+    const localhostHost = await rawGet(`${info.url}/api/health`, { host: `localhost:${info.port}` });
+    expect(localhostHost.status).toBe(200);
+
+    const allowedHost = await rawGet(`${info.url}/api/health`, {
+      host: "console.example.com",
+    });
+    expect(allowedHost.status).toBe(200);
+
+    await expectRejected(`${info.wsUrl}?token=${encodeURIComponent(info.token)}`, {
+      headers: { Host: "203.0.113.7" },
+    });
+  });
+
+  it("escapes special characters in the injected local token meta tag", async () => {
+    const token = `tok" onload="x&<script>alert(1)</script>'`;
+    const { info } = await startGateway(5000, { localToken: token });
+    const html = await fetch(`${info.url}/`).then((r) => r.text());
+    expect(html).toContain(
+      'name="agent-console-local-token" content="tok&quot; onload=&quot;x&amp;&lt;script&gt;alert(1)&lt;/script&gt;&#39;"',
+    );
+    expect(html).not.toContain(token);
+    expect(html).not.toContain("<script>alert");
   });
 
   it("sends heartbeat pings and closes silent clients", async () => {

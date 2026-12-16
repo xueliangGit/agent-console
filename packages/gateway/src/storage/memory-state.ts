@@ -1,5 +1,11 @@
-import type { Approval, Event, Host, Session } from "@agent-console/protocol";
-import type { ClientTokenInfo, GatewayStateStore, RelayHandler, SessionRingResult } from "./state.js";
+import type { AllowRule, Approval, Event, Host, Session } from "@agent-console/protocol";
+import type {
+  AppendEventResult,
+  ClientTokenInfo,
+  GatewayStateStore,
+  RelayHandler,
+  SessionRingResult,
+} from "./state.js";
 
 interface Expiring<T> {
   value: T;
@@ -13,6 +19,7 @@ export class MemoryStateStore implements GatewayStateStore {
   private online = new Map<string, number>();
   private sessionSnapshots = new Map<string, Expiring<Session>>();
   private hostApprovals = new Map<string, Approval[]>();
+  private hostAllowRules = new Map<string, AllowRule[]>();
   private rings = new Map<string, { events: Event[]; expiresAt: number }>();
   private lastSeq = new Map<string, number>();
   private pairing = new Map<string, Expiring<string>>();
@@ -78,10 +85,18 @@ export class MemoryStateStore implements GatewayStateStore {
     return this.hostApprovals.get(hostId) ?? [];
   }
 
-  async appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<boolean> {
+  async setHostAllowRules(hostId: string, allowRules: AllowRule[]): Promise<void> {
+    this.hostAllowRules.set(hostId, allowRules);
+  }
+
+  async getHostAllowRules(hostId: string): Promise<AllowRule[]> {
+    return this.hostAllowRules.get(hostId) ?? [];
+  }
+
+  async appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<AppendEventResult> {
     const currentLast = this.lastSeq.get(sessionId) ?? 0;
-    if (event.seq <= currentLast) return false;
-    if (currentLast > 0 && event.seq !== currentLast + 1) return false;
+    if (event.seq <= currentLast) return "duplicate";
+    if (event.seq !== currentLast + 1) return "gap";
     this.lastSeq.set(sessionId, event.seq);
     const now = Date.now();
     let ring = this.rings.get(sessionId);
@@ -92,7 +107,7 @@ export class MemoryStateStore implements GatewayStateStore {
     if (ring.events.length > maxEvents) ring.events.splice(0, ring.events.length - maxEvents);
     ring.expiresAt = now + ttlMs;
     this.rings.set(sessionId, ring);
-    return true;
+    return "appended";
   }
 
   async getEventsAfter(sessionId: string, afterSeq: number): Promise<SessionRingResult> {

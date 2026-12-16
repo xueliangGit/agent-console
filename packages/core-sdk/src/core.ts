@@ -1,4 +1,5 @@
 import type {
+  AllowRule,
   Approval,
   Command,
   CommandAck,
@@ -134,6 +135,18 @@ function isApprovalLike(raw: unknown): raw is CoreApproval {
   );
 }
 
+function isAllowRuleLike(raw: unknown): raw is AllowRule {
+  if (!raw || typeof raw !== "object") return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    typeof r.ruleId === "string" &&
+    r.ruleId.length > 0 &&
+    typeof r.tool === "string" &&
+    typeof r.commandPattern === "string" &&
+    typeof r.createdAt === "number"
+  );
+}
+
 function isSessionLike(raw: unknown): raw is Session {
   if (!raw || typeof raw !== "object") return false;
   const s = raw as Record<string, unknown>;
@@ -259,6 +272,7 @@ export class Core {
       approvals: {},
       allowRules: [],
       lastSeq: {},
+      serverLastSeq: {},
       pending: {},
       me,
       push: "none",
@@ -291,6 +305,7 @@ export class Core {
       approvals: { ...this.state.approvals },
       allowRules: [...this.state.allowRules],
       lastSeq: { ...this.state.lastSeq },
+      serverLastSeq: { ...this.state.serverLastSeq },
       pending: { ...this.state.pending },
       me: { ...this.state.me, hostIds: [...this.state.me.hostIds] },
     };
@@ -349,6 +364,7 @@ export class Core {
       approvals,
       allowRules: [...this.state.allowRules],
       lastSeq: { ...this.state.lastSeq },
+      serverLastSeq: { ...this.state.serverLastSeq },
       me: { ...this.state.me },
       push: this.state.push,
     };
@@ -389,6 +405,7 @@ export class Core {
       draft.approvals = clone(cached!.approvals ?? {});
       draft.allowRules = clone(cached!.allowRules ?? []);
       draft.lastSeq = clone(cached!.lastSeq ?? {});
+      draft.serverLastSeq = clone(cached!.serverLastSeq ?? {});
       draft.push = cached!.push === "webpush" ? "webpush" : "none";
       draft.me = {
         ...draft.me,
@@ -982,12 +999,23 @@ export class Core {
         if (existing.optimistic && !nextApprovals[id]) nextApprovals[id] = existing;
       }
       draft.approvals = nextApprovals;
+      if (Array.isArray(raw.allowRules)) {
+        this.replaceAllowRules(draft, raw.allowRules);
+      }
       if (typeof raw.serverTs === "number") draft.serverTs = raw.serverTs;
       if (raw.lastSeq && typeof raw.lastSeq === "object") {
         for (const [sid, seq] of Object.entries(raw.lastSeq)) {
           if (typeof seq === "number" && Number.isFinite(seq) && seq >= 0) {
-            draft.lastSeq[sid] = Math.max(draft.lastSeq[sid] ?? 0, seq);
+            draft.serverLastSeq[sid] = Math.max(draft.serverLastSeq[sid] ?? 0, seq);
           }
+        }
+      }
+      for (const session of Object.values(newSessions)) {
+        if (typeof session.lastSeq === "number" && Number.isFinite(session.lastSeq)) {
+          draft.serverLastSeq[session.sessionId] = Math.max(
+            draft.serverLastSeq[session.sessionId] ?? 0,
+            session.lastSeq,
+          );
         }
       }
       if (raw.push === "webpush" || raw.push === "none") draft.push = raw.push;
@@ -1017,6 +1045,10 @@ export class Core {
             : {}),
         };
         sessions.push(merged);
+        draft.serverLastSeq[merged.sessionId] = Math.max(
+          draft.serverLastSeq[merged.sessionId] ?? 0,
+          merged.lastSeq ?? 0,
+        );
         draft.sessions[merged.sessionId] = merged;
       }
       draft.hosts[hostId] = {
@@ -1034,7 +1066,26 @@ export class Core {
         if (!isApprovalLike(inc)) continue;
         this.mergeApprovalInto(draft, inc, true);
       }
+      if (Array.isArray(payload.allowRules)) {
+        this.mergeAllowRules(draft, payload.allowRules);
+      }
     });
+  }
+
+  private replaceAllowRules(draft: CoreState, incoming: unknown[]): void {
+    draft.allowRules = incoming
+      .filter(isAllowRuleLike)
+      .map((r) => ({ ...r }))
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  private mergeAllowRules(draft: CoreState, incoming: unknown[]): void {
+    const byId = new Map<string, AllowRule>();
+    for (const r of draft.allowRules) byId.set(r.ruleId, r);
+    for (const raw of incoming) {
+      if (isAllowRuleLike(raw)) byId.set(raw.ruleId, { ...raw });
+    }
+    draft.allowRules = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
   }
 
   private chooseApproval(
@@ -1160,6 +1211,7 @@ export class Core {
     const effectiveTs = typeof ev.receivedAt === "number" ? ev.receivedAt : ev.ts;
     this.mutate((draft) => {
       draft.lastSeq[sid] = ev.seq;
+      draft.serverLastSeq[sid] = Math.max(draft.serverLastSeq[sid] ?? 0, ev.seq);
       const data = cloneData(draft.sessionData[sid]);
       draft.sessionData[sid] = data;
       const existingSession = draft.sessions[sid];
@@ -1568,6 +1620,7 @@ export class Core {
           lastSeq: serverSeq,
           ...(gap ? { gapAfterSnapshot: true } : {}),
         };
+        draft.serverLastSeq[sid] = Math.max(draft.serverLastSeq[sid] ?? 0, serverSeq);
         draft.lastSeq[sid] = serverSeq;
         this.outOfOrder.delete(sid);
         this.upsertSessionInDraft(draft, merged);
@@ -1582,6 +1635,7 @@ export class Core {
             const current = draft.sessions[sid];
             this.upsertSessionInDraft(draft, { ...current, lastSeq: rawSeq, gapAfterSnapshot: true });
           }
+          draft.serverLastSeq[sid] = Math.max(draft.serverLastSeq[sid] ?? 0, rawSeq);
           draft.lastSeq[sid] = rawSeq;
           this.outOfOrder.delete(sid);
         }
@@ -1589,6 +1643,9 @@ export class Core {
       for (const inc of Array.isArray(resp.approvals) ? resp.approvals : []) {
         if (!isApprovalLike(inc)) continue;
         this.mergeApprovalInto(draft, inc, true);
+      }
+      if (Array.isArray(resp.allowRules)) {
+        this.replaceAllowRules(draft, resp.allowRules);
       }
       if (typeof resp.serverTs === "number") draft.serverTs = resp.serverTs;
       draft.cached = false;
@@ -1696,6 +1753,16 @@ export class Core {
           }
           this.drainBufferedEvents();
           this.mutate((draft) => {
+            if (resp.lastSeq && typeof resp.lastSeq === "object") {
+              for (const [sid, rawSeq] of Object.entries(resp.lastSeq)) {
+                if (typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq >= 0) {
+                  draft.serverLastSeq[sid] = Math.max(draft.serverLastSeq[sid] ?? 0, rawSeq);
+                }
+              }
+            }
+            if (Array.isArray(resp.allowRules)) {
+              this.replaceAllowRules(draft, resp.allowRules);
+            }
             draft.cached = false;
           });
           if (gap || this.hasBufferedGap()) {
@@ -1760,11 +1827,13 @@ export class Core {
     sessionId: string | null,
     args: Record<string, unknown>,
     setupOptimistic?: (entry: InternalPendingCommand, draft: CoreState) => void,
+    opts: { retry?: boolean } = {},
   ): Promise<CommandAck> {
     this.ensureOnlineForAction();
+    if (this.retryFingerprints.size > 0) this.pruneExpiredRetryFingerprints();
     const createdAt = this.now();
     const fingerprint = commandFingerprint(action, hostId, sessionId, args);
-    const retry = this.lookupRetryFingerprint(fingerprint);
+    const retry = opts.retry ? this.lookupRetryFingerprint(fingerprint) : undefined;
     const idempotencyKey = retry?.idempotencyKey ?? newId();
     const cmdId = newId();
     const envelopeId = newId();
@@ -1873,20 +1942,30 @@ export class Core {
   private handleCommandTimeout(idempotencyKey: string): void {
     const entry = this.pending.get(idempotencyKey);
     if (!entry) return;
-    const fingerprint = commandFingerprint(entry.action, entry.hostId, entry.sessionId, entry.args);
-    this.retryFingerprints.set(fingerprint, {
-      idempotencyKey: entry.idempotencyKey,
-      ...(typeof entry.args.clientMessageId === "string"
-        ? { clientMessageId: entry.args.clientMessageId }
-        : {}),
-      expiresAt: this.now() + COMMAND_RETRY_TTL_MS,
-    });
+    this.pruneExpiredRetryFingerprints();
+    if (entry.action === "send_message" || entry.action === "new_session") {
+      const fingerprint = commandFingerprint(entry.action, entry.hostId, entry.sessionId, entry.args);
+      this.retryFingerprints.set(fingerprint, {
+        idempotencyKey: entry.idempotencyKey,
+        ...(typeof entry.args.clientMessageId === "string"
+          ? { clientMessageId: entry.args.clientMessageId }
+          : {}),
+        expiresAt: this.now() + COMMAND_RETRY_TTL_MS,
+      });
+    }
     this.settleCommandFailure(entry, {
       code: "timeout",
       message: "命令确认超时",
       details: { action: entry.action },
       at: this.now(),
     });
+  }
+
+  private pruneExpiredRetryFingerprints(): void {
+    const now = this.now();
+    for (const [fingerprint, record] of this.retryFingerprints) {
+      if (record.expiresAt <= now) this.retryFingerprints.delete(fingerprint);
+    }
   }
 
   private lookupRetryFingerprint(fingerprint: string): RetryFingerprint | undefined {
@@ -2084,6 +2163,7 @@ export class Core {
     text: string;
     attachments?: unknown[];
     clientMessageId?: string;
+    retry?: boolean;
   }): Promise<CommandAck> {
     this.ensureOnlineForAction();
     if (!input || typeof input.sessionId !== "string" || !input.sessionId) {
@@ -2098,37 +2178,46 @@ export class Core {
     if (!hostId) throw new CoreActionError("invalid_command", "无法确定目标主机");
     const probeArgs: Record<string, unknown> = { text };
     if (input.attachments) probeArgs.attachments = input.attachments;
-    const retry = this.lookupRetryFingerprint(
-      commandFingerprint("send_message", hostId, input.sessionId, probeArgs),
-    );
+    const retry = input.retry
+      ? this.lookupRetryFingerprint(
+          commandFingerprint("send_message", hostId, input.sessionId, probeArgs),
+        )
+      : undefined;
     const clientMessageId = retry?.clientMessageId ?? input.clientMessageId ?? newId();
     const args: Record<string, unknown> = { text, clientMessageId };
     if (input.attachments) args.attachments = input.attachments;
-    return this.createPending("send_message", hostId, input.sessionId, args, (entry, draft) => {
-      const key = `local:${entry.idempotencyKey}`;
-      entry.optimisticMessageKey = key;
-      const data = cloneData(draft.sessionData[input.sessionId]);
-      const record: MessageRecord = {
-        key,
-        messageId: `local_${clientMessageId}`,
-        role: "user",
-        content: text,
-        final: true,
-        interrupted: false,
-        firstSeq: 0,
-        lastSeq: 0,
-        updatedAt: this.now(),
-        optimistic: true,
-        status: "sending",
-        clientMessageId,
-        ordinal: this.nextOrdinal++,
-      };
-      data.messages.push(record);
-      draft.sessionData[input.sessionId] = {
-        ...data,
-        messages: sortMessages(data.messages),
-      };
-    });
+    return this.createPending(
+      "send_message",
+      hostId,
+      input.sessionId,
+      args,
+      (entry, draft) => {
+        const key = `local:${entry.idempotencyKey}`;
+        entry.optimisticMessageKey = key;
+        const data = cloneData(draft.sessionData[input.sessionId]);
+        const record: MessageRecord = {
+          key,
+          messageId: `local_${clientMessageId}`,
+          role: "user",
+          content: text,
+          final: true,
+          interrupted: false,
+          firstSeq: 0,
+          lastSeq: 0,
+          updatedAt: this.now(),
+          optimistic: true,
+          status: "sending",
+          clientMessageId,
+          ordinal: this.nextOrdinal++,
+        };
+        data.messages.push(record);
+        draft.sessionData[input.sessionId] = {
+          ...data,
+          messages: sortMessages(data.messages),
+        };
+      },
+      { retry: input.retry },
+    );
   }
 
   private decideApproval(
@@ -2255,6 +2344,7 @@ export class Core {
     projectPath: string;
     title?: string;
     initialPrompt?: string;
+    retry?: boolean;
   }): Promise<CommandAck> {
     this.ensureOnlineForAction();
     const agent = typeof input?.agent === "string" ? input.agent.trim() : "";
@@ -2266,7 +2356,7 @@ export class Core {
     const args: Record<string, unknown> = { agent, projectPath };
     if (input.title) args.title = input.title;
     if (input.initialPrompt) args.initialPrompt = input.initialPrompt;
-    return this.createPending("new_session", hostId, null, args);
+    return this.createPending("new_session", hostId, null, args, undefined, { retry: input.retry });
   }
 
   async revokeAllow(ruleId: string, sessionId?: string): Promise<CommandAck> {

@@ -446,7 +446,117 @@ describe("CommandRunner + approvals", () => {
     expect(disposed).toBe(1);
     expect(core.runner.getHandle(sessionId)).toBeUndefined();
     expect(core.store.getSession(sessionId)?.status).toBe("failed");
+    const events = core.store.getEvents(sessionId, 0).events;
+    expect(events.some((e) => e.type === "message.final")).toBe(false);
+    expect(events.some((e) => e.type === "message.rejected")).toBe(false);
     db.close();
+  });
+
+  it("does not record a user message when send_message delivery fails", async () => {
+    let disposed = 0;
+    const adapter: AgentAdapter = {
+      id: "flaky-send",
+      displayName: "Flaky Send",
+      capabilities: fakeCapabilities,
+      probe: async () => ({ available: true }),
+      discover: async () => [],
+      attach: async () => {
+        throw new Error("unused");
+      },
+      send: async () => {},
+      control: async () => {},
+      spawn: async (opts) => ({
+        sessionId: opts.sessionId,
+        alive: true,
+        send: async () => {
+          throw new Error("delivery failed");
+        },
+        control: async () => {},
+        dispose: async () => {
+          disposed += 1;
+        },
+      }),
+    };
+    const registry = new AdapterRegistry();
+    registry.register(adapter);
+    const { core, dir, db } = createCore({ registry });
+    dirs.push(dir);
+    const created = await core.handleCommand(
+      makeCommand({
+        action: "new_session",
+        args: { agent: "flaky-send", projectPath: "/tmp/flaky-send" },
+      }),
+    );
+    expect(created.status).toBe("accepted");
+    const sessionId = (created.result as { sessionId: string }).sessionId;
+
+    const send = await core.handleCommand(
+      makeCommand(
+        {
+          action: "send_message",
+          args: { text: "never delivered", clientMessageId: "cm-failed" },
+        },
+        sessionId,
+      ),
+    );
+    expect(send.status).toBe("rejected");
+    expect(send.error?.message).toContain("delivery failed");
+    const events = core.store.getEvents(sessionId, 0).events;
+    expect(
+      events.some(
+        (e) =>
+          e.type === "message.final" &&
+          e.payload.role === "user" &&
+          e.payload.content === "never delivered",
+      ),
+    ).toBe(false);
+    expect(events.some((e) => e.type === "message.rejected")).toBe(true);
+    expect(core.store.getSession(sessionId)?.titleSource).toBe("auto");
+    expect(disposed).toBe(0);
+    db.close();
+  });
+
+  it("ignores client scope when creating always_allow rules", () => {
+    const { core } = setup();
+    const now = Date.now();
+    core.store.createSession({
+      sessionId: "s1",
+      agent: "fake",
+      title: "scope",
+      projectPath: "/tmp/scope",
+      projectId: "p_scope",
+      capabilities: fakeCapabilities,
+    });
+    core.store.saveApproval({
+      approvalId: "a_scope_inject",
+      sessionId: "s1",
+      tool: "Bash",
+      command: "echo safe",
+      risk: "low",
+      status: "pending",
+      expiresAt: now + 60_000,
+      createdAt: now,
+      revision: 1,
+    });
+    const res = core.approvals.decide(
+      makeCommand({
+        action: "always_allow",
+        args: {
+          approvalId: "a_scope_inject",
+          scope: { tool: "other-tool", commandPattern: ".*" },
+        },
+      }),
+    );
+    expect(res.ok).toBe(true);
+    const rules = core.store.listAllowRules();
+    expect(rules).toHaveLength(1);
+    expect(rules[0]).toMatchObject({
+      tool: "Bash",
+      commandPattern: "echo safe",
+      sourceApprovalId: "a_scope_inject",
+    });
+    expect(core.approvals.matchesRule(rules[0], "s1", "Bash", "rm -rf /tmp/x", now)).toBe(false);
+    expect(core.approvals.matchesRule(rules[0], "s1", "Bash", "echo safe", now)).toBe(true);
   });
 
   it("treats raw always_allow commands literally and keeps regex scopes working", () => {

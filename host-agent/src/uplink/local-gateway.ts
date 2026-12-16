@@ -1,7 +1,6 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
-import net from "node:net";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import {
@@ -56,6 +55,15 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
   ".ico": "image/x-icon",
 };
+
+function escapeHtmlAttribute(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 export class LocalGateway {
   private server: Server;
@@ -131,9 +139,10 @@ export class LocalGateway {
         // ignore invalid configured origin
       }
     }
-    const bound = this.options.host;
-    if (bound && bound !== "0.0.0.0" && bound !== "::") {
-      out.add(bound.toLowerCase().replace(/^\[|\]$/g, ""));
+    const bound = this.options.host ?? "127.0.0.1";
+    const normalizedBound = bound.toLowerCase().replace(/^\[|\]$/g, "");
+    if (normalizedBound !== "0.0.0.0" && normalizedBound !== "::") {
+      out.add(normalizedBound);
     }
     return out;
   }
@@ -141,8 +150,9 @@ export class LocalGateway {
   private isTrustedHost(req: IncomingMessage): boolean {
     const hostname = this.hostnameFromHostHeader(req);
     if (!hostname) return false;
-    if (hostname === "localhost" || hostname === "::1") return true;
-    if (net.isIP(hostname) !== 0) return true;
+    if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1") {
+      return true;
+    }
     return this.configuredAllowedHosts().has(hostname);
   }
 
@@ -202,7 +212,7 @@ export class LocalGateway {
   }
 
   private injectLocalToken(html: string): string {
-    const meta = `<meta name="agent-console-local-token" content="${this.localToken}" />`;
+    const meta = `<meta name="agent-console-local-token" content="${escapeHtmlAttribute(this.localToken)}" />`;
     if (html.includes('name="agent-console-local-token"')) return html;
     if (/<head[^>]*>/i.test(html)) {
       return html.replace(/<head[^>]*>/i, (head) => `${head}\n  ${meta}`);

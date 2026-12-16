@@ -1,4 +1,4 @@
-import type { Approval, Host, Session } from "@agent-console/protocol";
+import type { AllowRule, Approval, Host, Session } from "@agent-console/protocol";
 
 export type HostRecordStatus = Host["status"];
 
@@ -43,6 +43,8 @@ export interface PersistentStore {
   listSessions(hostId?: string): Promise<Session[]>;
   saveApproval(approval: Approval, hostId?: string | null): Promise<void>;
   listApprovals(hostIds?: string[]): Promise<Approval[]>;
+  saveAllowRule(rule: AllowRule, hostId?: string | null): Promise<void>;
+  listAllowRules(hostIds?: string[]): Promise<AllowRule[]>;
   appendAudit(record: AuditRecord): Promise<void>;
   listAudit(limit?: number): Promise<AuditRecord[]>;
 }

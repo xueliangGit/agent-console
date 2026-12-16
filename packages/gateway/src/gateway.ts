@@ -5,6 +5,7 @@ import path from "node:path";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { z } from "zod";
 import {
+  AllowRuleSchema,
   ApprovalSchema,
   BootstrapSnapshotSchema,
   CommandAckSchema,
@@ -22,6 +23,7 @@ import {
   makeMessage,
   protocolMismatchError,
   safeParseMessage,
+  type AllowRule,
   type Approval,
   type BootstrapSnapshot,
   type Command,
@@ -638,13 +640,12 @@ export class CloudGateway {
 
     if (req.method === "GET" && url.pathname === "/api/me") {
       const auth = await this.requireClient(req);
-      const hosts = (await Promise.all(auth.info.hostIds.map((id) => this.getHostView(id)))).filter(
-        (h): h is Host => Boolean(h),
-      );
+      const visibleHostIds = await this.filterActiveHostIds(auth.info.hostIds);
+      const hosts = await this.listHostViews(visibleHostIds);
       this.sendJson(res, 200, {
         clientId: auth.info.clientId,
         clientName: auth.info.clientName,
-        hostIds: auth.info.hostIds,
+        hostIds: visibleHostIds,
         expiresAt: auth.info.expiresAt,
         hosts: hosts.map((h) => ({
           hostId: h.hostId,
@@ -817,6 +818,32 @@ export class CloudGateway {
     return views.filter((h): h is Host => Boolean(h));
   }
 
+  private async filterActiveHostIds(hostIds: string[]): Promise<string[]> {
+    const active: string[] = [];
+    for (const hostId of hostIds) {
+      const persisted = await this.persistent.getHost(hostId);
+      if (persisted?.revokedAt) continue;
+      active.push(hostId);
+    }
+    return active;
+  }
+
+  private async notifyHostRevokedClients(hostId: string, message: string): Promise<void> {
+    for (const conn of [...this.clientConns.values()]) {
+      if (!conn.token.hostIds.includes(hostId)) continue;
+      this.sendError(conn.ws, { code: "host_revoked", message, details: { hostId } });
+      const remaining = await this.filterActiveHostIds(conn.token.hostIds);
+      if (remaining.length === 0) {
+        this.clientConns.delete(conn.ws);
+        try {
+          conn.ws.close(4003, "host revoked");
+        } catch {
+          // ignore close failures
+        }
+      }
+    }
+  }
+
   private async forceCloseHostConn(hostId: string, message: string, closeReason: string): Promise<void> {
     const conn = this.hostConns.get(hostId);
     this.hostConns.delete(hostId);
@@ -831,6 +858,7 @@ export class CloudGateway {
         .catch(() => {});
       await this.broadcastHostStatus(hostId, "offline", snap.lastSeenAt ?? now, snap.clockSkewMs);
     }
+    await this.notifyHostRevokedClients(hostId, message);
     if (conn) {
       this.sendError(conn.ws, { code: "host_revoked", message });
       try {
@@ -874,13 +902,27 @@ export class CloudGateway {
     return true;
   }
 
+  private limitApprovals(values: Approval[]): Approval[] {
+    const approvalValues = values
+      .filter((a) => !(a.status === "pending" && a.expiresAt <= this.now()))
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const pendingApprovals = approvalValues.filter((a) => a.status === "pending");
+    const resolvedApprovals = approvalValues.filter((a) => a.status !== "pending");
+    const approvalLimit = 200;
+    const cappedResolved = resolvedApprovals.slice(-Math.max(0, approvalLimit - pendingApprovals.length));
+    return [...pendingApprovals, ...cappedResolved]
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, approvalLimit);
+  }
+
   private async buildBootstrap(
     info: ClientTokenInfo,
     opts?: { hostId?: string; focusSessionId?: string; focusApprovalId?: string },
   ): Promise<BootstrapSnapshot | null> {
     const hosts: Host[] = [];
     const lastSeq: Record<string, number> = {};
-    for (const hostId of info.hostIds) {
+    const activeHostIds = await this.filterActiveHostIds(info.hostIds);
+    for (const hostId of activeHostIds) {
       const view = await this.getHostView(hostId);
       if (!view) continue;
       const sessions: Session[] = [];
@@ -900,24 +942,21 @@ export class CloudGateway {
       (opts?.hostId && hosts.find((h) => h.hostId === opts.hostId)) || hosts[0];
 
     const approvals = new Map<string, Approval>();
-    const persistedApprovals = await this.persistent.listApprovals(info.hostIds);
+    const persistedApprovals = await this.persistent.listApprovals(activeHostIds);
     for (const a of persistedApprovals) approvals.set(a.approvalId, a);
-    for (const hostId of info.hostIds) {
+    for (const hostId of activeHostIds) {
       for (const a of await this.state.getHostApprovals(hostId)) {
         approvals.set(a.approvalId, a);
       }
     }
 
-    const approvalValues = [...approvals.values()]
-      .filter((a) => !(a.status === "pending" && a.expiresAt <= this.now()))
-      .sort((a, b) => a.createdAt - b.createdAt);
-    const pendingApprovals = approvalValues.filter((a) => a.status === "pending");
-    const resolvedApprovals = approvalValues.filter((a) => a.status !== "pending");
-    const approvalLimit = 200;
-    const cappedResolved = resolvedApprovals.slice(-Math.max(0, approvalLimit - pendingApprovals.length));
-    const limitedApprovals = [...pendingApprovals, ...cappedResolved]
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .slice(0, approvalLimit);
+    const limitedApprovals = this.limitApprovals([...approvals.values()]);
+
+    const allowRules = new Map<string, AllowRule>();
+    for (const r of await this.persistent.listAllowRules(activeHostIds)) allowRules.set(r.ruleId, r);
+    for (const hostId of activeHostIds) {
+      for (const r of await this.state.getHostAllowRules(hostId)) allowRules.set(r.ruleId, r);
+    }
 
     return BootstrapSnapshotSchema.parse({
       protocolVersion: PROTOCOL_VERSION,
@@ -925,6 +964,7 @@ export class CloudGateway {
       host: primary,
       hosts,
       approvals: limitedApprovals,
+      allowRules: [...allowRules.values()].sort((a, b) => a.createdAt - b.createdAt),
       lastSeq,
       push: "none",
       focusSessionId: opts?.focusSessionId,
@@ -933,13 +973,23 @@ export class CloudGateway {
   }
 
   private async resyncForToken(info: ClientTokenInfo, req: ResyncRequest): Promise<ResyncResponse> {
-    const targetHostIds = req.hostId === "*" ? info.hostIds : [req.hostId];
-    if (!targetHostIds.every((id) => info.hostIds.includes(id))) {
-      throw new HttpError(403, "invalid_command", "无权访问该主机");
+    const activeHostIds = await this.filterActiveHostIds(info.hostIds);
+    let targetHostIds: string[];
+    if (req.hostId === "*") {
+      targetHostIds = activeHostIds;
+    } else {
+      if (!info.hostIds.includes(req.hostId)) {
+        throw new HttpError(403, "invalid_command", "无权访问该主机");
+      }
+      if (!activeHostIds.includes(req.hostId)) {
+        throw new HttpError(403, "host_revoked", "主机已被吊销");
+      }
+      targetHostIds = [req.hostId];
     }
     const sessions: Session[] = [];
     const lastSeq: Record<string, number> = {};
     const approvals = new Map<string, Approval>();
+    const allowRules = new Map<string, AllowRule>();
     let events: Event[] = [];
     let needSnapshot = false;
     let omittedCount = 0;
@@ -968,18 +1018,27 @@ export class CloudGateway {
       for (const a of await this.state.getHostApprovals(hostId)) {
         approvals.set(a.approvalId, a);
       }
+      for (const r of await this.state.getHostAllowRules(hostId)) {
+        allowRules.set(r.ruleId, r);
+      }
     }
     const persistedApprovals = await this.persistent.listApprovals(targetHostIds);
     for (const a of persistedApprovals) {
       if (!approvals.has(a.approvalId)) approvals.set(a.approvalId, a);
     }
+    const persistedRules = await this.persistent.listAllowRules(targetHostIds);
+    for (const r of persistedRules) {
+      if (!allowRules.has(r.ruleId)) allowRules.set(r.ruleId, r);
+    }
+    const ruleList = [...allowRules.values()].sort((a, b) => a.createdAt - b.createdAt);
 
     if (needSnapshot) {
       return {
         mode: "needSnapshot",
         events: [],
         sessions,
-        approvals: [...approvals.values()],
+        approvals: this.limitApprovals([...approvals.values()]),
+        allowRules: ruleList,
         lastSeq,
         omittedCount,
         serverTs: this.now(),
@@ -991,6 +1050,7 @@ export class CloudGateway {
     return {
       mode: "delta",
       events: sorted,
+      allowRules: ruleList,
       lastSeq,
       omittedCount: 0,
       serverTs: this.now(),
@@ -1268,34 +1328,81 @@ export class CloudGateway {
           this.sendError(conn.ws, { code: "invalid_command", message: "snapshot hostId 不匹配" });
           return;
         }
-        await this.applyHostSnapshot(conn.hostId, parsed.data.host, parsed.data.approvals ?? []);
+        await this.applyHostSnapshot(
+          conn.hostId,
+          parsed.data.host,
+          parsed.data.approvals ?? [],
+          parsed.data.allowRules ?? [],
+        );
         return;
       }
       case "event": {
         const events = message.payload.events;
         const now = this.now();
         const accepted: Event[] = [];
+        const gaps: Array<{ sessionId: string; expectedSeq: number; gotSeq: number; lastSeq: number }> = [];
+        let deduped = 0;
+        let invalid = 0;
         for (const rawEvent of events) {
           const parsed = EventSchema.safeParse(rawEvent);
-          if (!parsed.success) continue;
+          if (!parsed.success) {
+            invalid += 1;
+            continue;
+          }
           const event = { ...parsed.data, receivedAt: now } as Event;
-          const appended = await this.state.appendEvent(
+          const status = await this.state.appendEvent(
             event.sessionId,
             event,
             this.config.eventRingTtlMs,
             this.config.eventRingMax,
           );
-          if (appended) accepted.push(event);
+          if (status === "appended") {
+            accepted.push(event);
+          } else if (status === "duplicate") {
+            deduped += 1;
+          } else {
+            if (!gaps.some((g) => g.sessionId === event.sessionId)) {
+              const ring = await this.state.getEventsAfter(event.sessionId, 0);
+              gaps.push({
+                sessionId: event.sessionId,
+                expectedSeq: ring.lastSeq + 1,
+                gotSeq: event.seq,
+                lastSeq: ring.lastSeq,
+              });
+            }
+          }
         }
         if (accepted.length > 0) {
           const outMsg = makeMessage("event", { events: accepted });
           await this.broadcastToHostClients(conn.hostId, outMsg);
           await this.publishRelay({ kind: "event", origin: this.gatewayId, hostId: conn.hostId, events: accepted });
         }
+        if (gaps.length > 0) {
+          this.sendAck(conn.ws, {
+            refId: message.id,
+            ok: false,
+            result: {
+              accepted: accepted.length,
+              deduped,
+              ...(invalid > 0 ? { invalid } : {}),
+              gaps,
+            },
+            error: {
+              code: "seq_gap",
+              message: "事件序号不连续，需要按 lastSeq 重放",
+              details: { gaps },
+            },
+          });
+          return;
+        }
         this.sendAck(conn.ws, {
           refId: message.id,
           ok: true,
-          result: { accepted: accepted.length, deduped: events.length - accepted.length },
+          result: {
+            accepted: accepted.length,
+            deduped,
+            ...(invalid > 0 ? { invalid } : {}),
+          },
         });
         return;
       }
@@ -1321,7 +1428,12 @@ export class CloudGateway {
     }
   }
 
-  private async applyHostSnapshot(hostId: string, host: Host, approvals: Approval[]): Promise<void> {
+  private async applyHostSnapshot(
+    hostId: string,
+    host: Host,
+    approvals: Approval[],
+    allowRules: AllowRule[] = [],
+  ): Promise<void> {
     const now = this.now();
     const prevSnap = await this.state.getHostSnapshot(hostId);
     const prevApprovals = await this.state.getHostApprovals(hostId);
@@ -1352,6 +1464,24 @@ export class CloudGateway {
     await this.state.setHostSnapshot(appHost);
     await this.state.setHostOnline(hostId, this.config.hostOnlineTtlMs);
     await this.state.setHostApprovals(hostId, nextApprovals);
+
+    const prevAllowRules = await this.state.getHostAllowRules(hostId);
+    const persistedAllowRules = await this.persistent.listAllowRules([hostId]);
+    const knownAllowRules = new Map<string, AllowRule>();
+    for (const r of [...persistedAllowRules, ...prevAllowRules]) knownAllowRules.set(r.ruleId, r);
+    await this.state.setHostAllowRules(hostId, allowRules);
+    for (const rule of allowRules) {
+      const prev = knownAllowRules.get(rule.ruleId);
+      if (
+        !prev ||
+        prev.revokedAt !== rule.revokedAt ||
+        prev.expiresAt !== rule.expiresAt ||
+        prev.tool !== rule.tool ||
+        prev.commandPattern !== rule.commandPattern
+      ) {
+        await this.persistent.saveAllowRule(rule, hostId);
+      }
+    }
 
     const persistedHost = await this.persistent.getHost(hostId);
     if (persistedHost) {
@@ -1388,7 +1518,7 @@ export class CloudGateway {
       }
     }
 
-    const outMsg = makeMessage("snapshot", { host: appHost, approvals: nextApprovals });
+    const outMsg = makeMessage("snapshot", { host: appHost, approvals: nextApprovals, allowRules });
     await this.broadcastToHostClients(hostId, outMsg);
     await this.publishRelay({
       kind: "snapshot",
@@ -1396,6 +1526,7 @@ export class CloudGateway {
       hostId,
       host: appHost,
       approvals: nextApprovals,
+      allowRules,
     });
 
     if (!prevSnap || prevSnap.status !== "online") {
@@ -1457,6 +1588,15 @@ export class CloudGateway {
       const ack = this.rejectCommandAck(cmdRef, {
         code: "auth_expired",
         message: "当前会话无权访问该主机",
+      });
+      this.sendAck(conn.ws, { refId: clientEnvelopeId, ok: false, command: ack, error: ack.error });
+      return;
+    }
+    const commandHost = await this.persistent.getHost(command.hostId);
+    if (commandHost?.revokedAt) {
+      const ack = this.rejectCommandAck(cmdRef, {
+        code: "host_revoked",
+        message: "主机已被吊销",
       });
       this.sendAck(conn.ws, { refId: clientEnvelopeId, ok: false, command: ack, error: ack.error });
       return;
@@ -1715,10 +1855,11 @@ export class CloudGateway {
         const hostId = String(msg.hostId ?? "");
         const host = HostSchema.safeParse(msg.host);
         const approvals = z.array(ApprovalSchema).safeParse(msg.approvals ?? []);
-        if (!hostId || !host.success || !approvals.success) return;
+        const allowRules = z.array(AllowRuleSchema).safeParse(msg.allowRules ?? []);
+        if (!hostId || !host.success || !approvals.success || !allowRules.success) return;
         await this.broadcastToHostClients(
           hostId,
-          makeMessage("snapshot", { host: host.data, approvals: approvals.data }),
+          makeMessage("snapshot", { host: host.data, approvals: approvals.data, allowRules: allowRules.data }),
         );
         return;
       }

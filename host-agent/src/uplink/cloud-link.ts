@@ -326,7 +326,8 @@ export class HostCloudLink {
     if (!this.isConnected) return;
     const host = this.options.core.store.hostInfo();
     const approvals = this.options.core.store.listApprovals();
-    this.send(makeMessage("snapshot", { host, approvals }));
+    const allowRules = this.options.core.store.listAllowRules();
+    this.send(makeMessage("snapshot", { host, approvals, allowRules }));
   }
 
   private async connect(): Promise<void> {
@@ -407,6 +408,51 @@ export class HostCloudLink {
     this.pendingEvents = [...orphaned, ...this.pendingEvents].sort((a, b) => a.ts - b.ts || a.seq - b.seq);
   }
 
+  private handleAck(payload: Extract<ProtocolMessage, { type: "ack" }>["payload"]): void {
+    const refId = payload.refId;
+    const batch = refId ? this.outbox.get(refId) : undefined;
+    if (refId && batch) {
+      const result = payload.result as
+        | { accepted?: unknown; deduped?: unknown }
+        | undefined;
+      const settled =
+        typeof result?.accepted === "number" &&
+        typeof result?.deduped === "number" &&
+        result.accepted + result.deduped >= batch.length;
+      if (payload.ok && settled) {
+        this.outbox.delete(refId);
+      } else if (!payload.ok && payload.error?.code === "seq_gap") {
+        this.outbox.delete(refId);
+        const details = payload.error.details as
+          | { gaps?: Array<{ sessionId?: unknown; lastSeq?: unknown }> }
+          | undefined;
+        const replay: Record<string, number> = {};
+        for (const gap of details?.gaps ?? []) {
+          if (
+            typeof gap?.sessionId === "string" &&
+            typeof gap?.lastSeq === "number" &&
+            Number.isFinite(gap.lastSeq) &&
+            gap.lastSeq >= 0
+          ) {
+            replay[gap.sessionId] = Math.max(replay[gap.sessionId] ?? 0, gap.lastSeq);
+          }
+        }
+        const sessions = Object.keys(replay);
+        if (sessions.length > 0) {
+          this.log(
+            `网关事件序号缺口，按 lastSeq 重放: ${sessions
+              .map((sessionId) => `${sessionId}@${replay[sessionId]}`)
+              .join(", ")}`,
+          );
+          this.replayEvents(replay);
+        }
+      }
+    }
+    if (!payload.ok && payload.error) {
+      this.log(`网关 ack 错误: ${payload.error.code} ${payload.error.message}`);
+    }
+  }
+
   private async handleMessage(message: ProtocolMessage): Promise<void> {
     switch (message.type) {
       case "hello.ok": {
@@ -435,12 +481,7 @@ export class HostCloudLink {
         return;
       }
       case "ack": {
-        if (message.payload.refId) {
-          this.outbox.delete(message.payload.refId);
-        }
-        if (!message.payload.ok && message.payload.error) {
-          this.log(`网关 ack 错误: ${message.payload.error.code} ${message.payload.error.message}`);
-        }
+        this.handleAck(message.payload);
         return;
       }
       case "ping": {

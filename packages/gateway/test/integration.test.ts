@@ -637,6 +637,43 @@ describe("gateway + host-cloud-link integration", () => {
     expect(stored.events.some((e) => e.seq === ev.seq && e.type === "session.status")).toBe(true);
   }, 15000);
 
+  it("replays the host archive after the gateway reports a real seq_gap ack", async () => {
+    const logs: string[] = [];
+    const { core, holder, cloud, pairing } = await setup({
+      log: (m) => logs.push(m),
+    });
+    const url = holder.addr.url;
+    await waitFor(() => holder.gateway.state.isHostOnline(TEST_HOST_ID), { timeout: 4000 });
+    await pairUntil(url, pairing.current.code);
+    const createAck = await core.handleCommand(
+      makeCommand({ action: "new_session", args: { agent: "fake", projectPath: "/tmp/gap-ack-test" } }, null),
+    );
+    const sessionId = (createAck.result as { sessionId: string }).sessionId;
+    const first = core.store.emit(sessionId, "session.status", { status: "running" });
+    await waitFor(
+      async () => (await holder.gateway.state.getEventsAfter(sessionId, 0)).lastSeq >= first.seq,
+      { timeout: 4000, label: "initial event received" },
+    );
+
+    const internal = holder.gateway.state as unknown as {
+      lastSeq: Map<string, number>;
+      rings: Map<string, unknown>;
+    };
+    internal.lastSeq.set(sessionId, 0);
+    internal.rings.delete(sessionId);
+    const second = core.store.emit(sessionId, "session.status", { status: "idle" });
+    expect(cloud.isConnected).toBe(true);
+
+    await waitFor(
+      async () => (await holder.gateway.state.getEventsAfter(sessionId, 0)).lastSeq >= second.seq,
+      { timeout: 5000, label: "archive replayed after seq_gap" },
+    );
+    const stored = await holder.gateway.state.getEventsAfter(sessionId, 0);
+    expect(stored.events.map((e) => e.seq)).toEqual([first.seq, second.seq]);
+    expect(stored.events[1].type).toBe("session.status");
+    expect(logs.some((line) => line.includes("事件序号缺口") || line.includes("按 lastSeq 重放"))).toBe(true);
+  }, 15000);
+
   it("logs degradation when the host archive gap cannot be replayed", async () => {
     const logs: string[] = [];
     const { core, holder, config, persistent, cloud, pairing } = await setup({

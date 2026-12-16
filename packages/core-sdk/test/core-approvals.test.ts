@@ -91,7 +91,7 @@ describe("Core approval decisions", () => {
     expect(state.pending).toEqual({});
   });
 
-  it("reuses idempotencyKey when retrying an approval decision after timeout", async () => {
+  it("creates a fresh idempotencyKey when an approval decision times out", async () => {
     vi.useFakeTimers();
     try {
       const { core, ws, approval } = await connectApproval({ commandTimeoutMs: 100 });
@@ -105,7 +105,7 @@ describe("Core approval decisions", () => {
 
       const second = core.approve("a1");
       const cmd2 = ws.lastCommand();
-      expect(cmd2.idempotencyKey).toBe(cmd1.idempotencyKey);
+      expect(cmd2.idempotencyKey).not.toBe(cmd1.idempotencyKey);
       expect(cmd2.args).toEqual(cmd1.args);
       expect(core.getState().approvals.a1).toMatchObject({ status: "approved", optimistic: true });
       ws.receive(

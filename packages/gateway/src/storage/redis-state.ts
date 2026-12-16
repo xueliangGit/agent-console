@@ -1,12 +1,18 @@
 import { Redis } from "ioredis";
-import type { Approval, Event, Host, Session } from "@agent-console/protocol";
-import type { ClientTokenInfo, GatewayStateStore, RelayHandler, SessionRingResult } from "./state.js";
+import type { AllowRule, Approval, Event, Host, Session } from "@agent-console/protocol";
+import type {
+  AppendEventResult,
+  ClientTokenInfo,
+  GatewayStateStore,
+  RelayHandler,
+  SessionRingResult,
+} from "./state.js";
 
 const APPEND_SCRIPT = `
 local current = tonumber(redis.call('GET', KEYS[2]) or '0')
 local seq = tonumber(ARGV[1])
 if seq <= current then return 0 end
-if current > 0 and seq ~= current + 1 then return 0 end
+if seq ~= current + 1 then return 2 end
 redis.call('SET', KEYS[2], seq)
 redis.call('RPUSH', KEYS[1], ARGV[2])
 redis.call('LTRIM', KEYS[1], -tonumber(ARGV[4]), -1)
@@ -103,7 +109,16 @@ export class RedisStateStore implements GatewayStateStore {
     return raw ? (JSON.parse(raw) as Approval[]) : [];
   }
 
-  async appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<boolean> {
+  async setHostAllowRules(hostId: string, allowRules: AllowRule[]): Promise<void> {
+    await this.redis.set(this.key(`host:${hostId}:allow-rules`), JSON.stringify(allowRules));
+  }
+
+  async getHostAllowRules(hostId: string): Promise<AllowRule[]> {
+    const raw = await this.redis.get(this.key(`host:${hostId}:allow-rules`));
+    return raw ? (JSON.parse(raw) as AllowRule[]) : [];
+  }
+
+  async appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<AppendEventResult> {
     const result = await this.redis.eval(
       APPEND_SCRIPT,
       2,
@@ -114,7 +129,10 @@ export class RedisStateStore implements GatewayStateStore {
       String(ttlMs),
       String(maxEvents),
     );
-    return Number(result) === 1;
+    const code = Number(result);
+    if (code === 1) return "appended";
+    if (code === 2) return "gap";
+    return "duplicate";
   }
 
   async getEventsAfter(sessionId: string, afterSeq: number): Promise<SessionRingResult> {

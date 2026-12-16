@@ -49,6 +49,19 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_host_created ON approvals (host_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS allow_rules (
+  rule_id TEXT PRIMARY KEY,
+  host_id TEXT,
+  session_id TEXT,
+  tool TEXT NOT NULL,
+  command_pattern TEXT NOT NULL,
+  created_at BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL,
+  revoked_at BIGINT,
+  json JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_allow_rules_host ON allow_rules (host_id);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
   id BIGSERIAL PRIMARY KEY,
   ts BIGINT NOT NULL,
@@ -113,6 +126,19 @@ CREATE TABLE IF NOT EXISTS approvals (
   json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_host_created ON approvals (host_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS allow_rules (
+  rule_id TEXT PRIMARY KEY,
+  host_id TEXT,
+  session_id TEXT,
+  tool TEXT NOT NULL,
+  command_pattern TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  revoked_at INTEGER,
+  json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_allow_rules_host ON allow_rules (host_id);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -1,5 +1,5 @@
 import { Pool, type PoolConfig } from "pg";
-import type { Approval, Session } from "@agent-console/protocol";
+import type { AllowRule, Approval, Session } from "@agent-console/protocol";
 import { PG_SCHEMA_SQL } from "./schema.js";
 import type { AuditRecord, HostRecordStatus, PersistedHost, PersistentStore } from "./types.js";
 
@@ -170,6 +170,39 @@ export class PgPersistentStore implements PersistentStore {
         )
       : await this.pool.query("SELECT json FROM approvals ORDER BY created_at ASC");
     return res.rows.map((r) => parseMaybeJson<Approval>(r.json));
+  }
+
+  async saveAllowRule(rule: AllowRule, hostId?: string | null): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO allow_rules(rule_id, host_id, session_id, tool, command_pattern, created_at, expires_at, revoked_at, json)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+       ON CONFLICT(rule_id) DO UPDATE SET
+         host_id = COALESCE(EXCLUDED.host_id, allow_rules.host_id),
+         session_id = EXCLUDED.session_id, tool = EXCLUDED.tool, command_pattern = EXCLUDED.command_pattern,
+         created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at, revoked_at = EXCLUDED.revoked_at,
+         json = EXCLUDED.json`,
+      [
+        rule.ruleId,
+        hostId ?? null,
+        rule.sessionId ?? null,
+        rule.tool,
+        rule.commandPattern,
+        rule.createdAt,
+        rule.expiresAt,
+        rule.revokedAt ?? null,
+        JSON.stringify(rule),
+      ],
+    );
+  }
+
+  async listAllowRules(hostIds?: string[]): Promise<AllowRule[]> {
+    const res = hostIds?.length
+      ? await this.pool.query(
+          `SELECT json FROM allow_rules WHERE host_id = ANY($1::text[]) ORDER BY created_at ASC`,
+          [hostIds],
+        )
+      : await this.pool.query("SELECT json FROM allow_rules ORDER BY created_at ASC");
+    return res.rows.map((r) => parseMaybeJson<AllowRule>(r.json));
   }
 
   async appendAudit(record: AuditRecord): Promise<void> {

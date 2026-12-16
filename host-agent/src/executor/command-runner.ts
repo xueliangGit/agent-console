@@ -335,6 +335,7 @@ export class CommandRunner {
     if (!entry || !entry.handle.alive) {
       throw new AdapterError("session_not_found", "会话进程未在运行");
     }
+    await entry.handle.send(text);
     if (session.titleSource !== "user" && session.titleSource !== "first_message") {
       this.store.applyMeta(session.sessionId, {
         title: titleFromFirstMessage(text),
@@ -347,7 +348,6 @@ export class CommandRunner {
       role: "user",
       ...(clientMessageId ? { clientMessageId } : {}),
     });
-    await entry.handle.send(text);
   }
 
   private async handleSendMessage(cmd: Extract<Command, { action: "send_message" }>): Promise<CommandAck> {

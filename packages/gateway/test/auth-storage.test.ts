@@ -162,12 +162,12 @@ describe("MemoryStateStore", () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
     const store = new MemoryStateStore();
-    expect(await store.appendEvent("s1", makeEvent(1), 5000, 3)).toBe(true);
-    expect(await store.appendEvent("s1", makeEvent(1), 5000, 3)).toBe(false);
-    expect(await store.appendEvent("s1", makeEvent(3), 5000, 3)).toBe(false);
-    expect(await store.appendEvent("s1", makeEvent(2), 5000, 3)).toBe(true);
-    expect(await store.appendEvent("s1", makeEvent(3), 5000, 3)).toBe(true);
-    expect(await store.appendEvent("s1", makeEvent(4), 5000, 3)).toBe(true);
+    expect(await store.appendEvent("s1", makeEvent(1), 5000, 3)).toBe("appended");
+    expect(await store.appendEvent("s1", makeEvent(1), 5000, 3)).toBe("duplicate");
+    expect(await store.appendEvent("s1", makeEvent(3), 5000, 3)).toBe("gap");
+    expect(await store.appendEvent("s1", makeEvent(2), 5000, 3)).toBe("appended");
+    expect(await store.appendEvent("s1", makeEvent(3), 5000, 3)).toBe("appended");
+    expect(await store.appendEvent("s1", makeEvent(4), 5000, 3)).toBe("appended");
     const ring = await store.getEventsAfter("s1", 0);
     expect(ring.lastSeq).toBe(4);
     expect(ring.earliestSeq).toBe(2);

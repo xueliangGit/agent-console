@@ -355,7 +355,7 @@ describe("Protocol envelope", () => {
       makeMessage("ping", { ts: now }),
       makeMessage("pong", { ts: now, echoTs: now }),
       makeMessage("error", protocolMismatchError(PROTOCOL_VERSION)),
-      makeMessage("snapshot", { host, approvals: [] }),
+      makeMessage("snapshot", { host, approvals: [], allowRules: [] }),
     ];
     for (const m of messages) {
       const wire = encodeMessage(m);
@@ -400,8 +400,35 @@ describe("Bootstrap and resync", () => {
       lastSeq: { s_abcd1234: 0 },
       push: "webpush",
       focusSessionId: "s_abcd1234",
+      allowRules: [
+        {
+          ruleId: "r_1",
+          sessionId: "s_abcd1234",
+          tool: "Bash",
+          commandPattern: "ls",
+          createdAt: now,
+          expiresAt: now + 1000,
+          revokedAt: null,
+        },
+      ],
     });
     expect(snap.hosts[0].hostId).toBe("h_test");
+    expect(snap.allowRules[0].ruleId).toBe("r_1");
+
+    const snapDefault = BootstrapSnapshotSchema.parse({
+      protocolVersion: PROTOCOL_VERSION,
+      serverTs: now,
+      host,
+      hosts: [host],
+    });
+    expect(snapDefault.allowRules).toEqual([]);
+
+    const snapshotMsg = makeMessage("snapshot", {
+      host,
+      approvals: [],
+      allowRules: snap.allowRules,
+    });
+    expect(parseMessage(encodeMessage(snapshotMsg))).toEqual(snapshotMsg);
 
     expect(ResyncRequestSchema.parse({ hostId: "h_test", afterSeq: { s_abcd1234: 1 } }).hostId).toBe(
       "h_test",
@@ -412,8 +439,10 @@ describe("Bootstrap and resync", () => {
       lastSeq: {},
       omittedCount: 5,
       serverTs: now,
+      allowRules: snap.allowRules,
     });
     expect(res.mode).toBe("needSnapshot");
+    expect(res.allowRules?.[0]?.ruleId).toBe("r_1");
   });
 });
 

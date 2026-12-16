@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import type { Approval, Session } from "@agent-console/protocol";
+import type { AllowRule, Approval, Session } from "@agent-console/protocol";
 import { SQLITE_SCHEMA_SQL } from "./schema.js";
 import type { AuditRecord, HostRecordStatus, PersistedHost, PersistentStore } from "./types.js";
 
@@ -180,6 +180,41 @@ export class SqlitePersistentStore implements PersistentStore {
           .all(...hostIds) as Row[])
       : (this.db.prepare("SELECT json FROM approvals ORDER BY created_at ASC").all() as Row[]);
     return rows.map((r) => parseJson<Approval>(r.json));
+  }
+
+  async saveAllowRule(rule: AllowRule, hostId?: string | null): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO allow_rules(rule_id, host_id, session_id, tool, command_pattern, created_at, expires_at, revoked_at, json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(rule_id) DO UPDATE SET
+           host_id = COALESCE(excluded.host_id, allow_rules.host_id),
+           session_id = excluded.session_id, tool = excluded.tool, command_pattern = excluded.command_pattern,
+           created_at = excluded.created_at, expires_at = excluded.expires_at, revoked_at = excluded.revoked_at,
+           json = excluded.json`,
+      )
+      .run(
+        rule.ruleId,
+        hostId ?? null,
+        rule.sessionId ?? null,
+        rule.tool,
+        rule.commandPattern,
+        rule.createdAt,
+        rule.expiresAt,
+        rule.revokedAt ?? null,
+        JSON.stringify(rule),
+      );
+  }
+
+  async listAllowRules(hostIds?: string[]): Promise<AllowRule[]> {
+    const rows = hostIds?.length
+      ? (this.db
+          .prepare(
+            `SELECT json FROM allow_rules WHERE host_id IN (${hostIds.map(() => "?").join(",")}) ORDER BY created_at ASC`,
+          )
+          .all(...hostIds) as Row[])
+      : (this.db.prepare("SELECT json FROM allow_rules ORDER BY created_at ASC").all() as Row[]);
+    return rows.map((r) => parseJson<AllowRule>(r.json));
   }
 
   async appendAudit(record: AuditRecord): Promise<void> {

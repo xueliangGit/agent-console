@@ -22,6 +22,7 @@ import {
 async function connectCore(options: {
   fetchResponder?: Parameters<typeof createFakeFetch>[0];
   snapshotHost?: ReturnType<typeof makeHost>;
+  snapshotExtra?: Record<string, unknown>;
   session?: ReturnType<typeof makeSession>;
   requests?: number;
 } = {}) {
@@ -39,7 +40,7 @@ async function connectCore(options: {
   core.connect();
   const ws = recorder.latest();
   ws.open();
-  ws.receive(helloOkEnvelope({ snapshot: snapshotPayload(host) }));
+  ws.receive(helloOkEnvelope({ snapshot: snapshotPayload(host, [], options.snapshotExtra ?? {}) }));
   await flushMicrotasks();
   return { core, ws, recorder, fetch };
 }
@@ -328,7 +329,7 @@ describe("Core message projection", () => {
     expect(messages[0]?.optimistic).toBeUndefined();
   });
 
-  it("merges bootstrap lastSeq without regressing the local cursor", async () => {
+  it("keeps bootstrap server lastSeq separate from the applied cursor", async () => {
     const recorder = createSocketRecorder();
     const fetch = createFakeFetch();
     const core = createCore({
@@ -349,7 +350,8 @@ describe("Core message projection", () => {
       }),
     );
     await flushMicrotasks();
-    expect(core.getState().lastSeq.s1).toBe(5);
+    expect(core.getState().serverLastSeq.s1).toBe(5);
+    expect(core.getState().lastSeq.s1).toBeUndefined();
 
     ws.receive(
       helloOkEnvelope({
@@ -359,7 +361,60 @@ describe("Core message projection", () => {
       }),
     );
     await flushMicrotasks();
-    expect(core.getState().lastSeq.s1).toBe(5);
+    expect(core.getState().serverLastSeq.s1).toBe(5);
+    expect(core.getState().lastSeq.s1).toBeUndefined();
+  });
+
+  it("resyncs from the applied cursor when reconnect snapshot is newer", async () => {
+    let resyncCall = 0;
+    const { core, ws, fetch } = await connectCore({
+      fetchResponder: (req) => {
+        if (req.url.endsWith("/api/resync")) {
+          resyncCall += 1;
+          if (resyncCall === 1) {
+            return {
+              data: {
+                mode: "delta",
+                events: [deltaEvent(1, "m1", "已"), finalEvent(2, "m1", "已同步")],
+                lastSeq: { s1: 2 },
+                omittedCount: 0,
+                serverTs: 100,
+              },
+            };
+          }
+          return {
+            data: {
+              mode: "delta",
+              events: [
+                deltaEvent(3, "m2", "断"),
+                deltaEvent(4, "m2", "网"),
+                finalEvent(5, "m2", "断网补齐"),
+              ],
+              lastSeq: { s1: 5 },
+              omittedCount: 0,
+              serverTs: 200,
+            },
+          };
+        }
+        return { status: 404, data: {} };
+      },
+    });
+    expect(core.getState().lastSeq.s1).toBe(2);
+    expect(core.getState().serverLastSeq.s1).toBe(2);
+
+    ws.receive(
+      helloOkEnvelope({
+        snapshot: snapshotPayload(makeHost({ sessions: [makeSession({ lastSeq: 5 })] }), [], {
+          lastSeq: { s1: 5 },
+        }),
+      }),
+    );
+    await flushMicrotasks();
+    expect(fetch.requests[1]?.body).toEqual({ hostId: "*", afterSeq: { s1: 2 } });
+    const state = core.getState();
+    expect(state.lastSeq.s1).toBe(5);
+    expect(state.serverLastSeq.s1).toBe(5);
+    expect(state.sessionData.s1?.messages.map((m) => m.content)).toEqual(["已同步", "断网补齐"]);
   });
 
   it("finalizes open messages as interrupted on session done/failed and ended", async () => {
@@ -489,6 +544,50 @@ describe("Core message projection", () => {
     expect(core.getState().lastError?.code).toBe("input_too_large");
     expect(core.getState().allowRules).toEqual([rule]);
     expect(data.messages).toHaveLength(0);
+  });
+
+  it("restores allow rules from bootstrap, resync and host snapshots", async () => {
+    const r1 = makeRule({ ruleId: "r1", createdAt: 1_000 });
+    const r2 = makeRule({ ruleId: "r2", createdAt: 2_000, revokedAt: 3_000 });
+    let resyncCall = 0;
+    const { core, ws } = await connectCore({
+      fetchResponder: (req) => {
+        if (req.url.endsWith("/api/resync")) {
+          resyncCall += 1;
+          if (resyncCall === 2) {
+            return {
+              data: {
+                mode: "delta",
+                events: [],
+                lastSeq: {},
+                omittedCount: 0,
+                serverTs: 2,
+                allowRules: [r2],
+              },
+            };
+          }
+          return { data: { mode: "delta", events: [], lastSeq: {}, omittedCount: 0, serverTs: 1 } };
+        }
+        return { status: 404, data: {} };
+      },
+      snapshotExtra: {
+        allowRules: [r1],
+      },
+    });
+    expect(core.getState().allowRules).toEqual([r1]);
+    await core.resync();
+    expect(core.getState().allowRules).toEqual([r2]);
+    expect(core.getState().allowRules[0]?.revokedAt).toBe(3_000);
+
+    const r3 = makeRule({ ruleId: "r3", createdAt: 3_000 });
+    ws.receive(envelope("snapshot", { host: makeHost(), approvals: [], allowRules: [r1, r3] }));
+    await flushMicrotasks();
+    expect(core.getState().allowRules.map((r) => r.ruleId)).toEqual(["r1", "r2", "r3"]);
+
+    const r2Revoked = makeRule({ ruleId: "r2", createdAt: 2_000, revokedAt: 4_000 });
+    ws.receive(envelope("snapshot", { host: makeHost(), approvals: [], allowRules: [r2Revoked, r3] }));
+    await flushMicrotasks();
+    expect(core.getState().allowRules.find((r) => r.ruleId === "r2")?.revokedAt).toBe(4_000);
   });
 
   it("maps agent_auth_unavailable rejection and session blockedReason", async () => {

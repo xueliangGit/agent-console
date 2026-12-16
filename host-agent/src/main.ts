@@ -2,14 +2,16 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { randomInt } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { generateHostId, type Host } from "@agent-console/protocol";
@@ -29,21 +31,46 @@ interface LockFile {
   hostId: string;
 }
 
-function acquireSingleInstanceLock(dataDir: string, hostId: string): () => void {
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+function lockSummary(lockPath: string, existing: LockFile): Error {
+  return new Error(
+    `宿主已有实例在运行 (pid=${existing.pid}, hostId=${existing.hostId})；如确认已退出请删除 ${lockPath}`,
+  );
+}
+
+export function acquireSingleInstanceLock(dataDir: string, hostId: string): () => void {
   const lockPath = path.join(dataDir, "host.lock.json");
   const lock: LockFile = { pid: process.pid, startedAt: Date.now(), hostId };
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const serialized = JSON.stringify(lock, null, 2);
+  for (let attempt = 0; attempt < 5; attempt++) {
     let fd: number | undefined;
     try {
       fd = openSync(lockPath, "wx", 0o600);
-      writeFileSync(fd, JSON.stringify(lock, null, 2));
-      closeSync(fd);
-      fd = undefined;
+      try {
+        writeFileSync(fd, serialized);
+      } finally {
+        closeSync(fd);
+        fd = undefined;
+      }
       return () => {
         try {
           if (!existsSync(lockPath)) return;
           const current = JSON.parse(readFileSync(lockPath, "utf8")) as LockFile;
-          if (current.pid === process.pid) rmSync(lockPath, { force: true });
+          if (
+            current.pid === lock.pid &&
+            current.startedAt === lock.startedAt &&
+            current.hostId === lock.hostId
+          ) {
+            rmSync(lockPath, { force: true });
+          }
         } catch {
           // ignore cleanup error
         }
@@ -58,31 +85,64 @@ function acquireSingleInstanceLock(dataDir: string, hostId: string): () => void 
       }
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code !== "EEXIST") throw err;
-      let existing: LockFile | null = null;
+    }
+
+    let existingRaw: string | null = null;
+    let existing: LockFile | null = null;
+    try {
+      existingRaw = readFileSync(lockPath, "utf8");
+      existing = JSON.parse(existingRaw) as LockFile;
+    } catch {
+      existing = null;
+    }
+    if (existing && typeof existing.pid === "number" && existing.pid !== process.pid) {
+      if (isProcessAlive(existing.pid)) throw lockSummary(lockPath, existing);
+    }
+
+    const claimPath = `${lockPath}.stale.${process.pid}.${randomBytes(6).toString("hex")}`;
+    try {
+      renameSync(lockPath, claimPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
+      throw err;
+    }
+
+    let claimedRaw: string | null = null;
+    try {
+      claimedRaw = readFileSync(claimPath, "utf8");
+    } catch {
+      claimedRaw = null;
+    }
+    let claimedLock: LockFile | null = null;
+    try {
+      claimedLock = JSON.parse(claimedRaw ?? "") as LockFile;
+    } catch {
+      claimedLock = null;
+    }
+    const replacedMeanwhile = existingRaw === null || claimedRaw !== existingRaw;
+    const claimedAlive =
+      claimedLock &&
+      typeof claimedLock.pid === "number" &&
+      claimedLock.pid !== process.pid &&
+      isProcessAlive(claimedLock.pid);
+    if (replacedMeanwhile && (claimedAlive || existingRaw !== null)) {
       try {
-        existing = JSON.parse(readFileSync(lockPath, "utf8")) as LockFile;
+        linkSync(claimPath, lockPath);
       } catch {
-        existing = null;
-      }
-      if (existing && typeof existing.pid === "number" && existing.pid !== process.pid) {
-        let alive = false;
-        try {
-          process.kill(existing.pid, 0);
-          alive = true;
-        } catch (probeErr) {
-          alive = (probeErr as NodeJS.ErrnoException | undefined)?.code === "EPERM";
-        }
-        if (alive) {
-          throw new Error(
-            `宿主已有实例在运行 (pid=${existing.pid}, hostId=${existing.hostId})；如确认已退出请删除 ${lockPath}`,
-          );
-        }
+        // another instance may already hold a fresh lock
       }
       try {
-        unlinkSync(lockPath);
+        unlinkSync(claimPath);
       } catch {
-        // another instance may have taken over; retry atomic create
+        // ignore
       }
+      if (claimedAlive && claimedLock) throw lockSummary(lockPath, claimedLock);
+      continue;
+    }
+    try {
+      unlinkSync(claimPath);
+    } catch {
+      // ignore
     }
   }
   throw new Error(`无法获取宿主单实例锁: ${lockPath}`);

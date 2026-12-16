@@ -1,10 +1,11 @@
-import type { Approval, Session } from "@agent-console/protocol";
+import type { AllowRule, Approval, Session } from "@agent-console/protocol";
 import type { AuditRecord, HostRecordStatus, PersistedHost, PersistentStore } from "./types.js";
 
 export class MemoryPersistentStore implements PersistentStore {
   private hosts = new Map<string, PersistedHost>();
   private sessions = new Map<string, { session: Session; hostId: string }>();
   private approvals = new Map<string, { approval: Approval; hostId: string | null }>();
+  private allowRules = new Map<string, { rule: AllowRule; hostId: string | null }>();
   private audit: AuditRecord[] = [];
 
   async init(): Promise<void> {}
@@ -73,6 +74,22 @@ export class MemoryPersistentStore implements PersistentStore {
     return [...this.approvals.values()]
       .filter((a) => !allow || (a.hostId !== null && allow.has(a.hostId)))
       .map((a) => a.approval)
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  async saveAllowRule(rule: AllowRule, hostId?: string | null): Promise<void> {
+    const prev = this.allowRules.get(rule.ruleId);
+    this.allowRules.set(rule.ruleId, {
+      rule,
+      hostId: hostId ?? prev?.hostId ?? null,
+    });
+  }
+
+  async listAllowRules(hostIds?: string[]): Promise<AllowRule[]> {
+    const allow = hostIds ? new Set(hostIds) : null;
+    return [...this.allowRules.values()]
+      .filter((a) => !allow || (a.hostId !== null && allow.has(a.hostId)))
+      .map((a) => a.rule)
       .sort((a, b) => a.createdAt - b.createdAt);
   }
 

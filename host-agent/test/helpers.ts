@@ -159,25 +159,29 @@ export class FakeAdapter implements AgentAdapter {
       send: async (text: string) => {
         state.texts.push(text);
         const messageId = `m_${state.texts.length}`;
-        opts.sink({ kind: "status", status: "running", step: { kind: "thinking" } });
-        opts.sink({ kind: "message.delta", messageId, delta: text });
-        void (async () => {
-          if (text.includes("need-approval")) {
-            const req: ApprovalRequest = {
-              tool: "Bash",
-              command: text.includes("danger") ? "rm -rf /tmp/x" : text.includes("write") ? "demo.txt" : "ls -la",
-            };
-            this.approvalRequests.push(req);
-            const decision = await opts.services.requestApproval(req);
-            if (decision === "reject") {
-              opts.sink({ kind: "message.final", messageId, content: "denied", role: "assistant" });
-              opts.sink({ kind: "status", status: "idle", step: null });
-              return;
+        setTimeout(() => {
+          if (!state.alive) return;
+          opts.sink({ kind: "status", status: "running", step: { kind: "thinking" } });
+          opts.sink({ kind: "message.delta", messageId, delta: text });
+          void (async () => {
+            if (text.includes("need-approval")) {
+              const req: ApprovalRequest = {
+                tool: "Bash",
+                command: text.includes("danger") ? "rm -rf /tmp/x" : text.includes("write") ? "demo.txt" : "ls -la",
+              };
+              this.approvalRequests.push(req);
+              const decision = await opts.services.requestApproval(req);
+              if (decision === "reject") {
+                opts.sink({ kind: "message.final", messageId, content: "denied", role: "assistant" });
+                opts.sink({ kind: "status", status: "idle", step: null });
+                return;
+              }
             }
-          }
-          opts.sink({ kind: "message.final", messageId, content: `echo:${text}`, role: "assistant" });
-          opts.sink({ kind: "status", status: "idle", step: null });
-        })();
+            if (!state.alive) return;
+            opts.sink({ kind: "message.final", messageId, content: `echo:${text}`, role: "assistant" });
+            opts.sink({ kind: "status", status: "idle", step: null });
+          })();
+        }, 0);
       },
       control: async (action: ControlAction) => {
         if (action === "stop") {

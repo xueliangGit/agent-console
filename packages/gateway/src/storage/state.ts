@@ -1,4 +1,4 @@
-import type { Approval, Event, Host, Session } from "@agent-console/protocol";
+import type { AllowRule, Approval, Event, Host, Session } from "@agent-console/protocol";
 
 export interface ClientTokenInfo {
   clientId: string;
@@ -16,6 +16,8 @@ export interface SessionRingResult {
 
 export type RelayHandler = (message: unknown) => void;
 
+export type AppendEventResult = "appended" | "duplicate" | "gap";
+
 export interface GatewayStateStore {
   init(): Promise<void>;
   close(): Promise<void>;
@@ -30,7 +32,9 @@ export interface GatewayStateStore {
   getSessionSnapshot(sessionId: string): Promise<Session | null>;
   setHostApprovals(hostId: string, approvals: Approval[]): Promise<void>;
   getHostApprovals(hostId: string): Promise<Approval[]>;
-  appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<boolean>;
+  setHostAllowRules(hostId: string, allowRules: AllowRule[]): Promise<void>;
+  getHostAllowRules(hostId: string): Promise<AllowRule[]>;
+  appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<AppendEventResult>;
   getEventsAfter(sessionId: string, afterSeq: number): Promise<SessionRingResult>;
   setPairingCode(code: string, hostId: string, ttlMs: number): Promise<boolean>;
   peekPairingCode(code: string): Promise<string | null>;

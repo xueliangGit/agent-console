@@ -132,6 +132,7 @@ export interface CoreState {
   approvals: Record<string, CoreApproval>;
   allowRules: AllowRule[];
   lastSeq: Record<string, number>;
+  serverLastSeq: Record<string, number>;
   pending: Record<string, PendingCommandState>;
   me: CoreMe;
   push: "webpush" | "none";
@@ -154,6 +155,7 @@ export interface CoreCacheData {
   approvals: Record<string, CoreApproval>;
   allowRules: AllowRule[];
   lastSeq: Record<string, number>;
+  serverLastSeq?: Record<string, number>;
   me?: Partial<CoreMe>;
   push?: "webpush" | "none";
 }

@@ -20,9 +20,9 @@
 - `approvalShape`: `binomial` / `trinomial` / `none`
 - `attachExisting`、`spawn`、`diff`、`tokenUsage`、`modelSwitch`、`interrupt`、`resume`、`subagents`
 
-适配器通过 `SignalSink` 上报**原始信号**（`status`、`message.delta/final`、`tool.requested/result`、`diff.updated`、`approval.requested`、`session.ended`、`usage`、`meta`、`message.rejected` 等），由 Host Agent 的统一 reducer（`host-agent/src/state/reducer.ts`）唯一推导会话状态与事件流；适配器不得直接改写 `Session` 状态。若会话在流式输出中途被 stop 或进程退出，Host 会在写入 `session.ended` 前自动把未完成的 streaming 消息收敛为 `message.final`（`interrupted:true`，内容为已累积文本），适配器无需补发，但每次进程世代应使用不冲突的 messageId。
+适配器通过 `SignalSink` 上报**原始信号**（`status`、`message.delta/final`、`tool.requested/result`、`diff.updated`、`approval.requested`、`session.ended`、`usage`、`meta`、`message.rejected` 等），由 Host Agent 的统一 reducer（`host-agent/src/state/reducer.ts`）唯一推导会话状态与事件流；适配器不得直接改写 `Session` 状态。用户文本由 Host 调用适配器 `send` 成功后才写入 `role:"user"` 的 `message.final` 并更新标题/元信息，发送失败不落用户消息而记录 `message.rejected`。若会话在流式输出中途被 stop 或进程退出，Host 会在写入 `session.ended` 前自动把未完成的 streaming 消息收敛为 `message.final`（`interrupted:true`，内容为已累积文本），适配器无需补发，但每次进程世代应使用不冲突的 messageId。
 
-审批请求通过 `RuntimeServices.requestApproval({ tool, command, input?, risk? })` 交给 Host 的 `ApprovalManager`，返回 `"approve" | "reject" | "always_allow"`。`always_allow` 对非高危请求生成 24 小时、限定于当前会话的放行规则；高危命令会被 Host 拒绝 `always_allow`。
+审批请求通过 `RuntimeServices.requestApproval({ tool, command, input?, risk? })` 交给 Host 的 `ApprovalManager`，返回 `"approve" | "reject" | "always_allow"`。`always_allow` 对非高危请求生成 24 小时放行规则；规则的工具/命令范围由 Host 按审批内容固定（忽略客户端传入的 scope/sessionId 等范围字段），高危命令会被 Host 拒绝 `always_allow`。
 
 ## Claude Code CLI 适配器（`claude`）
 

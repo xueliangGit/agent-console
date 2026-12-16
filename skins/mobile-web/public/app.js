@@ -19,6 +19,10 @@ import {
   shortPath,
   approvalStatusLabel,
   messageHtml,
+  messageClassName,
+  messageStatusLabel,
+  roleLabel,
+  createFollowBottomController,
   allowRulesHtml,
 } from "./ui-logic.js";
 
@@ -74,6 +78,7 @@ let connectionSeq = 0;
 let lastRenderedSessionId = null;
 let lastMessageCount = -1;
 let pendingScrollToBottom = false;
+const messageFollow = createFollowBottomController();
 let toastTimer = null;
 let holdCleanup = null;
 let hiddenAt = 0;
@@ -437,6 +442,104 @@ function updateComposer() {
   hint.textContent = hintText;
 }
 
+function updateMessageElement(el, message) {
+  const nextClass = messageClassName(message);
+  if (el.className !== nextClass) el.className = nextClass;
+  if (message?.status) el.dataset.status = String(message.status);
+  else delete el.dataset.status;
+
+  const role = ["user", "assistant", "system"].includes(message?.role) ? message.role : "assistant";
+  const head = el.querySelector(".msg-head");
+  if (head) {
+    const roleEl = head.querySelector(".msg-role");
+    if (roleEl) {
+      const nextRole = roleLabel(role);
+      if (roleEl.textContent !== nextRole) roleEl.textContent = nextRole;
+    }
+    const nextStatus = messageStatusLabel(message);
+    let badge = head.querySelector(".msg-badge");
+    if (nextStatus) {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "msg-badge";
+        head.appendChild(badge);
+      }
+      if (badge.textContent !== nextStatus) badge.textContent = nextStatus;
+    } else if (badge) {
+      badge.remove();
+    }
+  }
+
+  const textEl = el.querySelector(".msg-text");
+  if (textEl) {
+    let contentEl = textEl.querySelector(".msg-content");
+    if (!contentEl) {
+      textEl.replaceChildren();
+      contentEl = document.createElement("span");
+      contentEl.className = "msg-content";
+      textEl.appendChild(contentEl);
+    }
+    const nextContent = String(message?.content ?? "");
+    if (contentEl.textContent !== nextContent) contentEl.textContent = nextContent;
+    const showCursor = !message?.final && !message?.optimistic;
+    let cursorEl = textEl.querySelector(".msg-cursor");
+    if (showCursor && !cursorEl) {
+      cursorEl = document.createElement("span");
+      cursorEl.className = "msg-cursor";
+      cursorEl.setAttribute("aria-hidden", "true");
+      cursorEl.textContent = "▍";
+      textEl.appendChild(cursorEl);
+    } else if (!showCursor && cursorEl) {
+      cursorEl.remove();
+    }
+  }
+}
+
+function createMessageElement(message) {
+  const wrapper = document.createElement("div");
+  wrapper.innerHTML = messageHtml(message);
+  return wrapper.firstElementChild;
+}
+
+function syncMessages(messagesEl, messages) {
+  if (messages.length === 0) {
+    if (!messagesEl.dataset.emptyState) {
+      messagesEl.innerHTML = `<div class="empty chat-empty">暂无消息，发送第一条消息开始会话。</div>`;
+      messagesEl.dataset.emptyState = "1";
+    }
+    return;
+  }
+  if (messagesEl.dataset.emptyState) {
+    messagesEl.innerHTML = "";
+    delete messagesEl.dataset.emptyState;
+  }
+  const byKey = new Map();
+  for (const child of [...messagesEl.children]) {
+    const key = child.getAttribute("data-message-key");
+    if (key) byKey.set(key, child);
+    else child.remove();
+  }
+  const keep = new Set();
+  messages.forEach((message, index) => {
+    const key = String(message?.key ?? `idx:${index}`);
+    let el = byKey.get(key);
+    if (el) {
+      updateMessageElement(el, message);
+    } else {
+      el = createMessageElement(message);
+      if (!el) return;
+      if (!el.getAttribute("data-message-key")) el.dataset.messageKey = key;
+      byKey.set(key, el);
+    }
+    keep.add(key);
+    const current = messagesEl.children[index];
+    if (current !== el) messagesEl.insertBefore(el, current || null);
+  });
+  for (const [key, el] of byKey) {
+    if (!keep.has(key)) el.remove();
+  }
+}
+
 function renderChat(state) {
   const session = state.sessions[selectedSessionId];
   if (!session) {
@@ -530,17 +633,14 @@ function renderChat(state) {
   const messages = data?.messages ?? [];
   const messagesEl = $("messages");
   const sameSession = lastRenderedSessionId === session.sessionId;
+  if (pendingScrollToBottom || !sameSession) messageFollow.reset();
   const prevScrollTop = messagesEl.scrollTop;
-  const nearBottom =
-    pendingScrollToBottom ||
-    !sameSession ||
-    messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight <= 120;
-  messagesEl.innerHTML =
-    messages.length === 0
-      ? `<div class="empty chat-empty">暂无消息，发送第一条消息开始会话。</div>`
-      : messages.map((message) => messageHtml(message)).join("");
-  if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-  else messagesEl.scrollTop = prevScrollTop;
+  syncMessages(messagesEl, messages);
+  if (pendingScrollToBottom || !sameSession || messageFollow.following) {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  } else if (messagesEl.scrollTop !== prevScrollTop) {
+    messagesEl.scrollTop = prevScrollTop;
+  }
   lastRenderedSessionId = session.sessionId;
   lastMessageCount = messages.length;
   pendingScrollToBottom = false;
@@ -626,6 +726,7 @@ function openSession(sessionId) {
   lastRenderedSessionId = null;
   lastMessageCount = -1;
   pendingScrollToBottom = true;
+  messageFollow.reset();
   closeModal();
   const input = $("composer-input");
   if (input) {
@@ -1689,6 +1790,7 @@ async function startCoreConnection({ mode, baseUrl, creds }) {
   lastRenderedSessionId = null;
   lastMessageCount = -1;
   pendingScrollToBottom = false;
+  messageFollow.reset();
   unsubscribe = core.subscribe(() => scheduleRender());
   $("connect-view").classList.add("hidden");
   $("main-view").classList.remove("hidden");
@@ -1864,6 +1966,40 @@ function bindEvents() {
   $("stop-btn").addEventListener("click", () => void handleSessionAction("stop"));
   $("new-session-btn").addEventListener("click", openNewSessionModal);
   $("composer").addEventListener("submit", onComposerSubmit);
+  const messagesEl = $("messages");
+  const touchY = (event) => event.touches?.[0]?.clientY ?? null;
+  messagesEl.addEventListener(
+    "touchstart",
+    (event) => messageFollow.touchStart(touchY(event)),
+    { passive: true },
+  );
+  messagesEl.addEventListener(
+    "touchmove",
+    (event) => {
+      messageFollow.touchMove(touchY(event));
+    },
+    { passive: true },
+  );
+  messagesEl.addEventListener("touchend", () => messageFollow.touchEnd(), { passive: true });
+  messagesEl.addEventListener("touchcancel", () => messageFollow.touchEnd(), { passive: true });
+  messagesEl.addEventListener(
+    "wheel",
+    (event) => {
+      messageFollow.wheel(event.deltaY);
+    },
+    { passive: true },
+  );
+  messagesEl.addEventListener(
+    "scroll",
+    () => {
+      messageFollow.onScroll({
+        scrollHeight: messagesEl.scrollHeight,
+        scrollTop: messagesEl.scrollTop,
+        clientHeight: messagesEl.clientHeight,
+      });
+    },
+    { passive: true },
+  );
   $("composer-input").addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();

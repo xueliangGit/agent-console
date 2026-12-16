@@ -229,7 +229,7 @@ describe("Core optimistic send_message", () => {
     await p;
   });
 
-  it("reuses idempotencyKey and clientMessageId when retrying after a timeout", async () => {
+  it("starts a new idempotencyKey by default and reuses it only with explicit retry after timeout", async () => {
     vi.useFakeTimers();
     try {
       const { core, ws } = await connectCore({ commandTimeoutMs: 100 });
@@ -240,27 +240,51 @@ describe("Core optimistic send_message", () => {
       await firstRejection;
       expect(core.getState().sessionData.s1?.messages ?? []).toHaveLength(0);
 
-      const second = core.sendMessage({ sessionId: "s1", text: "retry after timeout" });
-      const env2 = ws.envelopes("command").slice(-1)[0];
-      const cmd2 = env2.payload;
-      expect(cmd2.idempotencyKey).toBe(cmd1.idempotencyKey);
-      expect(cmd2.cmdId).not.toBe(cmd1.cmdId);
-      expect(cmd2.args.clientMessageId).toBe(cmd1.args.clientMessageId);
-      expect(core.getState().sessionData.s1?.messages).toHaveLength(1);
-
+      const fresh = core.sendMessage({ sessionId: "s1", text: "retry after timeout" });
+      const envFresh = ws.envelopes("command").slice(-1)[0];
+      const cmdFresh = envFresh.payload;
+      expect(cmdFresh.idempotencyKey).not.toBe(cmd1.idempotencyKey);
+      expect(cmdFresh.args.clientMessageId).not.toBe(cmd1.args.clientMessageId);
       ws.receive(
-        ackEnvelope({ refId: env2.id, command: { ...cmd2, status: "accepted", result: { sessionId: "s1" } } }),
+        ackEnvelope({ command: { ...cmdFresh, status: "accepted", result: { sessionId: "s1" } } }),
       );
       await flushMicrotasks();
-      await second;
+      await fresh;
 
-      const third = core.sendMessage({ sessionId: "s1", text: "retry after timeout" });
-      const cmd3 = ws.lastCommand();
-      expect(cmd3.idempotencyKey).not.toBe(cmd2.idempotencyKey);
-      expect(cmd3.args.clientMessageId).not.toBe(cmd2.args.clientMessageId);
-      ws.receive(ackEnvelope({ command: { ...cmd3, status: "accepted" } }));
+      const timedOut = core.sendMessage({ sessionId: "s1", text: "explicit retry only" });
+      const timedOutRejection = expect(timedOut).rejects.toMatchObject({ code: "timeout" });
+      const cmd2 = ws.lastCommand();
+      await vi.advanceTimersByTimeAsync(100);
+      await timedOutRejection;
+
+      const retried = core.sendMessage({
+        sessionId: "s1",
+        text: "explicit retry only",
+        retry: true,
+      });
+      const env3 = ws.envelopes("command").slice(-1)[0];
+      const cmd3 = env3.payload;
+      expect(cmd3.idempotencyKey).toBe(cmd2.idempotencyKey);
+      expect(cmd3.cmdId).not.toBe(cmd2.cmdId);
+      expect(cmd3.args.clientMessageId).toBe(cmd2.args.clientMessageId);
+      expect(core.getState().sessionData.s1?.messages.at(-1)).toMatchObject({
+        content: "explicit retry only",
+        status: "sending",
+      });
+
+      ws.receive(
+        ackEnvelope({ refId: env3.id, command: { ...cmd3, status: "accepted", result: { sessionId: "s1" } } }),
+      );
       await flushMicrotasks();
-      await third;
+      await retried;
+
+      const next = core.sendMessage({ sessionId: "s1", text: "explicit retry only" });
+      const cmd4 = ws.lastCommand();
+      expect(cmd4.idempotencyKey).not.toBe(cmd3.idempotencyKey);
+      expect(cmd4.args.clientMessageId).not.toBe(cmd3.args.clientMessageId);
+      ws.receive(ackEnvelope({ command: { ...cmd4, status: "accepted" } }));
+      await flushMicrotasks();
+      await next;
     } finally {
       vi.useRealTimers();
     }
@@ -295,12 +319,14 @@ describe("Core optimistic send_message", () => {
       const cmd3 = ws.lastCommand();
       await vi.advanceTimersByTimeAsync(100);
       await timedOutAssertion;
+      expect((core as any).retryFingerprints.size).toBe(1);
 
       clock.now += 120_001;
-      const expired = core.sendMessage({ sessionId: "s1", text: "ttl retry" });
+      const expired = core.sendMessage({ sessionId: "s1", text: "ttl retry", retry: true });
       const cmd4 = ws.lastCommand();
       expect(cmd4.idempotencyKey).not.toBe(cmd3.idempotencyKey);
       expect(cmd4.args.clientMessageId).not.toBe(cmd3.args.clientMessageId);
+      expect((core as any).retryFingerprints.size).toBe(0);
       ws.receive(ackEnvelope({ command: { ...cmd4, status: "accepted" } }));
       await flushMicrotasks();
       await expired;
@@ -308,6 +334,7 @@ describe("Core optimistic send_message", () => {
       vi.useRealTimers();
     }
   });
+
 });
 
 describe("Core session commands", () => {
@@ -363,6 +390,40 @@ describe("Core session commands", () => {
       core.newSession({ agent: "adapter-a", projectPath: "/tmp" }),
     ).rejects.toMatchObject({ code: "invalid_command", message: expect.stringContaining("主机") });
     expect(ws.envelopes("command")).toHaveLength(0);
+  });
+
+  it("does not merge identical newSession requests by default but reuses idempotencyKey with explicit retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const { core, ws } = await connectCore({ commandTimeoutMs: 100 });
+      const input = { agent: "adapter-a", projectPath: "/tmp/same" };
+      const first = core.newSession(input);
+      const firstRejection = expect(first).rejects.toMatchObject({ code: "timeout" });
+      const cmd1 = ws.lastCommand();
+      await vi.advanceTimersByTimeAsync(100);
+      await firstRejection;
+
+      const second = core.newSession(input);
+      const cmd2 = ws.lastCommand();
+      expect(cmd2.idempotencyKey).not.toBe(cmd1.idempotencyKey);
+      const secondRejection = expect(second).rejects.toMatchObject({ code: "timeout" });
+      await vi.advanceTimersByTimeAsync(100);
+      await secondRejection;
+
+      const retried = core.newSession({ ...input, retry: true });
+      const cmd3 = ws.lastCommand();
+      expect(cmd3.idempotencyKey).toBe(cmd2.idempotencyKey);
+      expect(cmd3.cmdId).not.toBe(cmd2.cmdId);
+      ws.receive(
+        ackEnvelope({
+          command: { ...cmd3, status: "accepted", result: { sessionId: "s-new" } },
+        }),
+      );
+      await flushMicrotasks();
+      await retried;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stop includes expectedStatus only for stoppable statuses", async () => {

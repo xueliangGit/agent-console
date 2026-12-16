@@ -14,14 +14,17 @@ import {
   capabilityEntries,
   capabilitySummary,
   connectionInfo,
+  createFollowBottomController,
   createLongPressMachine,
   escapeHtml,
   formatCountdown,
   highRiskModalHtml,
   hostStatusLabel,
   isApprovalExpired,
+  messageClassName,
   messageHtml,
   messageStatusLabel,
+  isNearMessagesBottom,
   pendingApprovalsForSession,
   sessionActions,
   sessionCardHtml,
@@ -356,6 +359,42 @@ test("allowRulesHtml lists active/revoked/expired rules with revoke only for act
   assert.equal(allowRulesHtml(null, now), "");
 });
 
+test("follow-bottom controller respects upward touch and wheel intent", () => {
+  const follow = createFollowBottomController();
+  assert.equal(follow.following, true);
+  assert.equal(isNearMessagesBottom({ scrollHeight: 1000, scrollTop: 500, clientHeight: 500 }), true);
+  assert.equal(isNearMessagesBottom({ scrollHeight: 1000, scrollTop: 497, clientHeight: 500 }), false);
+
+  follow.touchStart(300);
+  assert.equal(follow.touchMove(302), true);
+  assert.equal(follow.touchMove(310), false);
+  follow.touchEnd();
+
+  follow.reset();
+  assert.equal(follow.following, true);
+  assert.equal(follow.wheel(-12), false);
+  follow.reset();
+  assert.equal(follow.wheel(12), true);
+
+  follow.scrollAway();
+  assert.equal(follow.following, false);
+  assert.equal(
+    follow.onScroll({ scrollHeight: 1000, scrollTop: 480, clientHeight: 500 }),
+    false,
+  );
+  assert.equal(
+    follow.onScroll({ scrollHeight: 1000, scrollTop: 499, clientHeight: 500 }),
+    true,
+  );
+});
+
+test("message class helper marks streaming, optimistic and interrupted states", () => {
+  assert.match(messageClassName({ role: "user", final: true }), /msg-user/);
+  assert.match(messageClassName({ role: "assistant", final: false }), /streaming/);
+  assert.match(messageClassName({ role: "assistant", final: true, interrupted: true }), /interrupted/);
+  assert.match(messageClassName({ role: "user", optimistic: true, status: "sending" }), /optimistic/);
+});
+
 test("mobile layout uses fixed viewport shell with internal message scrolling", () => {
   const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
   const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
@@ -419,6 +458,14 @@ test("mobile app restores token expiry, clears stale errors and wires rule revok
   assert.match(app, /action === "revoke-allow"/);
   assert.match(app, /allowRulesHtml\(/);
   assert.match(app, /prevScrollTop/);
+  assert.match(app, /syncMessages\(/);
+  assert.match(app, /updateMessageElement\(/);
+  assert.match(app, /data-message-key/);
+  assert.match(app, /createFollowBottomController\(/);
+  assert.match(app, /addEventListener\(\s*"touchmove"/);
+  assert.match(app, /addEventListener\(\s*"wheel"/);
+  assert.match(app, /messageFollow\.following/);
+  assert.doesNotMatch(app, /messagesEl\.innerHTML\s*=\s*[\s\S]{0,120}messages\.map/);
 });
 
 test("long press machine requires full duration and cancels on release", () => {

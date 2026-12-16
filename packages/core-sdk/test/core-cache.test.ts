@@ -149,6 +149,7 @@ describe("Core cache", () => {
       approvals: { a1: { ...makeApproval({ status: "approved", revision: 2 }) } },
       allowRules: [makeRule()],
       lastSeq: { s1: 5 },
+      serverLastSeq: { s1: 6 },
       me: { clientId: "cached-client", hostIds: ["h1"], tokenExpiresAt: 99_999 },
       push: "webpush",
     });
@@ -173,6 +174,7 @@ describe("Core cache", () => {
     expect(state.approvals.a1?.status).toBe("approved");
     expect(state.allowRules).toHaveLength(1);
     expect(state.lastSeq).toEqual({ s1: 5 });
+    expect(state.serverLastSeq).toEqual({ s1: 6 });
     expect(state.push).toBe("webpush");
     expect(state.me).toMatchObject({
       mode: "cloud",

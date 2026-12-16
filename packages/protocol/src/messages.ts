@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AllowRuleSchema,
   ApprovalSchema,
   BootstrapSnapshotSchema,
   CommandAckSchema,
@@ -74,6 +75,7 @@ export type PongPayload = z.infer<typeof PongPayloadSchema>;
 export const SnapshotPayloadSchema = z.object({
   host: HostSchema,
   approvals: z.array(ApprovalSchema).default([]),
+  allowRules: z.array(AllowRuleSchema).default([]),
 });
 export type SnapshotPayload = z.infer<typeof SnapshotPayloadSchema>;
 

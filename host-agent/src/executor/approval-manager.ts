@@ -258,12 +258,11 @@ export class ApprovalManager {
     });
 
     if (cmd.action === "always_allow") {
-      const scope = cmd.action === "always_allow" ? cmd.args.scope : undefined;
       const rule: AllowRule = {
         ruleId: generateRuleId(now),
         sessionId: approval.sessionId,
-        tool: scope?.tool ?? approval.tool,
-        commandPattern: scope?.commandPattern ?? approval.command,
+        tool: approval.tool,
+        commandPattern: approval.command,
         sourceApprovalId: approval.approvalId,
         createdAt: now,
         expiresAt: now + (this.opts.alwaysAllowTtlMs ?? ALWAYS_ALLOW_TTL_MS),

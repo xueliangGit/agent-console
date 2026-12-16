@@ -567,6 +567,29 @@ describe("gateway WS protocol", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(clientC.count((m) => m.type === "event")).toBe(1);
 
+    // a sequence gap is rejected with details instead of being treated as a duplicate
+    hostWs.send(
+      JSON.stringify(
+        makeMessage("event", {
+          events: [
+            { seq: 6, sessionId: "s_1", ts: Date.now(), type: "message.delta", payload: { messageId: "m1", delta: "gap" } },
+          ],
+        }),
+      ),
+    );
+    const gapAck = await hostC.wait(
+      (m) => m.type === "ack" && m.payload.ok === false && m.payload.error?.code === "seq_gap",
+    );
+    expect(gapAck.type === "ack" && gapAck.payload.ok).toBe(false);
+    expect(gapAck.type === "ack" ? gapAck.payload.result : undefined).toMatchObject({
+      accepted: 0,
+      deduped: 0,
+      gaps: [{ sessionId: "s_1", expectedSeq: 3, gotSeq: 6, lastSeq: 2 }],
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(clientC.count((m) => m.type === "event")).toBe(1);
+    expect((await state.getEventsAfter("s_1", 0)).lastSeq).toBe(2);
+
     // advance ring to 4 events total with ring max 2
     hostWs.send(
       JSON.stringify(
@@ -914,7 +937,7 @@ describe("gateway WS protocol", () => {
         makeMessage("event", {
           events: [
             {
-              seq: 2,
+              seq: 1,
               sessionId: "s_relay",
               ts: Date.now(),
               type: "message.delta",
@@ -1088,6 +1111,28 @@ describe("gateway WS protocol", () => {
         m.payload.events.some((e) => e.type === "host.status" && (e.payload as any).status === "offline"),
     );
     expect(offline.type).toBe("event");
+    const clientErr = await clientC.wait(
+      (m) => m.type === "error" && m.payload.code === "host_revoked",
+    );
+    expect(clientErr.type).toBe("error");
+    if (clientErr.type === "error") {
+      expect(clientErr.payload.details).toMatchObject({ hostId: "h_rev" });
+    }
+    expect((await waitClose(clientWs)).code).toBe(4003);
+
+    const me = await fetchJson(`${addr.url}/api/me`, {
+      headers: { authorization: `Bearer ${clientToken}` },
+    });
+    expect(me.status).toBe(200);
+    expect(me.body.hostIds).toEqual([]);
+    expect(me.body.hosts).toEqual([]);
+    const resyncRevoked = await fetchJson(`${addr.url}/api/resync`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ hostId: "h_rev", afterSeq: {} }),
+    });
+    expect(resyncRevoked.status).toBe(403);
+    expect(resyncRevoked.body.error.code).toBe("host_revoked");
 
     const hosts = await fetchJson(`${addr.url}/api/hosts`, {
       headers: { authorization: `Bearer ${clientToken}` },
@@ -1242,5 +1287,106 @@ describe("gateway WS protocol", () => {
     expect(ids).toContain("a_pending_1");
     expect(ids).toContain("a_pending_2");
     expect(ids).not.toContain("a_expired");
+  });
+
+  it("propagates allow rules through snapshots, bootstrap and resync with the same approval limits", async () => {
+    const { gateway, addr, state } = await startTestGateway();
+    cleanup.push(() => gateway.stop());
+    const reg = await registerHost(addr.url, "h_rule");
+    await putPairingCode(addr.url, reg.token!, "575757");
+    const pair = await pairClient(addr.url, "575757");
+    const clientToken = pair.body.token as string;
+    const hostWs = trackWs(await connectWs(addr.wsUrl));
+    const hostC = collect(hostWs);
+    hostWs.send(JSON.stringify(makeMessage("hello", { role: "host", hostId: "h_rule", token: reg.token! })));
+    await hostC.wait((m) => m.type === "hello.ok");
+    const clientWs = trackWs(await connectWs(addr.wsUrl));
+    const clientC = collect(clientWs);
+    clientWs.send(JSON.stringify(makeMessage("hello", { role: "client", token: clientToken })));
+    await clientC.wait((m) => m.type === "hello.ok");
+
+    const rule = {
+      ruleId: "r_rule_1",
+      sessionId: "s_rule",
+      tool: "Bash",
+      commandPattern: "ls",
+      createdAt: 1_000,
+      expiresAt: Date.now() + 60_000,
+      revokedAt: null,
+    };
+    const revoked = { ...rule, ruleId: "r_rule_2", revokedAt: Date.now() };
+    hostWs.send(
+      JSON.stringify(
+        makeMessage("snapshot", {
+          host: makeHostModel("h_rule", [makeSession("s_rule", "h_rule")]),
+          approvals: [],
+          allowRules: [rule, revoked],
+        }),
+      ),
+    );
+    const snap = await clientC.wait(
+      (m) => m.type === "snapshot" && m.payload.allowRules.some((r) => r.ruleId === "r_rule_1"),
+    );
+    if (snap.type === "snapshot") {
+      expect(snap.payload.allowRules.map((r) => r.ruleId)).toEqual(["r_rule_1", "r_rule_2"]);
+      expect(snap.payload.allowRules[1]?.revokedAt).toBe(revoked.revokedAt);
+    }
+    const stored = await state.getHostAllowRules("h_rule");
+    expect(stored.map((r) => r.ruleId)).toEqual(["r_rule_1", "r_rule_2"]);
+
+    const boot = await fetchJson(`${addr.url}/api/bootstrap`, {
+      headers: { authorization: `Bearer ${clientToken}` },
+    });
+    expect(boot.status).toBe(200);
+    expect(boot.body.allowRules.map((r: { ruleId: string }) => r.ruleId)).toEqual([
+      "r_rule_1",
+      "r_rule_2",
+    ]);
+
+    const now = Date.now();
+    const approvals: Approval[] = [];
+    for (let i = 0; i < 3; i++) {
+      approvals.push({
+        ...APPROVAL,
+        approvalId: `a_pending_${i}`,
+        status: "pending",
+        expiresAt: now + 60_000,
+        createdAt: now - i,
+      });
+    }
+    approvals.push({
+      ...APPROVAL,
+      approvalId: "a_expired",
+      status: "pending",
+      expiresAt: now - 1,
+      createdAt: now - 10,
+    });
+    for (let i = 0; i < 205; i++) {
+      approvals.push({
+        ...APPROVAL,
+        approvalId: `a_resolved_${i}`,
+        status: "approved",
+        expiresAt: now + 60_000,
+        createdAt: now - 100 - i,
+      });
+    }
+    await state.setHostApprovals("h_rule", approvals);
+    const resync = await fetchJson(`${addr.url}/api/resync`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ hostId: "*", afterSeq: { s_rule: 99 } }),
+    });
+    expect(resync.status).toBe(200);
+    expect(resync.body.mode).toBe("needSnapshot");
+    expect(resync.body.approvals).toHaveLength(200);
+    const resyncIds = resync.body.approvals.map((a: Approval) => a.approvalId);
+    expect(resyncIds).toContain("a_pending_0");
+    expect(resyncIds).toContain("a_pending_1");
+    expect(resyncIds).toContain("a_pending_2");
+    expect(resyncIds).not.toContain("a_expired");
+    expect(resync.body.allowRules.map((r: { ruleId: string }) => r.ruleId)).toEqual([
+      "r_rule_1",
+      "r_rule_2",
+    ]);
   });
 });

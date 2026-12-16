@@ -520,23 +520,81 @@ export function messageStatusLabel(message) {
   return "";
 }
 
-export function messageHtml(message) {
-  const esc = escapeHtml;
+export function messageClassName(message) {
   const role = ["user", "assistant", "system"].includes(message?.role) ? message.role : "assistant";
   const classes = ["msg", `msg-${role}`];
   if (!message?.final && !message?.optimistic) classes.push("streaming");
   if (message?.interrupted) classes.push("interrupted");
   if (message?.optimistic) classes.push("optimistic");
+  return classes.join(" ");
+}
+
+export function messageHtml(message) {
+  const esc = escapeHtml;
+  const role = ["user", "assistant", "system"].includes(message?.role) ? message.role : "assistant";
   const status = messageStatusLabel(message);
   const badge = status ? `<span class="msg-badge">${esc(status)}</span>` : "";
   const cursor = !message?.final && !message?.optimistic ? `<span class="msg-cursor" aria-hidden="true">▍</span>` : "";
-  return `<article class="${classes.join(" ")}" data-message-key="${esc(message?.key ?? "")}"${message?.status ? ` data-status="${esc(message.status)}"` : ""}>
+  return `<article class="${messageClassName(message)}" data-message-key="${esc(message?.key ?? "")}"${message?.status ? ` data-status="${esc(message.status)}"` : ""}>
     <div class="msg-head">
       <span class="msg-role">${esc(roleLabel(role))}</span>
       ${badge}
     </div>
-    <div class="msg-text">${esc(message?.content ?? "")}${cursor}</div>
+    <div class="msg-text"><span class="msg-content">${esc(message?.content ?? "")}</span>${cursor}</div>
   </article>`;
+}
+
+export const MESSAGE_FOLLOW_THRESHOLD_PX = 2;
+
+export function isNearMessagesBottom(metrics, threshold = MESSAGE_FOLLOW_THRESHOLD_PX) {
+  const scrollHeight = Number(metrics?.scrollHeight ?? 0);
+  const scrollTop = Number(metrics?.scrollTop ?? 0);
+  const clientHeight = Number(metrics?.clientHeight ?? 0);
+  if (!Number.isFinite(scrollHeight) || !Number.isFinite(scrollTop) || !Number.isFinite(clientHeight)) {
+    return true;
+  }
+  return scrollHeight - scrollTop - clientHeight <= threshold;
+}
+
+export function createFollowBottomController(options = {}) {
+  const threshold = Math.max(0, Number(options.threshold ?? MESSAGE_FOLLOW_THRESHOLD_PX) || 0);
+  let following = true;
+  let touchStartY = null;
+  return {
+    get following() {
+      return following;
+    },
+    get threshold() {
+      return threshold;
+    },
+    reset() {
+      following = true;
+      touchStartY = null;
+    },
+    touchStart(clientY) {
+      touchStartY = Number.isFinite(clientY) ? Number(clientY) : null;
+    },
+    touchMove(clientY) {
+      if (touchStartY === null || !Number.isFinite(clientY)) return following;
+      if (Number(clientY) - touchStartY > 4) following = false;
+      return following;
+    },
+    touchEnd() {
+      touchStartY = null;
+    },
+    wheel(deltaY) {
+      if (Number.isFinite(deltaY) && Number(deltaY) < 0) following = false;
+      return following;
+    },
+    scrollAway() {
+      following = false;
+      return following;
+    },
+    onScroll(metrics) {
+      following = isNearMessagesBottom(metrics, threshold);
+      return following;
+    },
+  };
 }
 
 export function formatTime(ts) {

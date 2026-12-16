@@ -90,6 +90,16 @@ describe("SessionStore persistence and resync", () => {
       createdAt: Date.now(),
       revision: 1,
     });
+    store1.saveAllowRule({
+      ruleId: "r_restart1",
+      sessionId: "s_restart1",
+      tool: "Bash",
+      commandPattern: "ls",
+      sourceApprovalId: "ap_restart1",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      revokedAt: null,
+    });
     db1.close();
 
     const db2 = new HostDatabase(filename);
@@ -100,7 +110,15 @@ describe("SessionStore persistence and resync", () => {
     expect(store2.getApproval("ap_restart1")?.status).toBe("pending");
     const ev = store2.emit("s_restart1", "message.delta", { messageId: "m_2", delta: "again" });
     expect(ev.seq).toBe(3);
-    expect(store2.bootstrapSnapshot().lastSeq.s_restart1).toBe(3);
+    const snapshot = store2.bootstrapSnapshot();
+    expect(snapshot.lastSeq.s_restart1).toBe(3);
+    expect(snapshot.allowRules.map((r) => r.ruleId)).toEqual(["r_restart1"]);
+    const needSnapshot = store2.resync({ hostId: TEST_HOST_ID, afterSeq: { s_restart1: 99 } });
+    expect(needSnapshot.mode).toBe("needSnapshot");
+    expect(needSnapshot.allowRules?.map((r) => r.ruleId)).toEqual(["r_restart1"]);
+    const delta = store2.resync({ hostId: TEST_HOST_ID, afterSeq: { s_restart1: 2 } });
+    expect(delta.mode).toBe("delta");
+    expect(delta.allowRules?.map((r) => r.ruleId)).toEqual(["r_restart1"]);
     db2.close();
   });
 });
