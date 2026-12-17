@@ -73,12 +73,14 @@ writeFileSync(
   `${JSON.stringify({ name: "agent-console-host-runtime", private: true, type: "module" }, null, 2)}\n`,
 );
 
-console.log("[prepare-host] 复制 Claude hooks 转发脚本");
-const hookForwarderSource = path.join(repoRoot, "host-agent", "scripts", "claude-hook-forwarder.mjs");
-if (!existsSync(hookForwarderSource)) throw new Error(`缺少 Claude hooks 转发脚本: ${hookForwarderSource}`);
+console.log("[prepare-host] 复制 hooks 转发脚本");
 const scriptsDir = path.join(resourcesDir, "scripts");
 mkdirSync(scriptsDir, { recursive: true });
-cpSync(hookForwarderSource, path.join(scriptsDir, "claude-hook-forwarder.mjs"));
+for (const name of ["claude-hook-forwarder.mjs", "claude-external-hook-forwarder.mjs"]) {
+  const source = path.join(repoRoot, "host-agent", "scripts", name);
+  if (!existsSync(source)) throw new Error(`缺少 hooks 转发脚本: ${source}`);
+  cpSync(source, path.join(scriptsDir, name));
+}
 
 copyStatic("skins/debug-web/public", "skins/debug-web/public");
 copyStatic("skins/mobile-web/public", "skins/mobile-web/public");

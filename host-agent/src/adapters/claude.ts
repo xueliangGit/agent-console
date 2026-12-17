@@ -13,6 +13,7 @@ import {
   type Session,
   type Usage,
 } from "@agent-console/protocol";
+import { buildHookOutput } from "./hook-format.js";
 import {
   AdapterError,
   UnsupportedCapabilityError,
@@ -555,25 +556,13 @@ export class ClaudeCodeAdapter implements AgentAdapter {
                 : typeof input.file_path === "string"
                   ? input.file_path
                   : JSON.stringify(input);
-            let decision = "reject";
+            let decision: "approve" | "reject" | "always_allow" = "reject";
             try {
               decision = await services.requestApproval({ tool, command, input });
             } catch {
               decision = "reject";
             }
-            const permissionDecision = decision === "reject" ? "deny" : "allow";
-            const out = {
-              hookSpecificOutput: {
-                hookEventName: eventName,
-                permissionDecision,
-                permissionDecisionReason:
-                  decision === "reject"
-                    ? "rejected or expired on host"
-                    : decision === "always_allow"
-                      ? "always_allow on host"
-                      : "approved on host",
-              },
-            };
+            const out = buildHookOutput(eventName, decision);
             res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(out));
           } else {
             res.writeHead(200, { "content-type": "application/json" }).end("{}");

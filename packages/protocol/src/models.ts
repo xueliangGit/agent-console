@@ -287,6 +287,7 @@ export const ApprovalResolvedEventSchema = z.object({
     revision: z.number().int().positive(),
     decidedOn: z.string().optional(),
     decidedBy: z.string().optional(),
+    reason: z.string().optional(),
   }),
 });
 

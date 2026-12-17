@@ -18,6 +18,7 @@ import { generateHostId, type Host } from "@agent-console/protocol";
 import { createDefaultRegistry } from "./adapters/register-defaults.js";
 import { loadConfig, type HostConfig } from "./config.js";
 import { HostCore } from "./core.js";
+import { ExternalHookServer } from "./external-hooks/server.js";
 import { HostDatabase } from "./storage/db.js";
 import { HostCloudLink } from "./uplink/cloud-link.js";
 import { LocalGateway } from "./uplink/local-gateway.js";
@@ -194,6 +195,7 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
   core: HostCore;
   gateway: LocalGateway;
   cloudLink?: HostCloudLink;
+  externalHooks: ExternalHookServer;
   stop: () => Promise<void>;
 }> {
   mkdirSync(config.dataDir, { recursive: true });
@@ -232,6 +234,12 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
   const hostRecord: Host = core.store.hostInfo();
   db.saveHost(hostRecord);
 
+  const externalHooks = new ExternalHookServer({
+    core,
+    dataDir: config.dataDir,
+    port: config.externalHookPort ?? 0,
+  });
+
   const gateway = new LocalGateway({
     core,
     host: config.host,
@@ -241,6 +249,7 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     localToken: config.localToken,
     allowedOrigins: config.allowedOrigins,
     heartbeatIntervalMs: config.heartbeatIntervalMs,
+    externalSessionOverlay: () => externalHooks.getOverlays(),
   });
 
   let addr;
@@ -257,6 +266,16 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     chmodSync(tokenPath, 0o600);
   } catch {
     // best effort permission tightening
+  }
+
+  let hookAddr;
+  try {
+    hookAddr = await externalHooks.start();
+  } catch (err) {
+    await gateway.stop().catch(() => {});
+    releaseLock();
+    db.close();
+    throw err;
   }
 
   let cloudLink: HostCloudLink | undefined;
@@ -285,6 +304,7 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
   console.log(`[host-agent] hostId=${hostId} name=${identity.name}`);
   console.log(`[host-agent] debug-web: ${addr.url}/  ws: ${addr.wsUrl}（本机鉴权已启用，令牌见 local-token）`);
   console.log(`[host-agent] dataDir=${config.dataDir}`);
+  console.log(`[host-agent] external-hooks: ${hookAddr.url}（发现文件 ${hookAddr.discoveryPath}）`);
   console.log(`[host-agent] pairing code=${pairing.code} expiresAt=${new Date(pairing.expiresAt).toISOString()} (已写入 pairing.json)`);
   console.log(`[host-agent] adapters=${JSON.stringify(probes)}`);
 
@@ -293,12 +313,13 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     if (stopped) return;
     stopped = true;
     await cloudLink?.stop();
+    await externalHooks.stop();
     await gateway.stop();
     await core.dispose();
     db.close();
     releaseLock();
   };
-  return { core, gateway, cloudLink, stop };
+  return { core, gateway, cloudLink, externalHooks, stop };
 }
 
 const isEntrypoint =

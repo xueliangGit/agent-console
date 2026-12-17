@@ -25,6 +25,14 @@ input, select, textarea { width: 100%; background: var(--bg); color: var(--text)
 textarea { resize: vertical; min-height: 64px; }
 textarea:disabled { opacity: 0.5; cursor: not-allowed; }
 .approval-card .note { margin-top: 6px; font-size: 12px; color: var(--red); }
+.approval-card .reject-reason-row { margin-top: 6px; }
+.approval-card .reject-reason-row input { padding: 4px 6px; font-size: 12px; }
+.local-origin-external { color: var(--purple); border-color: var(--purple); }
+.local-approval-result { margin-top: 6px; padding: 4px 6px; border-radius: 4px; font-size: 11px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); word-break: break-word; }
+.local-approval-result.approval-status-rejected { color: #ffb3ad; border-color: var(--red); }
+.local-approval-result.approval-status-expired { color: #f3d58a; border-color: var(--amber); }
+.local-approval-result.approval-status-approved { color: var(--green); border-color: var(--green); }
+.local-session-card .approval-card { margin-top: 6px; margin-bottom: 0; }
 .topbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 5; }
 .brand { display: flex; align-items: center; gap: 8px; }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); display: inline-block; }

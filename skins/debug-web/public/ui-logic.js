@@ -53,25 +53,38 @@ export function approvalCanAlwaysAllow(approval) {
 
 export function approvalCardHtml(a) {
   const esc = escapeHtml;
+  const sessionAttr = a.sessionId ? ` data-session-id="${esc(a.sessionId)}"` : "";
   const actions = [
-    `<button class="primary" data-action="approve" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}">批准</button>`,
-    `<button class="danger" data-action="reject" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}">拒绝</button>`,
+    `<button class="primary" data-action="approve" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}"${sessionAttr}>批准</button>`,
+    `<button class="danger" data-action="reject" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}"${sessionAttr}>拒绝</button>`,
   ];
   if (approvalCanAlwaysAllow(a)) {
     actions.push(
-      `<button class="warn" data-action="always_allow" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}">总是允许(24h)</button>`,
+      `<button class="warn" data-action="always_allow" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}"${sessionAttr}>总是允许(24h)</button>`,
     );
   }
   const note = approvalCanAlwaysAllow(a)
     ? ""
     : `<div class="note">高危命令不可自动放行，仅支持批准或拒绝。</div>`;
-  return `<div class="approval-card ${a.risk === "high" ? "high" : ""}">
+  return `<div class="approval-card ${a.risk === "high" ? "high" : ""}" data-approval-card="${esc(a.approvalId)}">
       <div><strong>待审批</strong> · ${esc(a.tool)} · 风险 <span class="badge">${esc(a.risk)}</span> · rev ${esc(a.revision)} · ${esc(a.approvalId)}</div>
       <div class="cmd">${esc(a.command)}</div>
       <div class="muted">过期时间 ${esc(new Date(a.expiresAt).toLocaleTimeString())}</div>
       <div class="actions">${actions.join("")}</div>
+      <div class="reject-reason-row"><input type="text" class="reject-reason-input" data-reject-reason="${esc(a.approvalId)}" placeholder="拒绝原因（可选）" /></div>
       ${note}
     </div>`;
+}
+
+export function approvalResultLabel(info) {
+  if (!info) return "";
+  if (info.status === "approved") {
+    return info.decidedOn === "allow_rule" ? "已自动允许" : "已批准";
+  }
+  if (info.status === "rejected") return "已拒绝";
+  if (info.status === "expired") return "已过期 / 等待超时";
+  if (info.status === "pending") return "待审批";
+  return String(info.status || "未知");
 }
 
 function findOpenMessage(messages, messageId) {
@@ -334,6 +347,8 @@ const EVIDENCE_LABELS = {
   "event-old": "事件已过期",
   "no-event-evidence": "无 event 记录",
   "compacting": "正在压缩上下文",
+  "external-hook": "外部 hook",
+  "external-hook-approval": "外部 hook 审批",
 };
 
 export function localEvidenceText(evidence) {
@@ -341,34 +356,65 @@ export function localEvidenceText(evidence) {
   return evidence.map((item) => EVIDENCE_LABELS[item] ?? String(item)).join(" / ");
 }
 
-export function localSessionCardHtml(session, now = Date.now()) {
+export function localSessionCardHtml(session, now = Date.now(), approvals = []) {
   const esc = escapeHtml;
   const s = session || {};
   const meta = localCliMeta(s.cli);
   const status = s.status || "unknown";
   const statusLabel = localStatusLabel(status);
-  const waitingApproval = status === "waiting_approval" && s.needsApproval === true;
+  const external = s.origin === "external-terminal";
+  const mergedApprovals = new Map();
+  for (const item of Array.isArray(s.pendingApprovals) ? s.pendingApprovals : []) {
+    if (item?.approvalId) mergedApprovals.set(item.approvalId, item);
+  }
+  for (const item of Array.isArray(approvals) ? approvals : []) {
+    if (item?.approvalId) mergedApprovals.set(item.approvalId, item);
+  }
+  const approvalList = [...mergedApprovals.values()];
+  const pendingApprovals = approvalList.filter((a) => a.status === "pending");
+  const lastApproval =
+    approvalList.filter((a) => a.status !== "pending").slice(-1)[0] || s.lastApproval || null;
+  const waitingApproval =
+    pendingApprovals.length > 0 || (status === "waiting_approval" && s.needsApproval === true);
   const progressText = localSessionProgressText(s);
   const evidenceText = localEvidenceText(s.evidence);
   const cwd = s.projectPath || s.cwd || "";
   const relative = formatRelativeTime(s.lastActivityAt || s.updatedAt, now);
   const approvalLine =
-    waitingApproval
-      ? `<div class="local-approval"><span class="alert-mark">!</span>需要确认审批${s.approvalHint ? ` · ${esc(s.approvalHint)}` : ""}</div>`
-      : s.approvalKnown
-        ? `<div class="local-note">审批：当前无待确认项</div>`
-        : `<div class="local-note">审批：无法从本地元数据判断</div>`;
+    pendingApprovals.length > 0
+      ? `<div class="local-approval"><span class="alert-mark">!</span>需要确认审批${pendingApprovals[0].tool ? ` · ${esc(pendingApprovals[0].tool)}` : ""}${s.approvalHint ? ` · ${esc(s.approvalHint)}` : ""}</div>
+        ${pendingApprovals
+          .map((a) =>
+            approvalCardHtml({
+              ...a,
+              sessionId: a.sessionId || s.hostSessionId || "",
+            }),
+          )
+          .join("")}`
+      : waitingApproval
+        ? `<div class="local-approval"><span class="alert-mark">!</span>需要确认审批${s.approvalHint ? ` · ${esc(s.approvalHint)}` : ""}</div>`
+        : s.approvalKnown
+          ? `<div class="local-note">审批：当前无待确认项</div>`
+          : `<div class="local-note">审批：无法从本地元数据判断</div>`;
+  const lastApprovalHtml =
+    lastApproval && (external || lastApproval.status === "rejected" || lastApproval.status === "expired")
+      ? `<div class="local-approval-result approval-status-${esc(lastApproval.status)}">最近审批（${esc(lastApproval.tool || "工具")}）：${esc(approvalResultLabel(lastApproval))}${lastApproval.reason ? ` · 原因 ${esc(lastApproval.reason)}` : ""}${lastApproval.status === "expired" ? " · 已回落终端权限弹窗" : ""}</div>`
+      : "";
+  const externalNote = external
+    ? `<div class="local-note">来源：外部终端会话（由终端进程管理，权限请求经本机 hooks 转发）</div>`
+    : "";
   const actionHtml =
     s.resumable && !s.importBlockedReason
       ? `<button type="button" class="primary local-import-btn" data-action="import-local" data-local-id="${esc(s.id)}">导入/续聊</button>`
       : `<div class="local-blocked">${esc(s.importBlockedReason || "当前无法导入/续聊")}</div>`;
-  return `<div class="local-session-card ${waitingApproval ? "needs-approval" : ""} ${s.stale ? "stale" : ""}" data-local-id="${esc(s.id)}">
+  return `<div class="local-session-card ${waitingApproval ? "needs-approval" : ""} ${s.stale ? "stale" : ""} ${external ? "external-terminal" : ""}" data-local-id="${esc(s.id)}"${s.hostSessionId ? ` data-host-session-id="${esc(s.hostSessionId)}"` : ""}>
     <div class="row">
       <div class="local-cli">
         <span class="cli-icon cli-${esc(s.cli)}">${esc(meta.icon)}</span>
         <span class="cli-name">${esc(meta.name)}</span>
       </div>
       <div class="local-badges">
+        ${external ? `<span class="badge local-origin-external">外部终端</span>` : ""}
         ${s.stale ? `<span class="badge local-stale">残留</span>` : ""}
         <span class="badge status-${esc(status)} local-status-${esc(status)}">${esc(statusLabel)}</span>
       </div>
@@ -376,7 +422,9 @@ export function localSessionCardHtml(session, now = Date.now()) {
     <div class="local-title">${esc(s.title || s.sessionId || "未命名会话")}</div>
     ${cwd ? `<div class="sub local-cwd" title="${esc(cwd)}">${esc(cwd)}</div>` : `<div class="sub muted">未记录项目路径</div>`}
     ${progressText ? `<div class="sub">进度：${esc(progressText)}</div>` : `<div class="sub muted">暂无进度计数</div>`}
+    ${externalNote}
     ${approvalLine}
+    ${lastApprovalHtml}
     ${s.stale ? `<div class="local-note">残留记录：不计为运行中或待审批（${esc(evidenceText || "依据不足")}）</div>` : ""}
     <div class="sub muted">最后活动 ${esc(relative)} · 来源 ${esc(s.statusSource || "未知")}${evidenceText ? ` · 依据 ${esc(evidenceText)}` : ""}</div>
     <div class="local-actions">${actionHtml}</div>

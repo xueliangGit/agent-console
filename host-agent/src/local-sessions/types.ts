@@ -1,3 +1,29 @@
+export interface LocalSessionApprovalInfo {
+  approvalId: string;
+  sessionId: string;
+  tool: string;
+  command: string;
+  risk: string;
+  status: string;
+  revision: number;
+  expiresAt: number;
+  createdAt: number;
+  reason?: string;
+  decidedOn?: string;
+}
+
+export interface LocalExternalSessionOverlay {
+  externalSessionId: string;
+  hostSessionId: string;
+  cli: string;
+  title?: string;
+  projectPath?: string;
+  pid?: number;
+  updatedAt: number;
+  pendingApprovals: LocalSessionApprovalInfo[];
+  lastApproval?: LocalSessionApprovalInfo;
+}
+
 export const LOCAL_CLI_IDS = [
   "claude",
   "cbc",
@@ -66,6 +92,10 @@ export interface LocalSession {
   resumable: boolean;
   importBlockedReason?: string;
   notes?: string;
+  origin?: "external-terminal";
+  hostSessionId?: string;
+  pendingApprovals?: LocalSessionApprovalInfo[];
+  lastApproval?: LocalSessionApprovalInfo;
 }
 
 export interface ProcessEntry {

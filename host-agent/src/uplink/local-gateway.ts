@@ -18,9 +18,13 @@ import {
 import type { HostCore } from "../core.js";
 import { scanLocalSessions } from "../local-sessions/scanner.js";
 import type {
+  LocalCliId,
+  LocalExternalSessionOverlay,
+  LocalSession,
   LocalSessionScanOptions,
   LocalSessionScanResult,
 } from "../local-sessions/types.js";
+import { LOCAL_CLI_DISPLAY_NAMES } from "../local-sessions/types.js";
 
 export interface LocalGatewayOptions {
   core: HostCore;
@@ -34,6 +38,132 @@ export interface LocalGatewayOptions {
   heartbeatJitterMs?: number;
   homeDir?: string;
   localSessionsScanner?: (options: LocalSessionScanOptions) => Promise<LocalSessionScanResult>;
+  externalSessionOverlay?: () => LocalExternalSessionOverlay[];
+}
+
+const EXTERNAL_SESSION_BLOCK_REASON = "外部终端会话由终端进程管理，无法直接导入";
+
+function approvalHintFor(overlay: LocalExternalSessionOverlay): string | undefined {
+  const pending = overlay.pendingApprovals.find((a) => a.status === "pending");
+  return pending ? `${pending.tool} · ${pending.command}` : undefined;
+}
+
+function applyExternalOverlay(session: LocalSession, overlay: LocalExternalSessionOverlay): LocalSession {
+  const pending = overlay.pendingApprovals ?? [];
+  const hasPending = pending.length > 0;
+  const hint = approvalHintFor(overlay);
+  return {
+    ...session,
+    ...(overlay.title ? { title: overlay.title } : {}),
+    ...(overlay.projectPath ? { projectPath: overlay.projectPath, cwd: overlay.projectPath } : {}),
+    origin: "external-terminal",
+    hostSessionId: overlay.hostSessionId,
+    pendingApprovals: pending,
+    ...(overlay.lastApproval ? { lastApproval: overlay.lastApproval } : {}),
+    resumable: false,
+    importBlockedReason: EXTERNAL_SESSION_BLOCK_REASON,
+    approvalKnown: true,
+    needsApproval: hasPending,
+    ...(hint ? { approvalHint: hint } : {}),
+    status: hasPending ? "waiting_approval" : session.status,
+    statusSource: "external-hook",
+    stale: false,
+    evidence: hasPending
+      ? [...new Set([...session.evidence, "external-hook-approval"])]
+      : [...new Set([...session.evidence, "external-hook"])],
+  };
+}
+
+function buildExternalSyntheticSession(overlay: LocalExternalSessionOverlay): LocalSession {
+  const pending = overlay.pendingApprovals ?? [];
+  const hint = approvalHintFor(overlay);
+  const cli = overlay.cli as LocalCliId;
+  const projectPath = overlay.projectPath;
+  return {
+    id: `${overlay.cli}:${overlay.externalSessionId}`,
+    cli,
+    cliDisplayName: LOCAL_CLI_DISPLAY_NAMES[cli] ?? overlay.cli,
+    sessionId: overlay.externalSessionId,
+    title: overlay.title || "外部终端会话",
+    ...(projectPath ? { projectPath, cwd: projectPath } : {}),
+    status: pending.length > 0 ? "waiting_approval" : "running",
+    statusSource: "external-hook",
+    evidence: pending.length > 0 ? ["external-hook", "external-hook-approval"] : ["external-hook"],
+    approvalKnown: true,
+    needsApproval: pending.length > 0,
+    ...(hint ? { approvalHint: hint } : {}),
+    stale: false,
+    updatedAt: overlay.updatedAt,
+    lastActivityAt: overlay.updatedAt,
+    createdAt: overlay.updatedAt,
+    resumable: false,
+    importBlockedReason: EXTERNAL_SESSION_BLOCK_REASON,
+    origin: "external-terminal",
+    hostSessionId: overlay.hostSessionId,
+    pendingApprovals: pending,
+    ...(overlay.lastApproval ? { lastApproval: overlay.lastApproval } : {}),
+  };
+}
+
+function mergeExternalOverlays(
+  result: LocalSessionScanResult,
+  overlays: LocalExternalSessionOverlay[],
+  options: { clis?: string[] },
+): LocalSessionScanResult {
+  if (overlays.length === 0) return result;
+  const allowedClis = options.clis?.length
+    ? new Set(options.clis.map((c) => c.trim().toLowerCase()).filter(Boolean))
+    : undefined;
+  const relevant = overlays.filter(
+    (overlay) => !allowedClis || allowedClis.has(overlay.cli.toLowerCase()),
+  );
+  if (relevant.length === 0) return result;
+
+  const byKey = new Map<string, LocalExternalSessionOverlay>();
+  for (const overlay of relevant) {
+    byKey.set(`${overlay.cli}\u0000${overlay.externalSessionId}`, overlay);
+  }
+  const matched = new Set<LocalExternalSessionOverlay>();
+  const sessions = result.sessions.map((session) => {
+    const overlay = byKey.get(`${session.cli}\u0000${session.sessionId}`);
+    if (!overlay) return session;
+    matched.add(overlay);
+    return applyExternalOverlay(session, overlay);
+  });
+
+  const offset = result.offset ?? 0;
+  const synthetic: LocalSession[] = [];
+  if (offset === 0) {
+    for (const overlay of relevant) {
+      if (matched.has(overlay)) continue;
+      synthetic.push(buildExternalSyntheticSession(overlay));
+    }
+  }
+  if (synthetic.length === 0) {
+    if (sessions.every((s, i) => s === result.sessions[i])) return result;
+    return { ...result, sessions };
+  }
+
+  const mergedSessions = [...synthetic, ...sessions];
+  const counts = { ...result.counts };
+  for (const overlay of relevant) {
+    if (matched.has(overlay)) continue;
+    if (offset === 0) counts[overlay.cli] = (counts[overlay.cli] ?? 0) + 1;
+  }
+  const added = synthetic.length;
+  const total = result.total + added;
+  const returned = mergedSessions.length;
+  counts.total = total;
+  const hasMore = offset + returned < total;
+  return {
+    ...result,
+    sessions: mergedSessions,
+    counts,
+    total,
+    returned,
+    hasMore,
+    truncated: result.truncated || hasMore,
+  };
 }
 
 export interface LocalGatewayAddress {
@@ -317,8 +447,10 @@ export class LocalGateway {
         ...(limit !== undefined ? { limit } : {}),
         ...(offset !== undefined ? { offset } : {}),
       });
+      const overlays = this.options.externalSessionOverlay?.() ?? [];
+      const merged = mergeExternalOverlays(result, overlays, { clis });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(result));
+      res.end(JSON.stringify(merged));
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/bootstrap") {

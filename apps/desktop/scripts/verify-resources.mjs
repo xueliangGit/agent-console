@@ -30,6 +30,7 @@ export function verifyResources(
   requireFile("host-agent/dist/main.js");
   requireFile("host-agent/package.json");
   requireFile("scripts/claude-hook-forwarder.mjs");
+  requireFile("scripts/claude-external-hook-forwarder.mjs");
   requireFile("packages/core-sdk/dist/browser/core-sdk.js");
   requireFile("skins/debug-web/public/index.html");
   requireFile("skins/mobile-web/public/index.html");
@@ -72,6 +73,7 @@ export function verifyResources(
       "node runtime",
       "host-agent",
       "scripts/claude-hook-forwarder.mjs",
+      "scripts/claude-external-hook-forwarder.mjs",
       "node-pty native addon",
       "core-sdk browser bundle",
       "debug-web & mobile-web skins",

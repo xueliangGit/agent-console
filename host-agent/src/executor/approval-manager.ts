@@ -23,6 +23,11 @@ export interface DecideResult {
   error?: ErrorInfo;
 }
 
+export interface ApprovalOutcome {
+  decision: ApprovalDecision | "expired";
+  approval: Approval;
+}
+
 export class ApprovalManager {
   private waiters = new Map<string, Waiter>();
   private sweepTimer: NodeJS.Timeout;
@@ -59,6 +64,16 @@ export class ApprovalManager {
   }
 
   requestApproval(sessionId: string, req: ApprovalRequest): Promise<ApprovalDecision> {
+    return this.requestApprovalDetailed(sessionId, req).then((outcome) =>
+      outcome.decision === "expired" ? "reject" : outcome.decision,
+    );
+  }
+
+  requestApprovalDetailed(
+    sessionId: string,
+    req: ApprovalRequest,
+    opts: { onCreated?: (approval: Approval) => void } = {},
+  ): Promise<ApprovalOutcome> {
     const now = this.now();
     const risk = req.risk ?? this.assessRisk(req.tool, req.command);
 
@@ -79,6 +94,7 @@ export class ApprovalManager {
         };
         this.store.saveApproval(pending);
         this.store.emit(sessionId, "approval.requested", { approval: pending });
+        opts.onCreated?.(pending);
         const decided: Approval = {
           ...pending,
           status: "approved",
@@ -94,8 +110,9 @@ export class ApprovalManager {
           revision: decided.revision,
           decidedOn: "allow_rule",
           decidedBy: "host",
+          reason: decided.reason,
         });
-        return Promise.resolve("approve");
+        return Promise.resolve({ decision: "approve", approval: decided });
       }
     }
 
@@ -113,6 +130,7 @@ export class ApprovalManager {
     };
     this.store.saveApproval(approval);
     this.store.emit(sessionId, "approval.requested", { approval });
+    opts.onCreated?.(approval);
 
     return new Promise<ApprovalDecision | "expired">((resolve) => {
       const timer = setTimeout(() => {
@@ -120,10 +138,13 @@ export class ApprovalManager {
       }, Math.max(0, approval.expiresAt - now));
       timer.unref?.();
       this.waiters.set(approvalId, { resolve, timer });
-    }).then((decision) => (decision === "expired" ? "reject" : decision));
+    }).then((decision) => ({
+      decision,
+      approval: this.store.getApproval(approvalId) ?? approval,
+    }));
   }
 
-  private expireApproval(approvalId: string): void {
+  expireApproval(approvalId: string): void {
     const approval = this.store.getApproval(approvalId);
     if (!approval || approval.status !== "pending") return;
     const expired: Approval = {
@@ -141,6 +162,7 @@ export class ApprovalManager {
       revision: expired.revision,
       decidedOn: "expired",
       decidedBy: "host",
+      reason: expired.reason,
     });
     const waiter = this.waiters.get(approvalId);
     if (waiter) {
@@ -243,6 +265,7 @@ export class ApprovalManager {
       revision: decided.revision,
       decidedOn: decided.decidedOn,
       decidedBy: decided.decidedBy,
+      ...(decided.reason !== undefined ? { reason: decided.reason } : {}),
     });
 
     if (cmd.action === "always_allow") {

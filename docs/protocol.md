@@ -95,9 +95,28 @@ Command 动作（8，含评审新增 `revoke_allow`）：`send_message`、`appro
 | `GET` | `/api/health` | 无 | 主机信息、协议版本、已注册适配器摘要（仍需可信 Host/Origin） |
 | `GET` | `/api/probes` | 本地 token | `{adapters:[{id, displayName, capabilities, probe, discovered}]}`，移动端新建会话据此展示适配器能力（不硬编码名称） |
 | `GET` | `/api/bootstrap`、`POST /api/resync` | 本地 token | 与云端同形状的同步接口 |
-| `GET` | `/api/local-sessions` | 本地 token | 只读发现本机 8 个 CLI（claude、cbc、qodercli、agy、dsh、opencode、codex、gemini）已有/运行中会话；支持 `cli`（逗号分隔筛选）、`refresh`（`1`/`true`/`yes` 跳过 2s 缓存）、`limit`（每页条数，默认 100，最大 5000）与 `offset`（跳过条数，默认 0）；返回 `{generatedAt, sessions, errors, counts, partial, total, returned, offset, limit, truncated, hasMore}`，其中 `counts` 为分页前各 CLI 及 `counts.total` 的总发现数，`sessions` 为当前页，`truncated`/`hasMore` 表示 `offset + returned < total`；与 Host 自身会话区分；仅元数据（无正文），`waiting_approval`/`needsApproval` 仅在有明确证据时设置（如 Claude `sessions/<pid>.json` 的 `waiting`+`waitingFor` 权限且 pid 存活、socket 存在），残留会话标记 `stale` |
+| `GET` | `/api/local-sessions` | 本地 token | 只读发现本机 8 个 CLI（claude、cbc、qodercli、agy、dsh、opencode、codex、gemini）已有/运行中会话；支持 `cli`（逗号分隔筛选）、`refresh`（`1`/`true`/`yes` 跳过 2s 缓存）、`limit`（每页条数，默认 100，最大 5000）与 `offset`（跳过条数，默认 0）；返回 `{generatedAt, sessions, errors, counts, partial, total, returned, offset, limit, truncated, hasMore}`，其中 `counts` 为分页前各 CLI 及 `counts.total` 的总发现数，`sessions` 为当前页，`truncated`/`hasMore` 表示 `offset + returned < total`；与 Host 自身会话区分；仅元数据（无正文），`waiting_approval`/`needsApproval` 仅在有明确证据时设置（如 Claude `sessions/<pid>.json` 的 `waiting`+`waitingFor` 权限且 pid 存活、socket 存在），残留会话标记 `stale`；外部 hooks 入口登记的会话会合并覆盖 `origin:"external-terminal"`、`hostSessionId`、`pendingApprovals`、`lastApproval`、`approvalKnown`/`needsApproval`/`approvalHint`、`statusSource:"external-hook"`、`evidence:["external-hook","external-hook-approval"]`、`resumable:false` 与 `importBlockedReason`，未匹配到本机扫描结果的外部会话在 `offset=0` 时以合成条目追加并计入 `counts/total` |
 | `GET` | `/sdk/core-sdk.js` | 无 | 读取 `AGENT_CONSOLE_SDK_BUNDLE`（默认 `packages/core-sdk/dist/browser/core-sdk.js`），未构建返回 404 文案 |
 | `GET` | `/ws` | 本地 token（Bearer / `x-agent-console-token` / `?token=`） | 本地客户端 WebSocket，仍校验 Host/Origin |
 | `GET` | `/*` | 无（HTML 注入本地 token meta） | `AGENT_CONSOLE_STATIC_DIR` 静态目录（默认 debug-web，可切移动端 PWA），无扩展名回退 `index.html`，防目录穿越 |
 
 本地网关 token 可通过 `AGENT_CONSOLE_LOCAL_TOKEN` 固定；未设置时每次启动随机生成。无论固定或随机，启动时都会把当前 token 写入 `<dataDir>/local-token`（mode 0600）——固定值不自动轮换，随机值重启后变化——并在页面 HTML 注入同值 meta；页面/app.js 从 `<meta name="agent-console-local-token">` 读取并自动附加到 API/WS；`AGENT_CONSOLE_ALLOWED_ORIGINS` 可配置额外允许来源（其主机名同时用于 Host 头校验）。本地网关通过 WS 推送 `event` 与 `ack refId:"session.update"`（会话状态增量），与云端协议兼容。
+
+### 6.5 外部终端 hooks 审批入口（`host-agent/src/external-hooks/server.ts`，仅 `127.0.0.1`）
+
+Host 启动时额外创建一个仅监听回环地址的外部 hooks HTTP 服务（默认随机端口，`AGENT_CONSOLE_EXTERNAL_HOOK_PORT` 可指定 0–65535；非法值启动报错），用于审批中控台之外启动的 Claude 终端会话。数据目录 `<dataDir>` 下写入：
+
+- `external-hooks.json`（mode `0600`，发现文件）：`{version:1, protocol:"agent-console-external-hooks-v1", url:"http://127.0.0.1:<port>/hook", tokenFile:"external-hooks-token", tokenPath:"<abs>", pid, startedAt, supportedEvents:["PermissionRequest","PreToolUse"]}`；不包含 token 明文。
+- `external-hooks-token`（mode `0600`）：随机 token。token 不进入 Host 日志、发现文件或界面；退出/停止时清理发现与 token 文件，并让其登记会话的未决审批过期（`expired`）。
+
+HTTP 契约（`POST /hook` 或 `/v1/hook`）：
+
+- 鉴权：`x-agent-console-hook-token: <token>` 或 `Authorization: Bearer <token>`；缺失/错误返回 401。带 `Origin` 头的请求一律拒绝（403）。请求体上限 1MB（超出 413），非法 JSON 返回 400，仅接受 POST。
+- 请求体为 Claude Code hook stdin JSON（`hook_event_name`、`session_id`、`cwd`、`tool_name`、`tool_input`、`permission_mode` 等）；未知事件返回 200 `{}`。
+- `PreToolUse`：登记/更新外部会话元数据（`session_id`/cwd/脱敏后的工具摘要、标题），不创建审批、不输出决定；返回 200 `{}`。
+- `PermissionRequest`：调用 Host 审批管理器创建正式 Approval（归属该外部会话的 synthetic Host 会话，`approval.requested` 进入通用事件流，会话进入 `waiting_approval` 并同步 `pendingApprovals`；审批不结束会话，不发送 `session.ended`）。用户通过 debug-web 或移动端 `approve/reject/always_allow` 决定后：
+  - 允许/总是允许：200，`{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`；
+  - 拒绝：200，`{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"<原因>"}}}`；
+  - 等待超时或 Host 关闭导致审批过期：204 无响应体（forwarder 不输出，Claude 回落终端权限弹窗）；会话随后回到运行状态，审批以 `expired` 记录。
+- `approval.resolved` 事件载荷包含 `reason`（拒绝原因或规则说明）与 `decidedOn`（`"approve"`/`"reject"`/`"always_allow"`/`"allow_rule"`/`"expired"` 等），供本机会话列表与客户端展示最近审批结果。
+- 内部 `PreToolUse` 的 hook 输出保持 `permissionDecision`（`allow`/`deny`），`PermissionRequest` 使用 `decision.behavior`；外部 forwarder 对不可达/缺失发现文件/鉴权失败/超时/204/非 200/响应解析失败均 exit 0 且 stdout 为空（fail-to-terminal），不阻塞外部终端。

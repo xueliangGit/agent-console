@@ -14,10 +14,24 @@ const url = process.env.HOST_AGENT_HOOK_URL;
 const token = process.env.HOST_AGENT_HOOK_TOKEN || "";
 
 function deny(eventName, reason) {
+  const prefix = {
+    hookEventName: eventName,
+  };
+  if (eventName === "PermissionRequest") {
+    process.stdout.write(
+      JSON.stringify({
+        hookSpecificOutput: {
+          ...prefix,
+          decision: { behavior: "deny", message: reason },
+        },
+      }),
+    );
+    return;
+  }
   process.stdout.write(
     JSON.stringify({
       hookSpecificOutput: {
-        hookEventName: eventName,
+        ...prefix,
         permissionDecision: "deny",
         permissionDecisionReason: reason,
       },

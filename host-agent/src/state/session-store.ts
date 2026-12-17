@@ -46,6 +46,7 @@ export interface CreateSessionInput {
   titleSource?: Session["titleSource"];
   localUser?: string;
   capabilities: Session["capabilities"];
+  extra?: Session["extra"];
 }
 
 export class SessionStore {
@@ -127,6 +128,7 @@ export class SessionStore {
       titleSource: input.titleSource ?? "auto",
       capabilities: input.capabilities,
       localUser: input.localUser,
+      extra: input.extra,
       dangerMode: false,
     });
     // re-parse to apply defaults on partial capability objects

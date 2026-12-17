@@ -5,6 +5,7 @@ import {
   applyMessageEvent,
   approvalCanAlwaysAllow,
   approvalCardHtml,
+  approvalResultLabel,
   buildEndedInfo,
   canResumeSession,
   createThrottler,
@@ -359,6 +360,140 @@ describe("debug-web approval rendering", () => {
     assert.match(html, /高危命令不可自动放行/);
     assert.match(html, /data-action="approve"/);
     assert.match(html, /data-action="reject"/);
+  });
+
+  it("wires session id and reject reason input into approval cards", () => {
+    const html = approvalCardHtml({ ...base, sessionId: "s_ext<1>" });
+    assert.match(html, /data-approval-card="a_1"/);
+    assert.match(html, /data-action="approve"[^>]*data-session-id="s_ext&lt;1&gt;"/);
+    assert.match(html, /data-action="reject"[^>]*data-session-id="s_ext&lt;1&gt;"/);
+    assert.match(html, /class="reject-reason-input"/);
+    assert.match(html, /拒绝原因/);
+    assert.equal(approvalResultLabel({ status: "approved" }), "已批准");
+    assert.equal(approvalResultLabel({ status: "approved", decidedOn: "allow_rule" }), "已自动允许");
+    assert.equal(approvalResultLabel({ status: "rejected" }), "已拒绝");
+    assert.equal(approvalResultLabel({ status: "expired" }), "已过期 / 等待超时");
+    assert.equal(approvalResultLabel({ status: "pending" }), "待审批");
+  });
+});
+
+describe("debug-web external terminal sessions", () => {
+  const now = 2_000_000_000_000;
+  const external = {
+    id: "claude:ext-1",
+    cli: "claude",
+    sessionId: "ext-1",
+    title: "Deploy <prod>",
+    projectPath: "/tmp/ext",
+    origin: "external-terminal",
+    hostSessionId: "s_ext",
+    status: "waiting_approval",
+    statusSource: "external-hook",
+    evidence: ["external-hook", "external-hook-approval"],
+    approvalKnown: true,
+    needsApproval: true,
+    approvalHint: "Bash: rm -rf /tmp/x",
+    stale: false,
+    updatedAt: now - 1000,
+    lastActivityAt: now - 1000,
+    resumable: false,
+    importBlockedReason: "外部终端会话由终端进程管理，无法直接导入",
+    pendingApprovals: [
+      {
+        approvalId: "a_ext",
+        tool: "Bash",
+        command: "echo <danger>",
+        risk: "high",
+        status: "pending",
+        revision: 2,
+        expiresAt: now + 60_000,
+      },
+    ],
+  };
+
+  it("renders external terminal badge, approval card and source note without import", () => {
+    const html = localSessionCardHtml(external, now, [
+      { ...external.pendingApprovals[0], revision: 3 },
+    ]);
+    assert.match(html, /external-terminal/);
+    assert.match(html, /data-host-session-id="s_ext"/);
+    assert.match(html, /外部终端/);
+    assert.match(html, /来源：外部终端会话/);
+    assert.match(html, /data-approval-card="a_ext"/);
+    assert.match(html, /data-session-id="s_ext"/);
+    assert.match(html, /data-revision="3"/);
+    assert.match(html, /echo &lt;danger&gt;/);
+    assert.match(html, /Deploy &lt;prod&gt;/);
+    assert.match(html, /外部 hook 审批/);
+    assert.doesNotMatch(html, /data-action="import-local"/);
+    assert.match(html, /无法直接导入/);
+  });
+
+  it("shows rejected reason and expired fallback for external approvals", () => {
+    const rejected = localSessionCardHtml(
+      {
+        ...external,
+        status: "running",
+        needsApproval: false,
+        pendingApprovals: [],
+        lastApproval: {
+          approvalId: "a_ext",
+          tool: "Bash",
+          status: "rejected",
+          reason: "命令 <危险>",
+        },
+      },
+      now,
+    );
+    assert.match(rejected, /最近审批（Bash）：已拒绝 · 原因 命令 &lt;危险&gt;/);
+
+    const expired = localSessionCardHtml(
+      {
+        ...external,
+        status: "running",
+        needsApproval: false,
+        pendingApprovals: [],
+        lastApproval: { approvalId: "a_ext", tool: "Write", status: "expired", reason: "" },
+      },
+      now,
+    );
+    assert.match(expired, /最近审批（Write）：已过期 \/ 等待超时/);
+    assert.match(expired, /已回落终端权限弹窗/);
+  });
+
+  it("renders the fallback terminal approval text when no approval card data is present", () => {
+    const html = localSessionCardHtml(
+      {
+        id: "claude:legacy",
+        cli: "claude",
+        sessionId: "legacy",
+        title: "Legacy",
+        origin: "external-terminal",
+        status: "waiting_approval",
+        statusSource: "external-hook",
+        evidence: ["external-hook-approval"],
+        approvalKnown: true,
+        needsApproval: true,
+        approvalHint: "permission prompt",
+        stale: false,
+        updatedAt: now - 1000,
+        lastActivityAt: now - 1000,
+        resumable: false,
+      },
+      now,
+    );
+    assert.match(html, /需要确认审批/);
+    assert.match(html, /permission prompt/);
+    assert.match(html, /来源：外部终端会话/);
+  });
+
+  it("wires app.js approval actions for external sessions", () => {
+    const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+    assert.match(app, /scheduleLocalSessionsRefresh/);
+    assert.match(app, /target\.dataset\.sessionId/);
+    assert.match(app, /\.reject-reason-input/);
+    assert.match(app, /rejected from debug-web/);
+    assert.match(app, /refreshLocalSessions\(false\)/);
   });
 });
 

@@ -318,6 +318,7 @@ function applyEvent(e) {
           session.pendingApprovals = [...(session.pendingApprovals || []), a.approvalId];
         }
       }
+      scheduleLocalSessionsRefresh();
       break;
     }
     case "approval.resolved": {
@@ -325,6 +326,8 @@ function applyEvent(e) {
       if (a) {
         a.status = e.payload.status;
         a.revision = e.payload.revision;
+        if (e.payload.decidedOn !== undefined) a.decidedOn = e.payload.decidedOn;
+        if (e.payload.reason !== undefined) a.reason = e.payload.reason;
         state.approvals.set(a.approvalId, a);
       }
       if (session) {
@@ -336,6 +339,7 @@ function applyEvent(e) {
           session.step = { kind: "thinking" };
         }
       }
+      scheduleLocalSessionsRefresh();
       break;
     }
     case "session.status": {
@@ -456,6 +460,16 @@ function localSessionsParams(filter, limit, offset, forceRefresh) {
   if (filter && filter !== "all") params.set("cli", filter);
   if (forceRefresh) params.set("refresh", "1");
   return params;
+}
+
+let localSessionsRefreshTimer = null;
+
+function scheduleLocalSessionsRefresh() {
+  if (localSessionsRefreshTimer) return;
+  localSessionsRefreshTimer = setTimeout(() => {
+    localSessionsRefreshTimer = null;
+    void refreshLocalSessions(false);
+  }, 150);
 }
 
 function currentFilterTotal(data, filter, sessions) {
@@ -626,7 +640,14 @@ function renderLocalSessions() {
     return;
   }
   const now = Date.now();
-  listEl.innerHTML = filtered.map((s) => localSessionCardHtml(s, now)).join("");
+  listEl.innerHTML = filtered
+    .map((s) => {
+      const related = s.hostSessionId
+        ? [...state.approvals.values()].filter((a) => a.sessionId === s.hostSessionId)
+        : [];
+      return localSessionCardHtml(s, now, related);
+    })
+    .join("");
 }
 
 function sendCommand(action, sessionId, args) {
@@ -742,7 +763,7 @@ function renderDetail() {
     .filter((a) => a.status !== "pending")
     .slice(-5)
     .map(
-      (a) => `<div class="muted">${esc(a.approvalId)} · ${esc(a.tool)} · ${esc(a.status)} · rev ${a.revision} · ${esc(a.command.slice(0, 80))}</div>`,
+      (a) => `<div class="muted">${esc(a.approvalId)} · ${esc(a.tool)} · ${esc(a.status)}${a.decidedOn ? ` (${esc(a.decidedOn)})` : ""}${a.reason ? ` · 原因: ${esc(a.reason)}` : ""} · rev ${a.revision} · ${esc(a.command.slice(0, 80))}</div>`,
     )
     .join("");
 
@@ -811,6 +832,7 @@ function renderDetail() {
       </div>
     </div>
     ${s.dangerMode ? `<div class="banner">⚠ 危险模式：本会话已跳过权限拦截（capabilities.approval=${esc(caps.approval)}）</div>` : ""}
+    ${s.extra?.source === "external-terminal" ? `<div class="banner ended">外部终端会话：由终端中运行的会话通过本机 hooks 登记，仅转发权限审批，不在控制台托管终端进程。</div>` : ""}
     ${s.blockedReason ? `<div class="banner">阻塞原因: ${esc(s.blockedReason)}</div>` : ""}
     ${
       ended && (endedInfo || missingNativeKey)
@@ -980,13 +1002,20 @@ document.addEventListener("click", async (ev) => {
       case "approve":
       case "reject":
       case "always_allow": {
-        if (!state.selected) return;
+        const sessionId = target.dataset.sessionId || state.selected;
+        if (!sessionId) return;
         const approvalId = target.dataset.approvalId;
         const expectedRevision = Number(target.dataset.revision);
         const args = { approvalId, expectedRevision };
-        if (action === "reject") args.reason = "rejected from debug-web";
-        await sendCommand(action, state.selected, args);
+        if (action === "reject") {
+          const card = target.closest(".approval-card");
+          const reasonInput = card?.querySelector(".reject-reason-input");
+          const reason = reasonInput?.value?.trim();
+          args.reason = reason || "rejected from debug-web";
+        }
+        await sendCommand(action, sessionId, args);
         showNotice(`已发送 ${action}`);
+        setTimeout(() => void refreshLocalSessions(false), 100);
         break;
       }
       case "revoke_allow": {

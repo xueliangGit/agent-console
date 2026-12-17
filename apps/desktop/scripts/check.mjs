@@ -43,8 +43,10 @@ if (!existsSync(path.join(appDir, "src-tauri", "Cargo.toml"))) {
   throw new Error("缺少 src-tauri/Cargo.toml");
 }
 
-if (!existsSync(path.join(repoRoot, "host-agent", "scripts", "claude-hook-forwarder.mjs"))) {
-  throw new Error("缺少 host-agent/scripts/claude-hook-forwarder.mjs");
+for (const name of ["claude-hook-forwarder.mjs", "claude-external-hook-forwarder.mjs"]) {
+  if (!existsSync(path.join(repoRoot, "host-agent", "scripts", name))) {
+    throw new Error(`缺少 host-agent/scripts/${name}`);
+  }
 }
 
 const versions = readManifestVersions(appDir);

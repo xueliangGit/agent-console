@@ -42,11 +42,12 @@ apps/desktop/
 - `node/bin/node`（Windows 为 `node/node.exe`）：官方 Node 22.22.0 单二进制；
 - `host-agent/dist/main.js`：esbuild 打包的 Host Agent（`node-pty` 保持外部依赖）；
 - `host-agent/node_modules/node-pty`（含 `build/Release/*.node` 原生模块与 `node-addon-api`）；
-- `scripts/claude-hook-forwarder.mjs`：Claude hooks 转发脚本（Host 打包产物按 `../../scripts/...` 解析，缺失会导致 hooks 桥不可用）；
+- `scripts/claude-hook-forwarder.mjs`：内部 Claude 会话 hooks 转发脚本（Host 打包产物按 `../../scripts/...` 解析，缺失会导致内部 hooks 桥不可用）；
+- `scripts/claude-external-hook-forwarder.mjs`：外部终端 Claude 会话 hooks 转发脚本（fail-to-terminal，支持 `--install`/`--uninstall`/`--print-settings`，供用户显式安装到其 Claude 设置中；桌面版与 Host 使用同一发现文件 `<root>/host-data/external-hooks.json`）；
 - `skins/debug-web/public`、`skins/mobile-web/public`：Host 本地托管的调试台与移动端 PWA；
 - `packages/core-sdk/dist/browser/core-sdk.js`：浏览器 SDK 产物。
 
-`prepare-host` 按 `process.platform`/`process.arch`（可用 `AGENT_CONSOLE_TARGET_PLATFORM` / `AGENT_CONSOLE_TARGET_ARCH` 覆盖）从 `https://nodejs.org/dist/v22.22.0/` 下载对应 Node 压缩包，缓存到 `apps/desktop/.cache/`（已 gitignore）；内置 v22.22.0 五平台官方 SHA256，可通过 `AGENT_CONSOLE_NODE_SHA256` 覆盖或回退读取官方 `SHASUMS256.txt`，校验失败会删除归档并报错；也可用 `AGENT_CONSOLE_NODE_BIN` 指定本地 Node 可执行文件。脚本末尾与独立的 `check:resources` 都会执行 `verify-resources.mjs`，强制确认 Node、Host 入口、hooks 转发脚本、node-pty `.node`、皮肤与 SDK 齐全。
+`prepare-host` 按 `process.platform`/`process.arch`（可用 `AGENT_CONSOLE_TARGET_PLATFORM` / `AGENT_CONSOLE_TARGET_ARCH` 覆盖）从 `https://nodejs.org/dist/v22.22.0/` 下载对应 Node 压缩包，缓存到 `apps/desktop/.cache/`（已 gitignore）；内置 v22.22.0 五平台官方 SHA256，可通过 `AGENT_CONSOLE_NODE_SHA256` 覆盖或回退读取官方 `SHASUMS256.txt`，校验失败会删除归档并报错；也可用 `AGENT_CONSOLE_NODE_BIN` 指定本地 Node 可执行文件。脚本末尾与独立的 `check:resources` 都会执行 `verify-resources.mjs`，强制确认 Node、Host 入口、两个 hooks 转发脚本、node-pty `.node`、皮肤与 SDK 齐全。
 
 ### 运行时行为
 

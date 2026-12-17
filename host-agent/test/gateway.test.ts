@@ -11,7 +11,11 @@ import {
   type ProtocolMessage,
 } from "@agent-console/protocol";
 import { AdapterRegistry } from "../src/adapters/registry.js";
-import type { LocalSessionScanOptions, LocalSessionScanResult } from "../src/local-sessions/types.js";
+import type {
+  LocalExternalSessionOverlay,
+  LocalSessionScanOptions,
+  LocalSessionScanResult,
+} from "../src/local-sessions/types.js";
 import { LocalGateway } from "../src/uplink/local-gateway.js";
 import {
   FakeAdapter,
@@ -40,6 +44,7 @@ async function startGateway(
     allowedOrigins?: string[];
     homeDir?: string;
     localSessionsScanner?: (options: LocalSessionScanOptions) => Promise<LocalSessionScanResult>;
+    externalSessionOverlay?: () => LocalExternalSessionOverlay[];
   },
 ) {
   const adapter = new FakeAdapter();
@@ -60,6 +65,7 @@ async function startGateway(
     heartbeatJitterMs: 0,
     homeDir: opts?.homeDir,
     localSessionsScanner: opts?.localSessionsScanner,
+    externalSessionOverlay: opts?.externalSessionOverlay,
   });
   gateways.push(gateway);
   const info = await gateway.start();
@@ -260,6 +266,149 @@ describe("LocalGateway", () => {
     expect(calls[1].refresh).toBe(false);
     expect(calls[1].limit).toBeUndefined();
     expect(calls[1].offset).toBeUndefined();
+  });
+
+  it("merges external terminal approval overlays into /api/local-sessions", async () => {
+    const now = Date.now();
+    const pending = {
+      approvalId: "a_ext_1",
+      sessionId: "s_ext_match",
+      tool: "Bash",
+      command: "rm -rf build",
+      risk: "high",
+      status: "pending",
+      revision: 1,
+      expiresAt: now + 60_000,
+      createdAt: now,
+    };
+    const overlays: LocalExternalSessionOverlay[] = [
+      {
+        externalSessionId: "ext-1",
+        hostSessionId: "s_ext_match",
+        cli: "claude",
+        title: "外部终端 · demo",
+        projectPath: "/tmp/demo",
+        updatedAt: now,
+        pendingApprovals: [pending],
+      },
+      {
+        externalSessionId: "ext-2",
+        hostSessionId: "s_ext_synth",
+        cli: "claude",
+        title: "外部终端 · other",
+        projectPath: "/tmp/other",
+        updatedAt: now - 1000,
+        pendingApprovals: [],
+        lastApproval: {
+          approvalId: "a_ext_2",
+          sessionId: "s_ext_synth",
+          tool: "Write",
+          command: "a.txt",
+          risk: "low",
+          status: "rejected",
+          revision: 2,
+          expiresAt: now,
+          createdAt: now - 1000,
+          reason: "no",
+          decidedOn: "reject",
+        },
+      },
+    ];
+    const calls: LocalSessionScanOptions[] = [];
+    const scanner = async (options: LocalSessionScanOptions): Promise<LocalSessionScanResult> => {
+      calls.push(options);
+      const baseSession = {
+        id: "claude:ext-1",
+        cli: "claude" as const,
+        cliDisplayName: "Claude Code",
+        sessionId: "ext-1",
+        title: "existing title",
+        projectPath: "/tmp/demo",
+        status: "idle" as const,
+        statusSource: "file-mtime",
+        evidence: ["session-jsonl"],
+        approvalKnown: false,
+        needsApproval: false,
+        stale: true,
+        updatedAt: now - 5000,
+        lastActivityAt: now - 5000,
+        resumable: true,
+      };
+      const sessions = options.clis && !options.clis.includes("claude") ? [] : [baseSession];
+      return {
+        generatedAt: 123,
+        sessions,
+        errors: [],
+        counts: { claude: sessions.length, total: sessions.length },
+        partial: false,
+        total: sessions.length,
+        returned: sessions.length,
+        offset: options.offset ?? 0,
+        limit: options.limit ?? 0,
+        truncated: false,
+        hasMore: false,
+      };
+    };
+    const { info } = await startGateway(5000, {
+      localSessionsScanner: scanner,
+      externalSessionOverlay: () => overlays,
+    });
+    const res = await fetch(`${info.url}/api/local-sessions`, { headers: authHeaders(info.token) });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      sessions: Array<Record<string, unknown>>;
+      counts: Record<string, number>;
+      total: number;
+      returned: number;
+      hasMore: boolean;
+    };
+    expect(data.sessions).toHaveLength(2);
+    const matched = data.sessions.find((s) => s.id === "claude:ext-1")!;
+    expect(matched).toMatchObject({
+      origin: "external-terminal",
+      hostSessionId: "s_ext_match",
+      title: "外部终端 · demo",
+      status: "waiting_approval",
+      needsApproval: true,
+      approvalKnown: true,
+      approvalHint: "Bash · rm -rf build",
+      stale: false,
+      statusSource: "external-hook",
+      resumable: false,
+    });
+    expect(matched.importBlockedReason).toContain("外部终端");
+    expect(Array.isArray(matched.pendingApprovals)).toBe(true);
+    expect((matched.pendingApprovals as Array<{ approvalId: string }>)[0].approvalId).toBe("a_ext_1");
+    const synthetic = data.sessions.find((s) => s.id === "claude:ext-2")!;
+    expect(synthetic).toMatchObject({
+      origin: "external-terminal",
+      hostSessionId: "s_ext_synth",
+      sessionId: "ext-2",
+      status: "running",
+      needsApproval: false,
+      approvalKnown: true,
+      resumable: false,
+    });
+    expect((synthetic.lastApproval as { reason: string }).reason).toBe("no");
+    expect(data.counts.claude).toBe(2);
+    expect(data.counts.total).toBe(2);
+    expect(data.total).toBe(2);
+    expect(data.returned).toBe(2);
+    expect(data.hasMore).toBe(false);
+
+    const codexOnly = await fetch(`${info.url}/api/local-sessions?cli=codex`, {
+      headers: authHeaders(info.token),
+    });
+    const codexData = (await codexOnly.json()) as { sessions: unknown[]; total: number };
+    expect(codexData.sessions).toHaveLength(0);
+    expect(codexData.total).toBe(0);
+    expect(calls[calls.length - 1].clis).toEqual(["codex"]);
+
+    const page2 = await fetch(`${info.url}/api/local-sessions?offset=100`, {
+      headers: authHeaders(info.token),
+    });
+    const page2Data = (await page2.json()) as { sessions: Array<{ id: string }> };
+    expect(page2Data.sessions.some((s) => s.id === "claude:ext-2")).toBe(false);
   });
 
   it("enforces hello before other messages and protocol version", async () => {

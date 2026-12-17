@@ -255,6 +255,12 @@ pnpm host
 - 手机通过可信内网 IP 或 HTTPS 反向代理访问 Host 时，必须把外部来源加入 `AGENT_CONSOLE_ALLOWED_ORIGINS`（否则 Host/Origin 校验返回 403），并建议走 HTTPS；仍然不要将 8787 暴露到公网。
 - 重启 Host 后随机生成的本地 token 会变化，需要刷新页面重新读取。
 
+### 3.10 审批外部终端 Claude 会话
+
+- 在运行 Host 的同一台电脑上，用户可显式安装外部终端 hooks（默认写入 `~/.claude/settings.json` 的 `PermissionRequest` 项，合并保留已有 hooks 如 relay-guard）：`node host-agent/scripts/claude-external-hook-forwarder.mjs --install`；可选 `--settings <path>`、`--discovery <host-data>/external-hooks.json`、`--with-pretooluse`；查看片段用 `--print-settings`，卸载用 `--uninstall`（只移除本脚本条目）。
+- 安装后在终端里直接运行的 Claude Code 会话出现权限请求时，Host 会在本机会话列表展示 `外部终端` 会话与待审批卡片，可在 debug-web 或移动端 PWA 中批准 / 拒绝（可填原因）/ 总是允许(24h)；高危不可总是允许。外部会话不提供导入/续聊。
+- Host 未运行、不可达或等待超过约 4 分钟未决定时，审批会自动回落到终端自身的权限弹窗，不会卡住终端；超时后界面显示「已过期 / 等待超时」。Host 仅监听本机回环地址，token 文件权限 0600 且不显示在日志或页面中。
+
 ---
 
 ## 4. 常见问题（FAQ）
@@ -280,7 +286,8 @@ pnpm host
 | 手机页面空白或提示未能加载 core-sdk | 确认网关/镜像已构建（存在 `/sdk/core-sdk.js`）；本地托管移动端需先 `pnpm build`；刷新或清除站点缓存重试。 |
 | 无法安装 PWA / 离线不可用 | 必须使用受信任 HTTPS；确认 `/manifest.webmanifest` 与 `/sw.js` 可访问；清除旧站点数据或重装。 |
 | 手机频繁掉线或被踢回配对页 | 检查反向代理 WebSocket 超时是否过短；令牌 2 小时过期或被管理员吊销后需要重新配对；后台超过 5 分钟会自动锁定清除凭据。 |
-| 审批按钮点不动或提示已过期/冲突 | 审批默认 8 分钟过期；内容更新后需重新核对；高危必须连续长按 1.5 秒且中途不能松手。 |
+| 审批按钮点不动或提示已过期/冲突 | 审批默认 8 分钟过期；内容更新后需重新核对；高危必须连续长按 1.5 秒且中途不能松手。外部终端 hook 等待超时（默认约 4 分钟）会回落终端权限弹窗，界面记录「已过期 / 等待超时」。 |
+| 外部终端 Claude 会话的审批没有出现在中控台 | 确认已在同一台电脑安装 `claude-external-hook-forwarder.mjs --install`（settings 含 PermissionRequest 项且 timeout 300），Host 正在运行并生成 `<dataDir>/external-hooks.json`（开发默认 `.host-data/`、桌面版 `host-data/`）；若使用了自定义数据目录，安装时加 `--discovery <path>` 或设置 `AGENT_CONSOLE_HOOK_DISCOVERY`；Host 不可达时 Claude 会直接回落终端弹窗，这是预期行为。 |
 | 同时开了桌面 APP 和命令行 Host，启动失败 | 两者二选一；停止其中一个（桌面点「退出」，或停止 systemd/LaunchAgent 服务），避免端口与单实例锁冲突。 |
 | 手机连接本机 Host 返回 403 | Host 校验 Host/Origin：把手机访问的域名/来源加入 `AGENT_CONSOLE_ALLOWED_ORIGINS`，使用 HTTPS 反代或可信内网；不要把 8787 暴露公网。 |
 | 安全问题 | 生产环境只用 HTTPS；不要把 8787/8788/数据库端口暴露公网；不要让他人代管 Agent 登录凭据；离开手机时注意自动锁定（后台 ≥5 分钟清除凭据），必要时在连接详情解除配对。 |

@@ -70,6 +70,7 @@ test("verifyResources 校验必需资源并拒绝缺失 hooks 转发脚本", () 
     "host-agent/dist/main.js",
     "host-agent/package.json",
     "scripts/claude-hook-forwarder.mjs",
+    "scripts/claude-external-hook-forwarder.mjs",
     "packages/core-sdk/dist/browser/core-sdk.js",
     "skins/debug-web/public/index.html",
     "skins/mobile-web/public/index.html",
@@ -99,6 +100,7 @@ test("verifyResources 支持 node-pty prebuilds 并校验 macOS spawn-helper", (
     "host-agent/dist/main.js",
     "host-agent/package.json",
     "scripts/claude-hook-forwarder.mjs",
+    "scripts/claude-external-hook-forwarder.mjs",
     "packages/core-sdk/dist/browser/core-sdk.js",
     "skins/debug-web/public/index.html",
     "skins/mobile-web/public/index.html",
@@ -133,6 +135,7 @@ test("桌面清单版本一致且 hooks 源脚本存在", () => {
   const versions = readManifestVersions(appDir);
   assert.equal(new Set(Object.values(versions)).size, 1);
   assert.ok(readFileSync(path.join(repoRoot, "host-agent", "scripts", "claude-hook-forwarder.mjs"), "utf8").includes("HOST_AGENT_HOOK_URL"));
+  assert.ok(readFileSync(path.join(repoRoot, "host-agent", "scripts", "claude-external-hook-forwarder.mjs"), "utf8").includes("AGENT_CONSOLE_HOOK_DISCOVERY"));
 });
 
 test("release workflow 使用 tag 同步版本与内联未签名配置", () => {
