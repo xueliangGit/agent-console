@@ -160,6 +160,7 @@ test("界面包含必需功能入口与命令绑定", () => {
     "pairing-code",
     "pairing-remaining",
     "btn-open-console",
+    "btn-open-console-browser",
     "field-mode",
     "field-gateway-url",
     "field-enroll-secret",
@@ -180,6 +181,7 @@ test("界面包含必需功能入口与命令绑定", () => {
     "save_config",
     "restart_host",
     "open_console",
+    "open_console_external",
     "read_log",
     "check_update",
     "install_update",
@@ -188,6 +190,15 @@ test("界面包含必需功能入口与命令绑定", () => {
     assert.ok(js.includes(`"${command}"`), `app.js 未调用命令 ${command}`);
   }
   assert.ok(!/electron/i.test(html + js), "界面代码不应再引用 Electron");
+});
+
+test("内嵌控制台为默认入口并提供浏览器降级入口", () => {
+  const html = readFileSync(path.join(appDir, "ui", "index.html"), "utf8");
+  const js = readFileSync(path.join(appDir, "ui", "app.js"), "utf8");
+  assert.match(html, /id="btn-open-console"[^>]*>打开控制台/);
+  assert.match(html, /id="btn-open-console-browser"[^>]*>在浏览器中打开/);
+  assert.match(js, /el\("btn-open-console"\)[\s\S]*?invoke\("open_console"\)/);
+  assert.match(js, /el\("btn-open-console-browser"\)[\s\S]*?invoke\("open_console_external"\)/);
 });
 
 test("Tauri 配置包含桌面应用必需项与更新配置", () => {

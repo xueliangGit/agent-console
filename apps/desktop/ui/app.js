@@ -257,6 +257,9 @@ function bindEvents() {
   el("btn-open-console").addEventListener("click", () =>
     withAction(() => invoke("open_console"))
   );
+  el("btn-open-console-browser").addEventListener("click", () =>
+    withAction(() => invoke("open_console_external"), "已在浏览器打开控制台")
+  );
   el("btn-restart-host").addEventListener("click", () =>
     withAction(async () => {
       state = await invoke("restart_host");

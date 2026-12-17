@@ -26,12 +26,13 @@ apps/desktop/
     ├── icons/                # png/ico/icns 全平台图标
     └── src/
         ├── main.rs / lib.rs  # 插件、托盘、命令、窗口/退出清理、单实例
+        ├── console_window.rs # 内嵌控制台 WebviewWindow、导航白名单、启动等待与设置入口注入
         ├── paths.rs          # 平台用户数据目录（可用 AGENT_CONSOLE_DESKTOP_USER_DATA 覆盖）
         ├── config.rs         # desktop-config.json 读写/校验、Host 环境变量映射
         ├── logs.rs           # host/desktop/update 日志追加与截取
         ├── health.rs         # 通过 TcpStream 读取 Host /api/health 与 pairing.json
         ├── sidecar.rs        # 启动/停止 Host sidecar（内置 Node + 进程组/进程树清理）
-        ├── browser.rs        # 打开控制台 fallback 链与中文友好失败提示
+        ├── browser.rs        # 外部浏览器打开控制台 fallback 链与中文友好失败提示
         ├── tray_host.rs      # Linux 托盘宿主探测、关窗策略
         └── update.rs         # 更新状态机、检查/下载/安装、定时调度
 ```
@@ -53,11 +54,12 @@ apps/desktop/
 - 通过 `std::process::Command` 启动内置 Node 运行 `resources/host-agent/dist/main.js`，注入 `AGENT_CONSOLE_DATA_DIR`、`AGENT_CONSOLE_PORT`、`AGENT_CONSOLE_HOST=127.0.0.1`、`AGENT_CONSOLE_AUTOSTART=1`、主机名，以及网关模式下的 `AGENT_CONSOLE_GATEWAY_URL`/`AGENT_CONSOLE_ENROLL_SECRET`；清空继承的 `AGENT_CONSOLE_*`、`NODE_OPTIONS`、`NODE_PATH`、`ELECTRON_RUN_AS_NODE` 避免串环境。stdout/stderr 追加到 `<logs>/host.log`。
 - Unix 下启动 Host 时在继承 PATH 末尾追加 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/Library/pnpm`、`~/.npm-global/bin`、`~/.local/share/pnpm`（去重），使非交互 login shell 下也能探测到 pnpm / npm-global 安装的 `claude`、`cbc`、`opencode`、`codex`、`gemini` 以及 `~/.local/bin` 的 `qodercli`/`agy` 与 `/usr/local/bin` 的 `dsh`；Host 侧仍可用 `CLAUDE_BIN`、`CBC_BIN`、`QODERCLI_BIN`、`AGY_BIN`、`DSH_BIN`、`OPENCODE_BIN`、`CODEX_BIN`、`GEMINI_BIN` 显式覆盖（适配器探测与 mock/云端验证范围见 `docs/adapters.md`）。
 - Unix 下 sidecar 以独立进程组启动，停止时先 SIGTERM 整个进程组，最多等待 5s，超时 SIGKILL 进程组，避免子进程残留；Windows 使用 `taskkill /PID <pid> /T /F` 终止进程树。退出、重启、安装更新前均停止 sidecar，保证 `host.lock.json` 释放；Unix 下接管 SIGTERM/SIGINT，应用退出事件兜底清理。
-- 单实例由 `tauri-plugin-single-instance` 保证；第二次启动会唤起已有窗口。
-- 托盘与关窗：启动时保存托盘句柄并同时检查托盘创建与 Linux 真实托盘宿主（Session DBus 上 `org.kde.StatusNotifierWatcher`/`org.freedesktop.StatusNotifierWatcher`，或 X11 `_NET_SYSTEM_TRAY_S{screen}` selection owner）。有宿主时关闭窗口仅隐藏主窗口并确保托盘可见，托盘菜单：显示主窗口、打开控制台、显示配对码、检查更新、退出，左键单击托盘恢复主窗口。无托盘宿主（如部分 XFCE 面板未启用 Status Tray/AppIndicator 插件、精简 Linux、无 DBus/X11 会话）时**不会隐身**：关闭窗口改为最小化到任务栏，界面显示提示并可由“退出”按钮退出，日志记录降级原因。真实桌面若看不到托盘图标，可给 XFCE panel 添加 Status Tray 插件，或直接最小化后通过任务栏/界面按钮操作。
-- 打开控制台：URL 固定为回环 `http://127.0.0.1:{port}/`（不把 local token 放入 URL；Host 在 HTML 注入 `agent-console-local-token` meta，debug-web 自动读取）。优先 `xdg-open`/`gio open`（macOS `open`、Windows `cmd start`/`rundll32`），失败后探测常见浏览器（chromium/chromium-browser/google-chrome/chrome/microsoft-edge/firefox/firefox-esr/brave/vivaldi/opera/epiphany/falkon 等，root 运行 Chromium 类自动加 `--no-sandbox`）。全部失败时界面只显示中文友好提示「没找到默认浏览器，请手动打开 http://127.0.0.1:8787/」，原始尝试细节写入 `desktop.log`；界面提供“复制地址”和“复制配对码”按钮。
+- 单实例由 `tauri-plugin-single-instance` 保证；第二次启动会唤起并聚焦内嵌控制台窗口。
+- 启动与内嵌控制台：正常启动（非 `--hidden`）在 Host 健康检查通过后自动显示独立的内嵌控制台窗口（label `console`，标题「Agent Console · 控制台」，1280×860、最小 920×640、居中），主窗口保持隐藏。控制台窗口以预建隐藏 `about:blank` 窗口加载本机 Host 地址 `http://127.0.0.1:{port}/`（不把 local token 放入 URL；Host 在 HTML 注入 `agent-console-local-token` meta，debug-web 自动读取并完成 Bearer/WS 鉴权；WebView 仅加载远程页面，capability 仅授权 `main` 窗口，不授予控制台页面 Tauri IPC）。窗口注入右下角「设置」按钮（id `ac-open-settings`，脚本不含 token），点击跳转哨兵路径 `/__agent_console_settings`，由 `on_navigation` 拦截并唤起主窗口；导航仅允许与当前控制台同源及 `about:blank`，其他地址被阻止并写 `desktop.log`。Host 重启或端口变更后，已加载的控制台窗口会在新 Host 健康后自动重新导航。等待 Host 健康超时或启动失败时写日志「等待 Host 就绪超时，未自动显示内嵌控制台」并在正常启动时回退显示主窗口；`--hidden` 启动不自动弹出控制台，仅在无托盘宿主时显示主窗口。
+- 托盘与关窗：启动时保存托盘句柄并同时检查托盘创建与 Linux 真实托盘宿主（Session DBus 上 `org.kde.StatusNotifierWatcher`/`org.freedesktop.StatusNotifierWatcher`，或 X11 `_NET_SYSTEM_TRAY_S{screen}` selection owner）。有宿主时关闭主窗口或控制台窗口仅隐藏并确保托盘可见，托盘菜单：显示主窗口、打开控制台、在浏览器中打开控制台、显示配对码、检查更新、退出，左键单击托盘唤起内嵌控制台。无托盘宿主（如部分 XFCE 面板未启用 Status Tray/AppIndicator 插件、精简 Linux、无 DBus/X11 会话）时**不会隐身**：关闭窗口改为最小化到任务栏，界面显示提示并可由“退出”按钮退出，日志记录降级原因。真实桌面若看不到托盘图标，可给 XFCE panel 添加 Status Tray 插件，或直接最小化后通过任务栏/界面按钮操作。
+- 外部浏览器降级：界面「在浏览器中打开」按钮（命令 `open_console_external`）和托盘「在浏览器中打开控制台」仍保留原有外部浏览器打开链：URL 固定为回环 `http://127.0.0.1:{port}/`，优先 `xdg-open`/`gio open`（macOS `open`、Windows `cmd start`/`rundll32`），失败后探测常见浏览器（chromium/chromium-browser/google-chrome/chrome/microsoft-edge/firefox/firefox-esr/brave/vivaldi/opera/epiphany/falkon 等，root 运行 Chromium 类自动加 `--no-sandbox`）。全部失败时界面只显示中文友好提示「没找到默认浏览器，请手动打开 http://127.0.0.1:8787/」，原始尝试细节写入 `desktop.log`；界面提供“复制地址”和“复制配对码”按钮。
 - 开机自启使用 `tauri-plugin-autostart`（macOS LaunchAgent 传 `--hidden`，带参数时启动只在托盘可用时驻留托盘；无托盘时会显示主窗口）。应用自启设置失败时写入 `desktop.log` 并在设置卡片显示中文警告「开机自启设置失败，请检查系统权限后重试（详见 desktop.log）」。
-- 界面每 1.5s 轮询 `get_desktop_state` 展示 Host 状态、本地地址、配对码与剩余时间、运行时长、网关摘要、更新状态、日志与数据目录；可切换本地/网关模式并保存网关地址与 `ENROLL_SECRET`（原子写入配置，Unix 下 0600，网关 URL 要求 http/https 且无空白/可解析主机名）、复制配对码/复制本地地址、打开控制台、重启 Host、检查更新/重启安装更新、退出。自动更新卡片与日志卡整行对齐；未启用更新器时点击“检查更新”如实提示「自动更新未启用（开发构建或未配置签名公钥）」，启用后提示“已开始检查更新”。
+- 界面每 1.5s 轮询 `get_desktop_state` 展示 Host 状态、本地地址、配对码与剩余时间、运行时长、网关摘要、更新状态、日志与数据目录；可切换本地/网关模式并保存网关地址与 `ENROLL_SECRET`（原子写入配置，Unix 下 0600，网关 URL 要求 http/https 且无空白/可解析主机名）、复制配对码/复制本地地址、打开内嵌控制台、在浏览器中打开、重启 Host、检查更新/重启安装更新、退出。自动更新卡片与日志卡整行对齐；未启用更新器时点击“检查更新”如实提示「自动更新未启用（开发构建或未配置签名公钥）」，启用后提示“已开始检查更新”。
 
 ### 自动更新
 
@@ -100,9 +102,9 @@ pnpm --filter @agent-console/desktop exec tauri build \
 
 ```bash
 pnpm --filter @agent-console/desktop typecheck       # 语法/Tauri 配置/图标/界面元素引用/清单版本检查
-pnpm --filter @agent-console/desktop test            # 前端逻辑/配置/脚本与 workflow 结构测试（15 个）
+pnpm --filter @agent-console/desktop test            # 前端逻辑/配置/脚本与 workflow 结构测试（17 个）
 pnpm --filter @agent-console/desktop check:resources # 校验已生成的随包资源
-pnpm --filter @agent-console/desktop test:rust       # Rust 单元测试（42 个）
+pnpm --filter @agent-console/desktop test:rust       # Rust 单元测试（46 个）
 pnpm --filter @agent-console/desktop set-version v0.2.0 # 手动同步三个版本清单（发版 workflow 自动调用）
 ```
 
@@ -112,7 +114,7 @@ pnpm --filter @agent-console/desktop set-version v0.2.0 # 手动同步三个版�
 
 仓库提供两个 GitHub Actions 工作流：
 
-- **持续集成**（`.github/workflows/ci.yml`）：`push` 到 `master`/`main` 或提交 PR 时在 `ubuntu-latest` 上执行：安装 pnpm 12.18.0、Node 22、Rust stable 与 Linux WebKit/GTK 依赖 → `pnpm install --frozen-lockfile` → `pnpm typecheck` → `pnpm test`（含桌面端 15 个 `node:test` 与其余 251 个用例，共 266 个）→ `pnpm build` → `pnpm check:kernel` → `pnpm --filter @agent-console/desktop prepare:host` → `check:resources` → `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（桌面 Rust 42 个测试）。Rust 构建缓存使用 `rust-cache`。macOS/Windows 的跨平台 CI 可按需在矩阵中追加 `macos-latest`/`windows-latest`（需对应的系统依赖与 node-pty 原生构建环境）。
+- **持续集成**（`.github/workflows/ci.yml`）：`push` 到 `master`/`main` 或提交 PR 时在 `ubuntu-latest` 上执行：安装 pnpm 12.18.0、Node 22、Rust stable 与 Linux WebKit/GTK 依赖 → `pnpm install --frozen-lockfile` → `pnpm typecheck` → `pnpm test`（含桌面端 17 个 `node:test` 与其余 263 个用例，共 280 个）→ `pnpm build` → `pnpm check:kernel` → `pnpm --filter @agent-console/desktop prepare:host` → `check:resources` → `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（桌面 Rust 46 个测试）。Rust 构建缓存使用 `rust-cache`。macOS/Windows 的跨平台 CI 可按需在矩阵中追加 `macos-latest`/`windows-latest`（需对应的系统依赖与 node-pty 原生构建环境）。
 - **桌面发版**（`.github/workflows/release-desktop.yml`）：推送 `v*` tag，或 `workflow_dispatch` 手动填写**必填** tag（必须形如 `v0.2.0`）→ 先解析并校验 tag，再执行 `set-version.mjs` 把 `vX.Y.Z` 的版本同步写入 `tauri.conf.json`、`Cargo.toml`、`package.json` → 矩阵在 `macos-15-intel`（x64）、`macos-15`（arm64）、`windows-latest`（x64）、`ubuntu-latest`（x64）上安装依赖、`pnpm build`、`prepare:host`、`check:resources`，再由 `tauri-apps/tauri-action@v0` 构建安装包（mac dmg/app、win NSIS/MSI、Linux deb/AppImage），创建/更新 GitHub Release 并上传全部安装包，同时生成 `latest.json` 与 `.sig`（需配置签名密钥，见下）→ 客户端定时检查该 `latest.json` 发现新版本后后台下载并提示重启安装，实现自动更新。
 
 发版流程约定：**改版本号 → 打 `vX.Y.Z` tag → push**（或手动 dispatch 填 tag）。workflow 会以 tag 为准覆盖三个清单版本，保证安装包版本号与 `latest.json` 一致，避免客户端因本地版本号未更新而无法识别新版本。
@@ -165,7 +167,8 @@ deb 的 `Depends` 自动生成 `libayatana-appindicator3-1, libwebkit2gtk-4.1-0,
 
 本轮修复后重新打包并覆盖安装 deb（`dpkg -i "Agent Console_0.1.0_amd64.deb"` 成功，依赖满足），在 Xvfb 下验证：
 
-- 启动与资源：`DISPLAY=:1 WEBKIT_DISABLE_COMPOSITING_MODE=1 AGENT_CONSOLE_DESKTOP_USER_DATA=/tmp/ac-smoke2 /usr/bin/agent-console-desktop` 进程存活；窗口 `Agent Console`（1040x780）正常渲染，显示在线状态、本地地址 `http://127.0.0.1:8787/`、Host ID、主机名、版本、PID/运行时长、配对码与倒计时、托盘不可用提示横幅与“复制地址”按钮；`desktop.log` 记录 `resources=/usr/lib/Agent Console/resources`、`Host Agent 已启动 pid=...`、`未检测到系统托盘宿主，关闭窗口将最小化到任务栏`；`host.log` 无 `未找到 Claude hooks` 错误，记录 `hostId`、本地地址、配对码与适配器探测（`claude` 可执行文件缺失、`pty` 可用，内置 Node 22.22.0）。
+- 内嵌控制台窗口（Xvfb `:7` 冒烟，debug 构建）：正常启动后仅显示 `Agent Console · 控制台` 窗口（1280×860 居中，主窗口隐藏），`desktop.log` 记录 `显示内嵌控制台 http://127.0.0.1:8787/`；截图确认 debug-web 页面已加载（会话创建、适配器探测列表、顶部在线状态），右下角注入「设置」按钮正常渲染，窗口 URL 不含 token；`curl /api/health` 返回 `ok:true`，说明内嵌 WebView 与 Host 同源鉴权链路正常。未在本轮 Xvfb 中逐项点击托盘与设置按钮（Rust 单测覆盖导航白名单/哨兵路径/自动显示策略，界面按钮接线由桌面 JS 测试覆盖）。
+- 历史记录（内嵌控制台改造前，安装 deb 后）：启动与资源：`DISPLAY=:1 WEBKIT_DISABLE_COMPOSITING_MODE=1 AGENT_CONSOLE_DESKTOP_USER_DATA=/tmp/ac-smoke2 /usr/bin/agent-console-desktop` 进程存活；窗口 `Agent Console`（1040x780）正常渲染，显示在线状态、本地地址 `http://127.0.0.1:8787/`、Host ID、主机名、版本、PID/运行时长、配对码与倒计时、托盘不可用提示横幅与“复制地址”按钮；`desktop.log` 记录 `resources=/usr/lib/Agent Console/resources`、`Host Agent 已启动 pid=...`、`未检测到系统托盘宿主，关闭窗口将最小化到任务栏`；`host.log` 无 `未找到 Claude hooks` 错误，记录 `hostId`、本地地址、配对码与适配器探测（`claude` 可执行文件缺失、`pty` 可用，内置 Node 22.22.0）。
 - 健康检查与配对：`curl http://127.0.0.1:8787/api/health` 返回 `ok:true, protocolVersion:1`；`<dataDir>/host-data/pairing.json` 含 6 位配对码与过期时间。
 - 打开控制台（界面点击）：`desktop.log` 依次记录 `打开控制台 http://127.0.0.1:8787/` 与 `已通过 chromium 打开控制台`；本环境无 `xdg-open`、`gio open` 退出码 2，自动回退到 `/usr/bin/chromium --no-sandbox http://127.0.0.1:8787/` 并成功启动（日志与进程命令行中的 URL 均不含 token；Host 注入的 meta 由页面自动读取）。因执行环境为 root，Chromium 类自动加 `--no-sandbox`。
 - 无托盘宿主关窗降级（:1）：该桌面 XFCE panel 未启用 systray/文泉托盘插件且无 StatusNotifierWatcher；向窗口发送 Alt+F4 后 `desktop.log` 记录 `未检测到系统托盘宿主，关闭窗口已最小化到任务栏`，窗口 `WM_STATE=Iconic`、`_NET_WM_STATE_HIDDEN`、`IsUnMapped`，桌面与 Host 进程均存活（没有隐身丢失）。
@@ -185,5 +188,5 @@ deb 的 `Depends` 自动生成 `libayatana-appindicator3-1, libwebkit2gtk-4.1-0,
 - **Host 安全边界不变**：桌面版仅托管本机 Host（默认 `127.0.0.1:8787`）；网关模式仍需填写与云端一致的网关地址与 `ENROLL_SECRET`。ENROLL_SECRET 存放在用户配置目录的 `desktop-config.json`（Unix 0600），请勿分享该文件。
 - **安装位置与用户数据**：默认按当前用户安装（Windows NSIS `currentUser`），数据与日志位于第 1 节所列用户目录；卸载不会自动清除数据目录，需要时手动删除。
 - **CI 未在本地执行**：工作流依赖 GitHub Actions 多平台环境与 `tauri-apps/tauri-action`，本沙箱无 Docker/GitHub 远端运行条件，需在推送 tag 后由实际流水线验证；`tauri-action@v0`、`actions/*@v4` 等为浮动主版本标签（可改为固定 SHA）；多 matrix 并行更新同一 Release 的 `latest.json` 存在覆盖风险，发版后请检查 Release 附件与 `latest.json` 的 `platforms` 字段是否齐全。
-- **打开控制台的浏览器限制**：依赖系统打开器（`xdg-open`/`gio open`/`open`/`cmd start` 等）或 PATH 中常见浏览器（chromium/chromium-browser/google-chrome/google-chrome-stable/chrome/microsoft-edge/firefox/firefox-esr/brave-browser/vivaldi/opera/epiphany/falkon）；若都不可用会提示用户手动复制地址打开。当前不读取用户自定义浏览器配置；以 root 运行时 Chromium 类会自动加 `--no-sandbox` 仅用于绕过容器/云桌面沙箱限制，普通桌面用户不建议以 root 运行。
+- **打开控制台与内嵌窗口限制**：默认控制台在独立 WebView 窗口内加载回环 Host 页面，不绕开 local-token 鉴权（token 由 Host 注入的 meta 读取，不进入 URL），也不授予页面 Tauri IPC。控制台页面导航被限制为与当前 Host 同源及 `about:blank`，无法在窗口内跳转外站或网关页面；设置/配对码/日志/更新仍在主窗口（托盘「显示主窗口」或控制台右下角「设置」按钮打开）。等待 Host 健康最多约 12 秒，超时或窗口创建失败会记录 `desktop.log` 并回退显示主窗口；若系统 WebView 异常（如 Linux 缺少 WebKitGTK 依赖或渲染问题）仍可用「在浏览器中打开」或托盘菜单的外部浏览器入口。外部浏览器降级仍依赖系统打开器（`xdg-open`/`gio open`/`open`/`cmd start` 等）或 PATH 中常见浏览器（chromium/chromium-browser/google-chrome/google-chrome-stable/chrome/microsoft-edge/firefox/firefox-esr/brave-browser/vivaldi/opera/epiphany/falkon）；若都不可用会提示用户手动复制地址打开。当前不读取用户自定义浏览器配置；以 root 运行时 Chromium 类会自动加 `--no-sandbox` 仅用于绕过容器/云桌面沙箱限制，普通桌面用户不建议以 root 运行。
 - **配置与自启错误反馈**：保存配置覆盖写入失败时 Windows 会先备份旧文件（`.bak.<pid>`）并在失败时回滚，Unix 使用同目录临时文件 rename 原子替换并清理残留；损坏配置会备份为 `.corrupt.<ms>` 后重写默认配置。开机自启失败会在界面显示中文警告并写 `desktop.log`，但不会阻止应用启动。

@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod config;
+pub mod console_window;
 pub mod health;
 pub mod logs;
 pub mod paths;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub quitting: AtomicBool,
     pub cleaned: AtomicBool,
     pub tray_ready: AtomicBool,
+    pub console_url: Mutex<Option<String>>,
 }
 
 const AUTOSTART_WARNING: &str = "开机自启设置失败，请检查系统权限后重试（详见 desktop.log）";
@@ -84,7 +86,7 @@ pub struct DesktopState {
     pub autostart_warning: Option<String>,
 }
 
-fn config_or_default(state: &AppState) -> DesktopConfig {
+pub(crate) fn config_or_default(state: &AppState) -> DesktopConfig {
     state
         .config
         .lock()
@@ -212,11 +214,11 @@ fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
     result.map_err(|e| e.to_string())
 }
 
-fn open_console_internal(app: &AppHandle) -> Result<(), String> {
+fn open_console_external_internal(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<Arc<AppState>>();
     let port = config_or_default(&state).port;
     let url = browser::console_url(port);
-    append_log(&state.paths.desktop_log, &format!("打开控制台 {url}"));
+    append_log(&state.paths.desktop_log, &format!("在浏览器打开控制台 {url}"));
     match browser::open_url(&url) {
         Ok(program) => {
             append_log(&state.paths.desktop_log, &format!("已通过 {program} 打开控制台"));
@@ -232,12 +234,57 @@ fn open_console_internal(app: &AppHandle) -> Result<(), String> {
     }
 }
 
-fn show_main_window(app: &AppHandle) {
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+pub(crate) fn attach_close_handler(window: &tauri::WebviewWindow, app_handle: &AppHandle) {
+    let close_handle = app_handle.clone();
+    let label = window.label().to_string();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            let st = close_handle.state::<Arc<AppState>>();
+            let action = tray_host::decide_close_action(
+                st.quitting.load(Ordering::SeqCst),
+                st.tray_ready.load(Ordering::SeqCst),
+            );
+            match action {
+                tray_host::CloseAction::AllowClose => {}
+                tray_host::CloseAction::HideToTray => {
+                    api.prevent_close();
+                    if let Some(w) = close_handle.get_webview_window(&label) {
+                        let _ = w.hide();
+                    }
+                    if let Some(tray) = st.tray.lock().ok().and_then(|guard| guard.clone()) {
+                        let _ = tray.set_visible(true);
+                    }
+                }
+                tray_host::CloseAction::MinimizeToTaskbar => {
+                    api.prevent_close();
+                    if let Some(w) = close_handle.get_webview_window(&label) {
+                        let _ = w.unminimize();
+                        let _ = w.minimize();
+                    }
+                    if label == "main" {
+                        append_log(
+                            &st.paths.desktop_log,
+                            "未检测到系统托盘宿主，关闭窗口已最小化到任务栏",
+                        );
+                    } else {
+                        append_log(
+                            &st.paths.desktop_log,
+                            &format!("未检测到系统托盘宿主，关闭窗口({label})已最小化到任务栏"),
+                        );
+                    }
+                    let _ = close_handle.emit("tray-unavailable", ());
+                }
+            }
+        }
+    });
 }
 
 fn cleanup_and_exit(app: &AppHandle, state: &AppState) {
@@ -252,6 +299,8 @@ fn cleanup_and_exit(app: &AppHandle, state: &AppState) {
 fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
     let window_item = MenuItem::with_id(app, "show-window", "显示主窗口", true, None::<&str>)?;
     let open_item = MenuItem::with_id(app, "open-console", "打开控制台", true, None::<&str>)?;
+    let open_browser_item =
+        MenuItem::with_id(app, "open-console-browser", "在浏览器中打开控制台", true, None::<&str>)?;
     let pairing_item = MenuItem::with_id(app, "show-pairing", "显示配对码", true, None::<&str>)?;
     let update_item = MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
@@ -261,6 +310,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
         &[
             &window_item,
             &open_item,
+            &open_browser_item,
             &pairing_item,
             &update_item,
             &separator,
@@ -277,7 +327,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
                 show_main_window(app);
             }
             "open-console" => {
-                let _ = open_console_internal(app);
+                console_window::spawn_show_console(app.clone());
+            }
+            "open-console-browser" => {
+                if let Err(err) = open_console_external_internal(app) {
+                    let state = app.state::<Arc<AppState>>();
+                    append_log(
+                        &state.paths.desktop_log,
+                        &format!("在浏览器打开控制台失败: {err}"),
+                    );
+                }
             }
             "show-pairing" => {
                 show_main_window(app);
@@ -300,7 +359,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                console_window::spawn_show_console(tray.app_handle().clone());
             }
         })
         .build(app)?;
@@ -339,19 +398,27 @@ fn save_config(
     state.updater.set_enabled(saved.auto_update);
     if host_config_changed(&previous, &saved) || !state.sidecar.is_running() {
         restart_host_internal(state.inner());
+        console_window::schedule_console_reload_after_restart(app.clone(), saved.port);
     }
     Ok(build_state(state.inner()))
 }
 
 #[tauri::command]
-fn restart_host(state: State<'_, Arc<AppState>>) -> DesktopState {
+fn restart_host(app: AppHandle, state: State<'_, Arc<AppState>>) -> DesktopState {
     restart_host_internal(state.inner());
+    let port = config_or_default(state.inner()).port;
+    console_window::schedule_console_reload_after_restart(app, port);
     build_state(state.inner())
 }
 
 #[tauri::command]
-fn open_console(app: AppHandle) -> Result<(), String> {
-    open_console_internal(&app)
+async fn open_console(app: AppHandle) -> Result<(), String> {
+    console_window::show_console_window(&app)
+}
+
+#[tauri::command]
+fn open_console_external(app: AppHandle) -> Result<(), String> {
+    open_console_external_internal(&app)
 }
 
 #[tauri::command]
@@ -426,7 +493,7 @@ fn quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
+            console_window::spawn_show_console(app.clone());
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -439,6 +506,7 @@ pub fn run() {
             save_config,
             restart_host,
             open_console,
+            open_console_external,
             open_data_dir,
             open_logs_dir,
             read_log,
@@ -512,6 +580,7 @@ pub fn run() {
                 quitting: AtomicBool::new(false),
                 cleaned: AtomicBool::new(false),
                 tray_ready: AtomicBool::new(false),
+                console_url: Mutex::new(None),
             });
             app.manage(state.clone());
             start_host(&state);
@@ -546,48 +615,24 @@ pub fn run() {
                 );
             }
             if let Some(window) = app_handle.get_webview_window("main") {
-                let close_handle = app_handle.clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        let st = close_handle.state::<Arc<AppState>>();
-                        let action = tray_host::decide_close_action(
-                            st.quitting.load(Ordering::SeqCst),
-                            st.tray_ready.load(Ordering::SeqCst),
-                        );
-                        match action {
-                            tray_host::CloseAction::AllowClose => {}
-                            tray_host::CloseAction::HideToTray => {
-                                api.prevent_close();
-                                if let Some(w) = close_handle.get_webview_window("main") {
-                                    let _ = w.hide();
-                                }
-                                if let Some(tray) =
-                                    st.tray.lock().ok().and_then(|guard| guard.clone())
-                                {
-                                    let _ = tray.set_visible(true);
-                                }
-                            }
-                            tray_host::CloseAction::MinimizeToTaskbar => {
-                                api.prevent_close();
-                                if let Some(w) = close_handle.get_webview_window("main") {
-                                    let _ = w.unminimize();
-                                    let _ = w.minimize();
-                                }
-                                append_log(
-                                    &st.paths.desktop_log,
-                                    "未检测到系统托盘宿主，关闭窗口已最小化到任务栏",
-                                );
-                                let _ = close_handle.emit("tray-unavailable", ());
-                            }
-                        }
-                    }
-                });
+                attach_close_handler(&window, &app_handle);
+            }
+            if let Err(err) = console_window::create_console_window(&app_handle) {
+                append_log(
+                    &state.paths.desktop_log,
+                    &format!("创建内嵌控制台窗口失败: {err}"),
+                );
             }
             let hidden = std::env::args().any(|arg| arg == "--hidden");
             let tray_ready = state.tray_ready.load(Ordering::SeqCst);
-            if !hidden || !tray_ready {
+            if hidden && !tray_ready {
                 show_main_window(&app_handle);
             }
+            console_window::wait_for_host_then_show_console(
+                app_handle.clone(),
+                config.port,
+                console_window::should_autoshow_console(hidden),
+            );
             start_update_scheduler(state.updater.clone());
             #[cfg(unix)]
             {

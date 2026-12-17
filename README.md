@@ -2,7 +2,7 @@
 
 ## 桌面 APP 下载与安装（Tauri v2）
 
-桌面版位于 `apps/desktop`，使用 **Tauri v2**（Rust 壳 + 系统 WebView）+ Node 22 sidecar，随包内置 Host Agent、Claude hooks 转发脚本与 node-pty，无需本机安装 Node/pnpm；支持托盘（Linux 检测真实托盘宿主，无宿主时关窗最小化到任务栏而不隐身）、关闭最小化、开机自启、本地/网关模式切换、打开控制台浏览器 fallback 与自动更新。面向最终用户的安装、首次启动、配对与手机 PWA 操作步骤见 [`docs/user-guide.md`](docs/user-guide.md)。
+桌面版位于 `apps/desktop`，使用 **Tauri v2**（Rust 壳 + 系统 WebView）+ Node 22 sidecar，随包内置 Host Agent、Claude hooks 转发脚本与 node-pty，无需本机安装 Node/pnpm；支持托盘（Linux 检测真实托盘宿主，无宿主时关窗最小化到任务栏而不隐身）、关闭最小化、内嵌控制台窗口（启动后直接显示，保留 local-token 鉴权与外部浏览器降级）、开机自启、本地/网关模式切换与自动更新。面向最终用户的安装、首次启动、配对与手机 PWA 操作步骤见 [`docs/user-guide.md`](docs/user-guide.md)。
 
 - 下载：进入 [GitHub Releases](https://github.com/xueliangGit/agent-console/releases/latest) 选择对应平台安装包（Linux `.deb`/`.AppImage`、Windows NSIS/MSI、macOS dmg/app）。
 - Linux 安装示例：`sudo apt install ./Agent\ Console_*_amd64.deb`，或给 AppImage 加执行权限后直接运行：`chmod +x Agent\ Console_*_amd64.AppImage && ./Agent\ Console_*_amd64.AppImage`。
@@ -92,7 +92,7 @@ pnpm build
 pnpm check:kernel
 ```
 
-当前测试构成（共 278 个用例，另含桌面端 Rust 42 个单元测试）：
+当前测试构成（共 280 个用例，另含桌面端 Rust 46 个单元测试）：
 
 - `@agent-console/protocol`：19 个契约测试（模型、状态迁移、Event/Command/信封往返、标识与同步，含 allowRules 与 seq_gap）。
 - `@agent-console/host-agent`：65 个测试（reducer、CommandRunner 幂等持久化/审批/用户消息落盘时机、SessionStore 环与持久化/allowRules、LocalGateway HTTP/WS/心跳/本地 token 鉴权/Host 与 Origin 严格校验/移动端静态与 SDK、PTY、单实例锁恢复与并发保护、cloud-link ack/outbox 结算、mock CLI 端到端；以及 12 个新增适配器测试覆盖 cbc/qodercli/agy/dsh/opencode/codex/gemini 的探测、流式消息、工具调用、hooks 审批、失败退出与 stop/resume）。
@@ -100,7 +100,7 @@ pnpm check:kernel
 - `@agent-console/core-sdk`：100 个测试（连接/鉴权与 4003 host_revoked 保留令牌、事件 seq 与批处理、动作与乐观更新、审批、重连/心跳/新重试指纹语义、allowRules 同步、缓存、URL/pair 工具）。
 - `@agent-console/mobile-web`：22 个 `ui-logic` 测试 + 脚本语法检查（排序/优先级、审批按钮与长按状态机、允许规则、流式消息上滑跟底、高危全屏样式、能力展示、转义与卡片渲染、布局与接线检查等）。
 - `@agent-console/debug-web`：9 个 `ui-logic` 测试 + 脚本语法检查。
-- `@agent-console/desktop`：15 个 `node:test` 前端格式化/校验（网关 URL 格式与更新禁用文案）、Tauri 配置（macOS 11.0）、界面元素引用、资源校验（含 hooks 转发脚本）、版本同步与 workflow 结构测试；`apps/desktop/src-tauri` 另有 42 个 Rust 单元测试（路径/配置读写校验与损坏备份、日志截取、健康与配对码解析、sidecar 启停与进程组清理/hooks 校验、更新状态机、打开控制台 fallback、托盘宿主检测与关窗策略）。
+- `@agent-console/desktop`：17 个 `node:test` 前端格式化/校验（网关 URL 格式与更新禁用文案）、Tauri 配置（macOS 11.0）、界面元素引用（含内嵌控制台默认入口与浏览器降级入口）、资源校验（含 hooks 转发脚本）、版本同步与 workflow 结构测试；`apps/desktop/src-tauri` 另有 46 个 Rust 单元测试（路径/配置读写校验与损坏备份、日志截取、健康与配对码解析、sidecar 启停与进程组清理/hooks 校验、更新状态机、打开控制台 fallback、托盘宿主检测与关窗策略、内嵌控制台导航白名单/设置入口注入/自动显示策略）。
 
 `pnpm build` 会生成各包 `dist/` 与 `packages/core-sdk/dist/browser/core-sdk.js`；运行网关或 Host 本地移动端页面前需先构建，否则 `/sdk/core-sdk.js` 返回 404。
 
@@ -202,7 +202,7 @@ curl -s -X POST http://127.0.0.1:8787/api/resync \
 
 已验证：
 
-- `pnpm typecheck`、`pnpm test`（266 用例全部通过，含桌面端 15 个）、`pnpm build`、`pnpm check:kernel`（内核 `state/executor/uplink/storage/core` 无特定 Agent 名）；`apps/desktop/src-tauri` Rust 42 个测试通过（`cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`）。
+- `pnpm typecheck`、`pnpm test`（280 用例全部通过，含桌面端 17 个）、`pnpm build`、`pnpm check:kernel`（内核 `state/executor/uplink/storage/core` 无特定 Agent 名）；`apps/desktop/src-tauri` Rust 46 个测试通过（`cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`）。
 - 协议 19/19；host-agent 53/53（含 LocalGateway 对移动端静态壳 `/sdk/core-sdk.js`、`/api/probes`、SPA 回退与防穿越、本地 token 鉴权、Host/Origin 严格校验与 token 属性转义；CommandRunner 用户消息仅在 send 成功后落盘；approval 规则固定审批会话+字面匹配且不解释正则；SessionStore allowRules；单实例锁陈旧接管/并发保护/恢复失败保留 claim 副本；cloud-link ack 将 invalid 计入批次结算并保留未完全确认 outbox；mock CLI 端到端含 hooks 审批/拒绝/always_allow/撤销/diff/stop/resume/dangerMode 与 interrupted 收尾）；gateway 48/48（auth、存储与 allowRules 持久化/空主机过滤、append 枚举、WS/HTTP、限流/撤销、管理员主机吊销运行时通知/跨实例 relay 与过滤、空主机 resync 返回空 delta 不泄露、统一审批上限、resync/replay、网关 + host cloud-link 集成与重连恢复/缺口降级/seq_gap 重放补齐）；core-sdk 100/100（连接/鉴权与本地 token、4003 `host revoked` 保留令牌且不触发 auth_required、lastSeq 已应用游标与 serverLastSeq 分离、seq 连续性、final 覆盖/迟到 delta 忽略/乐观替换、allowRules 权威替换与合并、乐观更新、16ms 微批、审批乐观/冲突、新重试语义（默认新 key、显式 retry 复用 120s 指纹、仅 send_message/new_session 记录指纹、审批超时不复用）、缓存、工具函数）；mobile-web 22/22 逻辑/静态/接线测试（含流式上滑跟底控制器）；debug-web 9/9。
 - 真实进程冒烟（SQLite + memory 网关、Host + mock CLI + cloud-link、Host 本地移动端静态；该记录在本地 token 鉴权改造前采集，当前本地鉴权与 Host/Origin 校验由测试覆盖）：`/healthz` 正常、host 主动注册并连接（`hostsConnected=1`）；网关与本地 Host 的 `/`、`/sw.js`、`/manifest.webmanifest`、`/sdk/core-sdk.js` 均可访问；Host `/api/probes` 返回适配器（`claude`、`pty`）；使用 `pairing.json` 配对码在网关完成配对（令牌 TTL 7200s），`/api/bootstrap` 返回 online 主机；错误令牌 401，`/api/auth/revoke` 后原令牌 401。
 - 修复/完善：Host 本地网关支持移动端静态托管、`/sdk/core-sdk.js`、`/api/probes`、SPA 回退与路径穿越防护及本地 token 鉴权（`<dataDir>/local-token`）；云缓存/本地缓存与安全断开；`host-agent/dist/main.js` 可直接作为进程入口；移动端修复 U1 布局滚动、U2 令牌倒计时、U3 允许规则、U4 连接错误清理、U5 全屏红色高危确认；第二轮复核修复 lastSeq 游标分离、流式上滑跟底、allowRules 全链路持久化与同步、always_allow scope 忽略、审批上限统一、host 吊销通知与过滤、重试指纹新语义、用户消息落盘时机、单实例锁原子接管、Host 校验收紧与 token 转义、seq_gap 检测与重放；第三轮定向复核修复 SQLite/PostgreSQL `listApprovals([])`/`listAllowRules([])` 空主机过滤泄露与 resync 空目标主机安全空 delta、`host_revoked` 跨实例 relay 广播、allow 规则固定审批会话+字面完全匹配（旧正则规则不再匹配）、cloud-link ack 计入 `invalid` 并保留未完全确认 outbox、单实例锁恢复失败保留 claim 副本、Core SDK 4003 `host revoked` 保留 token 不触发重新配对。
