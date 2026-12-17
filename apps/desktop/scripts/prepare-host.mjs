@@ -122,7 +122,8 @@ for (const helper of nativeDirs.map((dir) => path.join(dir, "spawn-helper"))) {
 console.log(`[prepare-host] node-pty 原生模块: ${path.relative(nodePtyDest, nativeDir)}`);
 
 function nodeArchiveInfo(platform, arch) {
-  const base = `node-v${NODE_VERSION}-${platform}-${arch}`;
+  const archivePlatform = platform === "win32" ? "win" : platform;
+  const base = `node-v${NODE_VERSION}-${archivePlatform}-${arch}`;
   if (platform === "win32") {
     return {
       file: `${base}.zip`,
