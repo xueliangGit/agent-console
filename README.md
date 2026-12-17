@@ -13,7 +13,7 @@
 按技术方案从零搭建的 TypeScript 全栈工程，已完成 **M0–M4**：
 
 - **M0 协议层**：模型、统一信封、bootstrap/resync、8 个命令动作、审批/事件契约（zod，三端共用）。
-- **M1 Host Agent**：统一状态 reducer、SQLite 存储、审批与 24h 放行规则、CommandRunner 幂等/冲突处理、Claude Code CLI 适配器（hooks + stream-json）、PTY 兜底适配器（node-pty / tmux）、本地 WebSocket/HTTP 网关与 debug-web 调试台。
+- **M1 Host Agent**：统一状态 reducer、SQLite 存储、审批与 24h 放行规则、CommandRunner 幂等/冲突处理、Claude Code CLI 适配器（hooks + stream-json）、新增多 Agent CLI 适配器（CodeBuddy Code `cbc`、Qoder CLI `qodercli`、Agy `agy`、DeepSeek Harness `dsh`、OpenCode `opencode`、Codex `codex`、Gemini `gemini`，见下文与 `docs/adapters.md`）、PTY 兜底适配器（node-pty / tmux）、本地 WebSocket/HTTP 网关与 debug-web 调试台。
 - **M2 云端网关**：Host 注册（enroll secret）、6 位配对码与短期客户端令牌、多主机聚合、命令路由与跨实例 relay、事件环与 delta resync、memory/Redis 状态、SQLite/PostgreSQL 持久化、静态托管移动端 PWA 与 SDK。
 - **M3 移动端 PWA**：手机端流式聊天、审批卡片（高危全屏长按 1.5 秒确认）、主机/会话列表（需用户处理优先）、停止/继续/新建会话、适配器能力展示（不硬编码 Agent 名称）、加密凭据存储、自动锁定、离线 shell 与 manifest。
 - **M4 Core SDK**：`packages/core-sdk` 统一客户端核心（seq 连续性、final 覆盖 delta、乐观消息、16ms 微批、命令幂等键与重试、断线重连/resync、离线缓存），同时供移动端与后续桌面端复用。
@@ -47,7 +47,7 @@ Host Agent host-agent (本地 127.0.0.1:8787)
 agent-console/
 ├── docs/
 │   ├── protocol.md              # 协议 v1 契约 + 网关/本地接口补充
-│   ├── adapters.md              # AgentAdapter 接口、Claude/PTY 适配器说明
+│   ├── adapters.md              # AgentAdapter 接口、Claude/多 CLI/PTY 适配器说明
 │   ├── deployment.md            # 部署与运维指南（单机/域名 TLS/Host 自启动/手机 PWA/扩容）
 │   ├── user-guide.md            # 最终用户使用指南（桌面 APP/手机 PWA/最简部署/FAQ）
 │   ├── desktop-app.md           # 桌面 APP（Tauri v2）：结构、构建、CI 发版、更新签名、限制
@@ -64,11 +64,11 @@ agent-console/
 │   │   ├── main.ts config.ts core.ts
 │   │   ├── state/               # reducer + SessionStore（200 事件环 + SQLite）
 │   │   ├── executor/            # CommandRunner / ApprovalManager / risk
-│   │   ├── adapters/            # registry / claude / pty / register-defaults
+│   │   ├── adapters/            # registry / claude / claude-compat / turn-based / binary / cbc / qodercli / agy / dsh / opencode / codex / gemini / pty
 │   │   ├── storage/db.ts
 │   │   └── uplink/              # local-gateway.ts（本地 HTTP/WS/静态）+ cloud-link.ts（云端出站）
-│   ├── scripts/                 # claude-hook-forwarder.mjs、mock-claude-cli.mjs
-│   └── test/                    # 53 测试（reducer/runner/store/gateway/pty/lock/cloud-link/e2e-claude）
+│   ├── scripts/                 # claude-hook-forwarder.mjs、mock CLI 脚本（claude / claude-compat / dsh / opencode / codex / gemini）
+│   └── test/                    # 65 测试（reducer/runner/store/gateway/pty/lock/cloud-link/e2e-claude/adapters-extended）
 ├── skins/
 │   ├── debug-web/               # 本机调试台（默认 Host 静态目录，9 个 ui-logic 单测）
 │   └── mobile-web/              # 移动端 PWA（public/ + 22 个 ui-logic 单测）
@@ -92,10 +92,10 @@ pnpm build
 pnpm check:kernel
 ```
 
-当前测试构成（共 266 个用例，另含桌面端 Rust 42 个单元测试）：
+当前测试构成（共 278 个用例，另含桌面端 Rust 42 个单元测试）：
 
 - `@agent-console/protocol`：19 个契约测试（模型、状态迁移、Event/Command/信封往返、标识与同步，含 allowRules 与 seq_gap）。
-- `@agent-console/host-agent`：53 个测试（reducer、CommandRunner 幂等持久化/审批/用户消息落盘时机、SessionStore 环与持久化/allowRules、LocalGateway HTTP/WS/心跳/本地 token 鉴权/Host 与 Origin 严格校验/移动端静态与 SDK、PTY、单实例锁恢复与并发保护、cloud-link ack/outbox 结算、mock CLI 端到端）。
+- `@agent-console/host-agent`：65 个测试（reducer、CommandRunner 幂等持久化/审批/用户消息落盘时机、SessionStore 环与持久化/allowRules、LocalGateway HTTP/WS/心跳/本地 token 鉴权/Host 与 Origin 严格校验/移动端静态与 SDK、PTY、单实例锁恢复与并发保护、cloud-link ack/outbox 结算、mock CLI 端到端；以及 12 个新增适配器测试覆盖 cbc/qodercli/agy/dsh/opencode/codex/gemini 的探测、流式消息、工具调用、hooks 审批、失败退出与 stop/resume）。
 - `@agent-console/gateway`：48 个测试（auth/storage 17、网关 HTTP/WS/鉴权/限流/审批/管理员吊销与跨实例通知/空主机 resync 隔离 24、网关 + host cloud-link 集成与重连恢复/缺口降级/seq_gap 重放 7）。
 - `@agent-console/core-sdk`：100 个测试（连接/鉴权与 4003 host_revoked 保留令牌、事件 seq 与批处理、动作与乐观更新、审批、重连/心跳/新重试指纹语义、allowRules 同步、缓存、URL/pair 工具）。
 - `@agent-console/mobile-web`：22 个 `ui-logic` 测试 + 脚本语法检查（排序/优先级、审批按钮与长按状态机、允许规则、流式消息上滑跟底、高危全屏样式、能力展示、转义与卡片渲染、布局与接线检查等）。
@@ -165,6 +165,24 @@ curl -s -X POST http://127.0.0.1:8787/api/resync \
 - 配置模板：`.env.example`（网关、Compose、Host Agent 环境变量全部带注释）。
 - 完整步骤：域名/TLS、2C4G 单机（Compose 或裸机 Node + systemd）、Host Agent 在 macOS LaunchAgent / Linux systemd --user / Windows WSL2 的自启动、配对流程、手机 HTTPS + PWA 安装、安全边界（仅出站、无开放端口、密钥存储、本地 token 鉴权与 `<dataDir>/local-token`、断开开关、管理员 host 吊销接口 `GATEWAY_ADMIN_TOKEN` 即时通知、跨实例 relay 广播与直接改库收敛）、2–3 台 4C8G 扩容、备份/日志/监控、升级回滚与故障排查，见 [`docs/deployment.md`](docs/deployment.md)；最终用户操作与常见问题见 [`docs/user-guide.md`](docs/user-guide.md)。
 
+## 多 Agent CLI 适配器（新增）
+
+除 `claude` 与 `pty` 外，Host 现支持以下本机 CLI 适配器（按用户 Mac 只读 `--help` 探测结果实现，详细参数、事件解析与限制见 [`docs/adapters.md`](docs/adapters.md)）：
+
+| 适配器 | CLI 版本（用户 Mac 实测） | 二进制覆盖环境变量 | 默认查找名/常见路径 | 接入方式 | approval | 主要限制 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `cbc` | CodeBuddy Code 2.191.3 | `CBC_BIN` | `cbc` / `codebuddy` / `codebuddy-code`（`~/Library/pnpm`） | 长驻 stream-json + `--settings` hooks | native/trinomial | 真实 hooks 字段兼容性未真机验证；`CBC_DANGEROUS_MODE=1` 跳过权限 |
+| `qodercli` | Qoder CLI 1.1.103 | `QODERCLI_BIN` | `qodercli`（`~/.local/bin`） | 长驻 stream-json + `--settings` hooks | native/trinomial | hooks 兼容性未真机验证；`QODERCLI_DANGEROUS_MODE=1` |
+| `agy` | Agy 1.5.28 | `AGY_BIN` | `agy`（`~/.local/bin`） | 长驻 stream-json（无 `--settings`） | none | 无 Host 审批/diff/usage 解析；默认可能等待 CLI 自身权限确认，可设 `AGY_DANGEROUS_MODE=1` |
+| `dsh` | DeepSeek Harness 0.2.1-rc.2 / App 0.3.0-rc.1 | `DSH_BIN` | `dsh`（`/usr/local/bin`、`~/Library/pnpm`） | 逐轮 `dsh headless --json --session-id` NDJSON | none | 无 Host 审批；未接 ACP/TUI/web；事件 schema 保守推断未真机验证 |
+| `opencode` | OpenCode 1.16.2 | `OPENCODE_BIN` | `opencode`（`~/Library/pnpm`） | 逐轮 `opencode run --format json` | none | 无 Host 审批；`OPENCODE_DANGEROUS_MODE=1`；新会话从事件解析 sessionID |
+| `codex` | Codex CLI 0.145.0 | `CODEX_BIN` | `codex`（`~/.npm-global/bin`） | 逐轮 `codex exec --json` JSONL，resume 用 `exec resume` | none | 固定 `-a never` + 默认 `-s workspace-write`（`CODEX_SANDBOX` 可调），`CODEX_DANGEROUS_MODE=1` 走 bypass；无 Host 审批/diff |
+| `gemini` | Gemini CLI 0.73.0 | `GEMINI_BIN` | `gemini`（`~/.npm-global/bin`） | 逐轮 `gemini -p ... -o stream-json` | none | 无 Host 审批；`GEMINI_APPROVAL_MODE`/`GEMINI_DANGEROUS_MODE=1`/`GEMINI_SANDBOX` 配置 CLI 行为 |
+
+- 所有适配器均支持 `<TOOL>_BIN` 覆盖；未设置时自动在 PATH 与 `~/Library/pnpm`、`~/.npm-global/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.local/share/pnpm` 查找。桌面 APP sidecar 已把这些目录追加到子进程 PATH。
+- `cbc`、`qodercli`、`agy` 复用 Claude Code 的 stream-json/hook 骨架（`claude-compat.ts`）；`dsh`、`opencode`、`codex`、`gemini` 使用逐轮非交互进程骨架（`turn-based.ts`），每轮结束后会话回到 `idle`，`stop`/`resume` 按各自原生参数工作。逐轮适配器不伪造审批事件，`approval:"none"`，由各 CLI 自身策略/环境变量控制权限。
+- 云电脑未安装上述任何真实 CLI，全部适配器仅通过 `host-agent/scripts/mock-*.mjs` 做单元/集成验证；真实 CLI 的 stream-json/NDJSON/JSONL 字段与 hooks 兼容性尚未在本机实测，需要在已安装并登录的机器上复核后再按实际输出调整解析。
+
 ## 真机验证步骤（安装 Claude Code CLI 后）
 
 当前云电脑未安装 `claude`，真机链路尚未实测；以下步骤供在已安装且**由用户本人登录** Claude Code 的机器上验证。本工程不会也不应代为登录任何 Agent 账号。
@@ -195,11 +213,11 @@ curl -s -X POST http://127.0.0.1:8787/api/resync \
 - **Redis / PostgreSQL / Docker 运行态未在本沙箱实跑**：环境未安装 redis-server、postgres 与 docker。RedisStateStore / PgPersistentStore 已实现并通过类型检查，测试覆盖了 MemoryStateStore、SqlitePersistentStore、PG schema 形状与网关/集成逻辑；实际 Redis pub/sub relay、PostgreSQL 持久化与 `docker compose up` 需在部署环境按 `docs/deployment.md` 实测。
 - **Web Push 未实现**：协议/hello.ok 的 `push` 当前固定为 `"none"`，无离线推送通知；仅支持前台在线 WebSocket + 断线重连。
 - 云端新建会话的适配器候选：网关暂无 `/api/probes` 聚合接口，云端模式下移动端从已有会话的 `agent`/能力信息推导候选；本地模式直接读取 Host `/api/probes`。后续可增加云端探测聚合。
-- 附件/图片上传、模型切换 UI、会话归档/搜索等协议预留字段尚未接入 UI/命令实现；PTY 模式仅基于文本输出推断 waiting_approval/waiting_input/idle/running，不创建正式 Approval 记录，也不支持审批命令、放行规则或 diff（`approval:"pty"`/`binomial` 仅为能力声明）；未实现 Codex 专用适配器（按任务要求未做）。
+- 附件/图片上传、模型切换 UI、会话归档/搜索等协议预留字段尚未接入 UI/命令实现；PTY 模式仅基于文本输出推断 waiting_approval/waiting_input/idle/running，不创建正式 Approval 记录，也不支持审批命令、放行规则或 diff（`approval:"pty"`/`binomial` 仅为能力声明）；新增的 cbc/qodercli/agy/dsh/opencode/codex/gemini 适配器已按用户 Mac 探测参数实现，但云端仅用 mock 脚本验证，real CLI 事件 schema、hooks 兼容性与权限行为均未真机实测（详见 `docs/adapters.md`）；其中 agy/dsh/opencode/codex/gemini 无 Host 审批桥（`approval:"none"`）。
 - 本地 Host 模式已启用本地 token 鉴权（启动时使用 `AGENT_CONSOLE_LOCAL_TOKEN` 固定或每次启动随机生成；无论固定或随机都会把当前 token 写入 `<dataDir>/local-token` mode 0600，固定值不自动轮换，随机值重启变化，并注入同值页面 meta 且属性已转义）与 Host/Origin 校验（Host 仅信任 localhost/回环/绑定地址/allowed origins 主机名，不信任任意 IP；`AGENT_CONSOLE_ALLOWED_ORIGINS` 可配置来源，HTTPS 反代必须配置），仍应仅绑定回环；HTTP 非安全上下文下 PWA 不注册 Service Worker、凭据不落盘；请勿暴露 8787 公网，手机访问建议走云端 HTTPS 域名。
 - PWA「解除配对并退出」/「断开连接」会清除加密令牌与设置模式，但 IndexedDB 中的离线会话缓存仍保留（需清除站点数据才能一并删除）；自动锁定 5 分钟后同样保留离线缓存；退出按钮不会自动撤销服务端令牌。
 - 事件环仅保留每会话最近 200 条/10 分钟用于 delta resync，不提供持久事件历史与分页；审计 `audit_logs` 非 append-only/防篡改存储，memory 后端限 5000 条，写入失败仅日志，无独立对外查询 API。
 - 多网关 relay / 2–3 台横向扩容为配置与实现就绪，未做真实多实例压测；暂无内置 Prometheus 指标端点（以 `/healthz`、日志与数据库审计为主）。
-- 真实 Claude Code CLI 兼容性尚未实测（本机未安装）；当前以 `host-agent/scripts/mock-claude-cli.mjs` 做端到端验证。
+- 真实 Claude Code CLI 兼容性尚未实测（本机未安装）；当前以 `host-agent/scripts/mock-claude-cli.mjs` 做端到端验证。新增 cbc/qodercli/agy/dsh/opencode/codex/gemini 适配器同样仅在云端以 mock 脚本验证，未用真实 CLI 实测。
 
 更多实现细节见 [`docs/implementation-report.md`](docs/implementation-report.md)。

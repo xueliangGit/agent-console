@@ -50,6 +50,7 @@ AGENT_CONSOLE_NAME=my-laptop
 AGENT_CONSOLE_GATEWAY_URL=https://console.example.com
 AGENT_CONSOLE_ENROLL_SECRET=<与网关 GATEWAY_ENROLL_SECRET 相同>
 # 具体 Agent CLI 由你本人安装并登录；默认从 PATH 查找 claude
+# 其他 CLI 可用 CBC_BIN / QODERCLI_BIN / AGY_BIN / DSH_BIN / OPENCODE_BIN / CODEX_BIN / GEMINI_BIN 指定绝对路径
 ```
 
 启动并查看日志中的 6 位配对码：
@@ -162,7 +163,21 @@ pnpm host
 ### 2.9 使用自己的 Agent CLI
 
 - 结构化能力最好的是 Claude Code CLI：由你本人安装并登录（确保终端执行 `claude --version` 正常），Host 探测到 `claude` 后，新建会话选择 `claude` 适配器即可使用正式审批、放行规则、diff 与高危确认等完整能力。
-- 若未安装 `claude`：Host 仍可使用 **PTY 兜底**适配器（`pty`），但能力有限——不创建正式审批记录、不支持放行规则/审批命令/diff，仅根据输出文本推断状态。
+- 除 `claude` 外，Host 还会探测本机已安装的多个 Agent CLI（由你本人安装并登录，本系统不代登录）：
+
+  | 适配器 | CLI | 环境变量覆盖 | 说明与限制 |
+  | --- | --- | --- | --- |
+  | `cbc` | CodeBuddy Code `cbc` / `codebuddy` / `codebuddy-code`（实测 2.191.3） | `CBC_BIN` | 与 Claude 同构的 stream-json + hooks（`--settings`）审批/diff/usage；`CBC_DANGEROUS_MODE=1` 跳过权限；hooks 兼容性未真机验证 |
+  | `qodercli` | Qoder CLI（实测 1.1.103） | `QODERCLI_BIN` | 与 Claude 同构的 stream-json + hooks 审批/diff/usage；`QODERCLI_DANGEROUS_MODE=1`；hooks 兼容性未真机验证 |
+  | `agy` | Agy（实测 1.5.28） | `AGY_BIN` | stream-json 结构化消息；无 hooks/审批桥（`approval:none`），默认可能等待 CLI 自身权限确认；`AGY_DANGEROUS_MODE=1` 跳过权限 |
+  | `dsh` | DeepSeek Harness（实测 0.2.1-rc.2 / 桌面 0.3.0-rc.1） | `DSH_BIN` | 每轮调用 `dsh headless --json`（NDJSON），支持会话复用/stop/resume；无 Host 审批/工具 diff |
+  | `opencode` | OpenCode（实测 1.16.2） | `OPENCODE_BIN` | 每轮 `opencode run --format json`，支持 `--model`/恢复；`OPENCODE_DANGEROUS_MODE=1` 跳过权限；无 Host 审批 |
+  | `codex` | Codex CLI（实测 0.145.0） | `CODEX_BIN` | 每轮 `codex exec --json` JSONL，支持 `exec resume`/用量；默认 `-a never -s workspace-write`（`CODEX_SANDBOX` 可调），`CODEX_DANGEROUS_MODE=1` 走 bypass；无 Host 审批/diff |
+  | `gemini` | Gemini CLI（实测 0.73.0） | `GEMINI_BIN` | 每轮 `gemini -p ... -o stream-json`，支持用量/恢复；权限由 `GEMINI_APPROVAL_MODE`、`GEMINI_DANGEROUS_MODE=1`（yolo）与 `GEMINI_SANDBOX` 控制；无 Host 审批 |
+
+- 探测时优先读取上述 `<TOOL>_BIN`；未设置时自动查找 PATH 以及 `~/Library/pnpm`、`~/.npm-global/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.local/share/pnpm`（桌面 APP 已把这些目录加入 Host 子进程 PATH）。如果你的 CLI 安装在其他位置，在启动 Host/桌面配置环境变量中设置 `<TOOL>_BIN` 为绝对路径即可。
+- `cbc`、`qodercli` 的 hooks/审批复用 Claude Code 设置格式，但真实 CLI 兼容性尚未真机验证；`agy`、`dsh`、`opencode`、`codex`、`gemini` 不提供 Host 审批记录/放行规则，不会伪造审批事件，工具是否执行取决于各 CLI 自身权限模式或上述环境变量。真实 CLI 的流式事件字段仍需在已登录的机器上复核。
+- 若都未安装：Host 仍可使用 **PTY 兜底**适配器（`pty`），但能力有限——不创建正式审批记录、不支持放行规则/审批命令/diff，仅根据输出文本推断状态。
 
 ---
 
@@ -236,7 +251,9 @@ pnpm host
 
 | 问题 | 说明与处理 |
 | --- | --- |
-| 没有安装 `claude` / 适配器不可用 | 用户本人安装 Claude Code CLI 并完成登录，确认 `claude --version` 正常后重启 Host；临时可用 PTY 兜底适配器，但无正式审批/放行规则/diff。 |
+| 没有安装 `claude` / 适配器不可用 | 用户本人安装 Claude Code CLI 并完成登录，确认 `claude --version` 正常后重启 Host；也可使用已支持的 `cbc`/`qodercli`/`agy`/`dsh`/`opencode`/`codex`/`gemini`（用 `<TOOL>_BIN` 指定路径），临时可用 PTY 兜底适配器。 |
+| 桌面 APP 探测不到 pnpm/npm 全局安装的 CLI | 桌面 sidecar 已追加 `~/Library/pnpm`、`~/.npm-global/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 到 PATH；仍探测不到时在宿主环境中设置 `CBC_BIN`/`QODERCLI_BIN`/`AGY_BIN`/`DSH_BIN`/`OPENCODE_BIN`/`CODEX_BIN`/`GEMINI_BIN` 为绝对路径并重启 Host。 |
+| 新增适配器没有审批卡片 / 工具直接执行 | `agy`、`dsh`、`opencode`、`codex`、`gemini` 未接入 Host 审批桥（`approval:none`），由各 CLI 自身权限策略或环境变量控制；`cbc`/`qodercli` 通过 Claude 兼容 hooks 触发审批（兼容性未真机验证）。 |
 | macOS 提示应用已损坏或无法验证开发者 | 未签名包属预期：右键应用选「打开」或到「系统设置 → 隐私与安全性」允许；仍不行时确认下载的是对应架构并重新挂载 dmg。 |
 | Windows 提示 SmartScreen 已阻止 | 点「更多信息 → 仍要运行」；只从官方 Releases 下载。 |
 | Linux 关窗后找不到应用 / 没有托盘图标 | 说明系统未检测到托盘宿主，此时关窗已最小化到任务栏并显示横幅；可点击任务栏恢复，或为面板启用 Status Tray 插件后重启应用；也可用页面「退出」彻底退出。 |

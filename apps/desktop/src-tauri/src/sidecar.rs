@@ -193,16 +193,21 @@ impl SidecarManager {
         }
         if !cfg!(windows) {
             if let Ok(path_var) = env::var("PATH") {
-                let mut extra = vec!["/opt/homebrew/bin", "/usr/local/bin"];
-                let home_bin = env::var("HOME").ok().map(|h| format!("{h}/.local/bin"));
-                let home_bin_ref = home_bin.as_deref();
-                if let Some(hb) = home_bin_ref {
-                    extra.push(hb);
+                let mut extra = vec!["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string()];
+                if let Ok(home) = env::var("HOME") {
+                    for suffix in [
+                        ".local/bin",
+                        "Library/pnpm",
+                        ".npm-global/bin",
+                        ".local/share/pnpm",
+                    ] {
+                        extra.push(format!("{home}/{suffix}"));
+                    }
                 }
                 let mut parts = vec![path_var];
                 for item in extra {
                     if !parts.iter().any(|p| p.split(':').any(|x| x == item)) {
-                        parts.push(item.to_string());
+                        parts.push(item);
                     }
                 }
                 cmd.env("PATH", parts.join(":"));
