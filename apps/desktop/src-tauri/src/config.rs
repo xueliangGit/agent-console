@@ -2,7 +2,8 @@ use crate::paths::UserPaths;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use url::Url;
 
 fn default_mode() -> String {
     "local".to_string()
@@ -70,9 +71,23 @@ pub fn validate_config(config: &DesktopConfig) -> Result<(), String> {
         return Err("主机名不能包含换行符".to_string());
     }
     if config.mode == "gateway" {
-        let url = config.gateway_url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let url_text = config.gateway_url.trim();
+        if !(url_text.starts_with("http://") || url_text.starts_with("https://")) {
             return Err("网关模式需要填写 http:// 或 https:// 开头的网关地址".to_string());
+        }
+        if url_text
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err("网关地址不能包含空格或控制字符".to_string());
+        }
+        let parsed = Url::parse(url_text)
+            .map_err(|_| "网关地址格式不正确，请填写完整地址（如 https://console.example.com）".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("网关模式需要填写 http:// 或 https:// 开头的网关地址".to_string());
+        }
+        if parsed.host_str().map(|host| host.is_empty()).unwrap_or(true) {
+            return Err("网关地址缺少有效主机名".to_string());
         }
         if config.enroll_secret.trim().is_empty() {
             return Err("网关模式需要填写 ENROLL_SECRET".to_string());
@@ -90,6 +105,59 @@ pub fn load_config(path: &Path) -> Result<DesktopConfig, String> {
     let config = parsed.normalized();
     validate_config(&config)?;
     Ok(config)
+}
+
+pub fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    let backup = path.with_extension(format!("json.corrupt.{stamp}"));
+    if fs::rename(path, &backup).is_ok() {
+        Some(backup)
+    } else {
+        None
+    }
+}
+
+fn replace_config_file(tmp: &Path, path: &Path) -> Result<(), String> {
+    match fs::rename(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            #[cfg(windows)]
+            {
+                let backup = path.with_extension(format!("json.bak.{}", std::process::id()));
+                let had_old = path.exists();
+                if had_old {
+                    if let Err(err) = fs::rename(path, &backup) {
+                        let _ = fs::remove_file(tmp);
+                        return Err(format!("保存配置失败: {first}; 备份旧配置失败: {err}"));
+                    }
+                }
+                match fs::rename(tmp, path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&backup);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        if had_old {
+                            let _ = fs::rename(&backup, path);
+                        }
+                        let _ = fs::remove_file(tmp);
+                        Err(format!("保存配置失败: {err}"))
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(tmp);
+                Err(format!("保存配置失败: {first}"))
+            }
+        }
+    }
 }
 
 pub fn save_config(path: &Path, config: &DesktopConfig) -> Result<DesktopConfig, String> {
@@ -113,10 +181,7 @@ pub fn save_config(path: &Path, config: &DesktopConfig) -> Result<DesktopConfig,
         file.write_all(b"\n").map_err(|e| format!("写入配置失败: {e}"))?;
         file.sync_all().map_err(|e| format!("同步配置失败: {e}"))?;
     }
-    if let Err(first) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|_| format!("保存配置失败: {first}"))?;
-    }
+    replace_config_file(&tmp, path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -228,8 +293,48 @@ mod tests {
         assert!(validate_config(&cfg).is_err());
         cfg.gateway_url = "https://console.example.com".into();
         assert!(validate_config(&cfg).is_err());
+        cfg.gateway_url = "https://".into();
         cfg.enroll_secret = "s3cret".into();
+        assert!(validate_config(&cfg).is_err());
+        cfg.gateway_url = "https://console.example.com/path with space".into();
+        assert!(validate_config(&cfg).is_err());
+        cfg.gateway_url = "https://console example.com".into();
+        assert!(validate_config(&cfg).is_err());
+        cfg.gateway_url = "https://console.example.com".into();
         assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn backup_corrupt_config_preserves_original_content() {
+        let dir = temp_dir("corrupt-backup");
+        let path = dir.join("desktop-config.json");
+        fs::write(&path, "{bad-json").unwrap();
+        let backup = backup_corrupt_config(&path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{bad-json");
+        assert!(backup_corrupt_config(&path).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_overwrites_existing_config_without_leftover_tmp_files() {
+        let dir = temp_dir("overwrite");
+        let path = dir.join("desktop-config.json");
+        let mut first = DesktopConfig::default();
+        first.host_name = "first".into();
+        save_config(&path, &first).unwrap();
+        let mut second = DesktopConfig::default();
+        second.host_name = "second".into();
+        save_config(&path, &second).unwrap();
+        assert_eq!(load_config(&path).unwrap().host_name, "second");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name != "desktop-config.json")
+            .collect();
+        assert!(leftovers.is_empty(), "存在残留临时文件: {leftovers:?}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

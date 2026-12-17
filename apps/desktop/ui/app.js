@@ -142,6 +142,15 @@ function renderUpdate() {
 
 function renderState() {
   if (!state) return;
+  el("tray-hint").classList.toggle("hidden", Boolean(state.trayReady));
+  const warning = el("config-warning");
+  if (state.autostartWarning) {
+    warning.textContent = state.autostartWarning;
+    warning.classList.remove("hidden");
+  } else {
+    warning.textContent = "";
+    warning.classList.add("hidden");
+  }
   setText("app-version", `v${state.appVersion}`);
   setText("gateway-summary", describeGatewaySummary(state.config));
   setText("data-dir", state.dataDir || state.paths?.root);
@@ -173,6 +182,26 @@ async function pollState() {
   } finally {
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = setTimeout(pollState, 1500);
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    try {
+      document.execCommand("copy");
+      return true;
+    } catch {
+      return false;
+    } finally {
+      area.remove();
+    }
   }
 }
 
@@ -240,22 +269,17 @@ function bindEvents() {
       showToast("暂无可复制的配对码", "error");
       return;
     }
-    try {
-      await navigator.clipboard.writeText(code);
-      showToast("配对码已复制", "ok");
-    } catch {
-      const area = document.createElement("textarea");
-      area.value = code;
-      document.body.appendChild(area);
-      area.select();
-      try {
-        document.execCommand("copy");
-        showToast("配对码已复制", "ok");
-      } catch {
-        showToast("复制失败，请手动选择", "error");
-      }
-      area.remove();
+    const copied = await copyText(code);
+    showToast(copied ? "配对码已复制" : "复制失败，请手动选择", copied ? "ok" : "error");
+  });
+  el("btn-copy-url").addEventListener("click", async () => {
+    const url = state?.host?.localUrl;
+    if (!url) {
+      showToast("暂无可复制的地址", "error");
+      return;
     }
+    const copied = await copyText(url);
+    showToast(copied ? "地址已复制" : "复制失败，请手动选择", copied ? "ok" : "error");
   });
   el("btn-open-data-dir").addEventListener("click", () =>
     withAction(() => invoke("open_data_dir"))
@@ -264,10 +288,7 @@ function bindEvents() {
     withAction(() => invoke("open_logs_dir"))
   );
   el("btn-check-update").addEventListener("click", () =>
-    withAction(async () => {
-      await invoke("check_update");
-      showToast("已触发检查更新");
-    })
+    withAction(() => invoke("check_update"), "已开始检查更新")
   );
   el("btn-install-update").addEventListener("click", () => {
     if (!window.confirm("将停止 Host 并重启安装更新，是否继续？")) return;
@@ -281,6 +302,9 @@ function bindEvents() {
     refreshLog();
   });
   el("btn-refresh-log").addEventListener("click", refreshLog);
+  listen("tray-unavailable", () => {
+    showToast("未检测到系统托盘，窗口已最小化到任务栏");
+  }).catch(() => {});
   listen("show-pairing", () => {
     const card = el("pairing-card");
     card.classList.remove("flash");

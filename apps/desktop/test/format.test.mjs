@@ -55,7 +55,14 @@ test("describeHostStatus 映射状态与颜色", () => {
 });
 
 test("describeUpdateStatus 覆盖自动更新状态", () => {
-  assert.match(describeUpdateStatus({ configured: false, status: "disabled" }), /未启用/);
+  assert.equal(
+    describeUpdateStatus({ configured: false, status: "disabled" }),
+    "自动更新未启用（开发构建或未配置签名公钥）"
+  );
+  assert.equal(
+    describeUpdateStatus({ configured: true, status: "disabled" }),
+    "自动更新未启用（开发构建或未配置签名公钥）"
+  );
   assert.match(describeUpdateStatus({ configured: true, status: "idle", enabled: true }), /等待自动检查/);
   assert.match(describeUpdateStatus({ configured: true, status: "idle", enabled: false }), /自动检查已关闭/);
   assert.match(describeUpdateStatus({ configured: true, status: "checking" }), /正在检查/);
@@ -113,6 +120,26 @@ test("validateConfigInput 校验本地与网关模式", () => {
     }),
     null
   );
+  assert.match(
+    validateConfigInput({
+      mode: "gateway",
+      gatewayUrl: "https://console.example.com/path with space",
+      enrollSecret: "secret",
+      hostName: "",
+      port: 8787,
+    }),
+    /空格/
+  );
+  assert.match(
+    validateConfigInput({
+      mode: "gateway",
+      gatewayUrl: "https://",
+      enrollSecret: "secret",
+      hostName: "",
+      port: 8787,
+    }),
+    /格式不正确/
+  );
   assert.match(validateConfigInput({ mode: "local", port: 0 }), /端口/);
   assert.match(validateConfigInput({ mode: "local", port: 8787, hostName: "a\nb" }), /换行/);
   assert.match(validateConfigInput({ mode: "cloud", port: 8787 }), /模式/);
@@ -140,6 +167,9 @@ test("界面包含必需功能入口与命令绑定", () => {
     "field-auto-update",
     "btn-check-update",
     "btn-install-update",
+    "btn-copy-url",
+    "tray-hint",
+    "config-warning",
     "log-view",
     "btn-quit",
   ]) {
@@ -167,6 +197,7 @@ test("Tauri 配置包含桌面应用必需项与更新配置", () => {
   assert.equal(conf.build.frontendDist, "../ui");
   assert.equal(conf.bundle.resources[0], "resources/");
   assert.equal(conf.bundle.createUpdaterArtifacts, true);
+  assert.equal(conf.bundle.macOS.minimumSystemVersion, "11.0");
   assert.ok(conf.bundle.targets);
   assert.ok(conf.plugins.updater.endpoints[0].includes("xueliangGit/agent-console"));
   assert.ok(conf.plugins.updater.pubkey);

@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布标签（留空自动生成 v<run_number>）"
-        required: false
+        description: "发布标签（必须形如 v0.2.0，版本号将同步写入桌面清单并用于自动更新）"
+        required: true
         type: string
 
 permissions:
@@ -62,12 +62,6 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build workspace packages
-        run: pnpm build
-
-      - name: Prepare desktop runtime resources
-        run: pnpm --filter @agent-console/desktop prepare:host
-
       - name: Resolve release tag
         id: tag
         shell: bash
@@ -75,10 +69,33 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            INPUT_TAG="${{ inputs.tag }}"
-            TAG="${INPUT_TAG:-v${{ github.run_number }}}"
+            TAG="${{ inputs.tag }}"
           fi
+          if [ -z "$TAG" ]; then
+            echo "::error::缺少发布标签"
+            exit 1
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "::error::发布标签必须以 v 开头（例如 v0.2.0）: ${TAG}"
+              exit 1
+              ;;
+          esac
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync desktop version from tag
+        run: node apps/desktop/scripts/set-version.mjs "${{ steps.tag.outputs.tag }}"
+
+      - name: Build workspace packages
+        run: pnpm build
+
+      - name: Prepare desktop runtime resources
+        run: pnpm --filter @agent-console/desktop prepare:host
+
+      - name: Verify desktop resources
+        run: pnpm --filter @agent-console/desktop check:resources
 
       - name: Configure updater signing
         shell: bash
@@ -87,8 +104,7 @@ jobs:
         run: |
           if [ -z "$SIGNING_KEY" ]; then
             echo "未配置 TAURI_SIGNING_PRIVATE_KEY：本次仅构建安装包，不生成 latest.json 与 .sig 更新签名文件"
-            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > apps/desktop/src-tauri/tauri.ci.conf.json
-            echo "CONFIG_ARGS=--config tauri.ci.conf.json" >> "$GITHUB_ENV"
+            echo "CONFIG_ARGS=--config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'" >> "$GITHUB_ENV"
           fi
 
       - name: Build and publish release

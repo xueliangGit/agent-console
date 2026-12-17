@@ -57,5 +57,11 @@ jobs:
       - name: Kernel purity check
         run: pnpm check:kernel
 
+      - name: Prepare desktop resources
+        run: pnpm --filter @agent-console/desktop prepare:host
+
+      - name: Verify desktop resources
+        run: pnpm --filter @agent-console/desktop check:resources
+
       - name: Desktop Rust tests
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

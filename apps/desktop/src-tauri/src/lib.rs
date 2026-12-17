@@ -1,11 +1,16 @@
+pub mod browser;
 pub mod config;
 pub mod health;
 pub mod logs;
 pub mod paths;
 pub mod sidecar;
+pub mod tray_host;
 pub mod update;
 
-use config::{host_config_changed, load_config, save_config as save_config_file, DesktopConfig};
+use config::{
+    backup_corrupt_config, host_config_changed, load_config, save_config as save_config_file,
+    DesktopConfig,
+};
 use health::{fetch_health, read_pairing_now, PairingInfo};
 use logs::{append_log, tail_lines};
 use paths::UserPaths;
@@ -16,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_opener::OpenerExt;
@@ -29,10 +34,14 @@ pub struct AppState {
     pub sidecar: Arc<SidecarManager>,
     pub updater: Arc<UpdateController>,
     pub start_error: Mutex<Option<String>>,
+    pub autostart_warning: Mutex<Option<String>>,
+    pub tray: Mutex<Option<TrayIcon>>,
     pub quitting: AtomicBool,
     pub cleaned: AtomicBool,
     pub tray_ready: AtomicBool,
 }
+
+const AUTOSTART_WARNING: &str = "开机自启设置失败，请检查系统权限后重试（详见 desktop.log）";
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +81,7 @@ pub struct DesktopState {
     pub app_version: String,
     pub data_dir: String,
     pub tray_ready: bool,
+    pub autostart_warning: Option<String>,
 }
 
 fn config_or_default(state: &AppState) -> DesktopConfig {
@@ -84,6 +94,12 @@ fn config_or_default(state: &AppState) -> DesktopConfig {
 
 fn set_start_error(state: &AppState, message: Option<String>) {
     if let Ok(mut guard) = state.start_error.lock() {
+        *guard = message;
+    }
+}
+
+fn set_autostart_warning(state: &AppState, message: Option<String>) {
+    if let Ok(mut guard) = state.autostart_warning.lock() {
         *guard = message;
     }
 }
@@ -155,8 +171,9 @@ fn build_state(state: &AppState) -> DesktopState {
     } else {
         None
     };
-    let local_url = format!("http://127.0.0.1:{}/", config.port);
+    let local_url = browser::console_url(config.port);
     let port = config.port;
+    let autostart_warning = state.autostart_warning.lock().ok().and_then(|g| g.clone());
     DesktopState {
         config,
         paths: PathsInfo {
@@ -185,6 +202,7 @@ fn build_state(state: &AppState) -> DesktopState {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         data_dir: state.paths.root.to_string_lossy().to_string(),
         tray_ready: state.tray_ready.load(Ordering::SeqCst),
+        autostart_warning,
     }
 }
 
@@ -197,11 +215,21 @@ fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
 fn open_console_internal(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<Arc<AppState>>();
     let port = config_or_default(&state).port;
-    let url = format!("http://127.0.0.1:{port}/");
+    let url = browser::console_url(port);
     append_log(&state.paths.desktop_log, &format!("打开控制台 {url}"));
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| format!("打开控制台失败: {e}"))
+    match browser::open_url(&url) {
+        Ok(program) => {
+            append_log(&state.paths.desktop_log, &format!("已通过 {program} 打开控制台"));
+            Ok(())
+        }
+        Err(failure) => {
+            append_log(
+                &state.paths.desktop_log,
+                &format!("打开控制台失败，已尝试: {}", failure.attempted.join(", ")),
+            );
+            Err(failure.friendly)
+        }
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -221,7 +249,8 @@ fn cleanup_and_exit(app: &AppHandle, state: &AppState) {
     app.exit(0);
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
+    let window_item = MenuItem::with_id(app, "show-window", "显示主窗口", true, None::<&str>)?;
     let open_item = MenuItem::with_id(app, "open-console", "打开控制台", true, None::<&str>)?;
     let pairing_item = MenuItem::with_id(app, "show-pairing", "显示配对码", true, None::<&str>)?;
     let update_item = MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
@@ -229,14 +258,24 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&open_item, &pairing_item, &update_item, &separator, &quit_item],
+        &[
+            &window_item,
+            &open_item,
+            &pairing_item,
+            &update_item,
+            &separator,
+            &quit_item,
+        ],
     )?;
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
-    TrayIconBuilder::with_id("agent-console-tray")
+    let tray = TrayIconBuilder::with_id("agent-console-tray")
         .icon(icon)
         .tooltip("Agent Console")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
+            "show-window" => {
+                show_main_window(app);
+            }
             "open-console" => {
                 let _ = open_console_internal(app);
             }
@@ -265,7 +304,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    Ok(())
+    Ok(tray)
 }
 
 #[tauri::command]
@@ -293,6 +332,9 @@ fn save_config(
     );
     if let Err(err) = apply_autostart(&app, saved.auto_start) {
         append_log(&state.paths.desktop_log, &format!("应用开机自启设置失败: {err}"));
+        set_autostart_warning(state.inner(), Some(AUTOSTART_WARNING.to_string()));
+    } else {
+        set_autostart_warning(state.inner(), None);
     }
     state.updater.set_enabled(saved.auto_update);
     if host_config_changed(&previous, &saved) || !state.sidecar.is_running() {
@@ -339,8 +381,12 @@ fn read_log(state: State<'_, Arc<AppState>>, log: String, lines: Option<usize>) 
 }
 
 #[tauri::command]
-fn check_update(state: State<'_, Arc<AppState>>) {
+fn check_update(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if !state.updater.snapshot().configured {
+        return Err(update::UPDATER_DISABLED_MESSAGE.to_string());
+    }
     state.updater.check_now(true);
+    Ok(())
 }
 
 #[tauri::command]
@@ -410,7 +456,20 @@ pub fn run() {
                 Ok(cfg) => cfg,
                 Err(err) => {
                     append_log(&paths.desktop_log, &format!("读取配置失败，使用默认配置: {err}"));
-                    DesktopConfig::default()
+                    if let Some(backup) = backup_corrupt_config(&paths.config_file) {
+                        append_log(
+                            &paths.desktop_log,
+                            &format!("已备份损坏配置到 {}", backup.display()),
+                        );
+                    }
+                    let default_cfg = DesktopConfig::default();
+                    match save_config_file(&paths.config_file, &default_cfg) {
+                        Ok(_) => append_log(&paths.desktop_log, "已重写默认配置"),
+                        Err(save_err) => {
+                            append_log(&paths.desktop_log, &format!("写入默认配置失败: {save_err}"));
+                        }
+                    }
+                    default_cfg
                 }
             };
             if !paths.config_file.exists() {
@@ -448,6 +507,8 @@ pub fn run() {
                 sidecar,
                 updater,
                 start_error: Mutex::new(None),
+                autostart_warning: Mutex::new(None),
+                tray: Mutex::new(None),
                 quitting: AtomicBool::new(false),
                 cleaned: AtomicBool::new(false),
                 tray_ready: AtomicBool::new(false),
@@ -457,23 +518,66 @@ pub fn run() {
             if config.auto_start {
                 if let Err(err) = apply_autostart(&app_handle, true) {
                     append_log(&state.paths.desktop_log, &format!("应用开机自启设置失败: {err}"));
+                    set_autostart_warning(&state, Some(AUTOSTART_WARNING.to_string()));
                 }
             }
-            match setup_tray(&app_handle) {
-                Ok(()) => state.tray_ready.store(true, Ordering::SeqCst),
-                Err(err) => {
-                    append_log(&state.paths.desktop_log, &format!("创建托盘失败（将不常驻托盘）: {err}"));
+            let tray_created = match setup_tray(&app_handle) {
+                Ok(tray) => {
+                    if let Ok(mut guard) = state.tray.lock() {
+                        *guard = Some(tray);
+                    }
+                    true
                 }
+                Err(err) => {
+                    append_log(
+                        &state.paths.desktop_log,
+                        &format!("创建托盘失败（将不常驻托盘）: {err}"),
+                    );
+                    false
+                }
+            };
+            let host_available = tray_host::tray_host_available();
+            let tray_ready = tray_host::effective_tray_ready(tray_created, host_available);
+            state.tray_ready.store(tray_ready, Ordering::SeqCst);
+            if tray_created && !host_available {
+                append_log(
+                    &state.paths.desktop_log,
+                    "未检测到系统托盘宿主，关闭窗口将最小化到任务栏",
+                );
             }
             if let Some(window) = app_handle.get_webview_window("main") {
                 let close_handle = app_handle.clone();
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         let st = close_handle.state::<Arc<AppState>>();
-                        if !st.quitting.load(Ordering::SeqCst) && st.tray_ready.load(Ordering::SeqCst) {
-                            api.prevent_close();
-                            if let Some(w) = close_handle.get_webview_window("main") {
-                                let _ = w.hide();
+                        let action = tray_host::decide_close_action(
+                            st.quitting.load(Ordering::SeqCst),
+                            st.tray_ready.load(Ordering::SeqCst),
+                        );
+                        match action {
+                            tray_host::CloseAction::AllowClose => {}
+                            tray_host::CloseAction::HideToTray => {
+                                api.prevent_close();
+                                if let Some(w) = close_handle.get_webview_window("main") {
+                                    let _ = w.hide();
+                                }
+                                if let Some(tray) =
+                                    st.tray.lock().ok().and_then(|guard| guard.clone())
+                                {
+                                    let _ = tray.set_visible(true);
+                                }
+                            }
+                            tray_host::CloseAction::MinimizeToTaskbar => {
+                                api.prevent_close();
+                                if let Some(w) = close_handle.get_webview_window("main") {
+                                    let _ = w.unminimize();
+                                    let _ = w.minimize();
+                                }
+                                append_log(
+                                    &st.paths.desktop_log,
+                                    "未检测到系统托盘宿主，关闭窗口已最小化到任务栏",
+                                );
+                                let _ = close_handle.emit("tray-unavailable", ());
                             }
                         }
                     }

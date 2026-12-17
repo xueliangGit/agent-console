@@ -49,12 +49,14 @@ export function describeHostStatus(host) {
   }
 }
 
+const UPDATER_DISABLED_TEXT = "自动更新未启用（开发构建或未配置签名公钥）";
+
 export function describeUpdateStatus(update) {
   if (!update) return "未知";
-  if (!update.configured) return "未启用（开发构建或尚未配置更新签名公钥）";
+  if (!update.configured) return UPDATER_DISABLED_TEXT;
   switch (update.status) {
     case "disabled":
-      return "未启用（开发构建或尚未配置更新签名公钥）";
+      return UPDATER_DISABLED_TEXT;
     case "idle":
       return update.enabled ? "等待自动检查" : "自动检查已关闭，可手动检查";
     case "checking":
@@ -98,6 +100,19 @@ export function validateConfigInput(input) {
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
       return "网关模式需要填写 http:// 或 https:// 开头的网关地址";
     }
+    if (/\s/.test(url) || /[\u0000-\u001f\u007f]/.test(url)) {
+      return "网关地址不能包含空格或控制字符";
+    }
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return "网关地址格式不正确，请填写完整地址（如 https://console.example.com）";
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "网关模式需要填写 http:// 或 https:// 开头的网关地址";
+    }
+    if (!parsed.hostname) return "网关地址缺少有效主机名";
     if (!String(input.enrollSecret || "").trim()) return "网关模式需要填写 ENROLL_SECRET";
   }
   return null;

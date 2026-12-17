@@ -26,6 +26,13 @@ impl HostLaunchSpec {
                 main.display()
             ));
         }
+        let hook_script = resource_root.join("scripts").join("claude-hook-forwarder.mjs");
+        if !hook_script.is_file() {
+            return Err(format!(
+                "未找到 Claude hooks 转发脚本: {}（请重新执行 prepare:host）",
+                hook_script.display()
+            ));
+        }
         let node = resolve_node_binary(resource_root)?;
         if node.starts_with(resource_root) {
             ensure_executable(&node);
@@ -209,6 +216,18 @@ impl SidecarManager {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = cmd.spawn().map_err(|e| format!("启动 Host Agent 失败: {e}"))?;
         let pid = child.id();
         *guard = Some(child);
@@ -264,12 +283,15 @@ impl SidecarManager {
         }
         #[cfg(unix)]
         {
+            let pgid = child.id() as i32;
             unsafe {
-                libc::kill(child.id() as i32, libc::SIGTERM);
+                libc::kill(-pgid, libc::SIGTERM);
+                libc::kill(pgid, libc::SIGTERM);
             }
         }
         #[cfg(windows)]
         {
+            kill_windows_process_tree(child.id());
             let _ = child.kill();
         }
         for _ in 0..50 {
@@ -281,10 +303,32 @@ impl SidecarManager {
                 Err(_) => break,
             }
         }
+        #[cfg(unix)]
+        {
+            let pgid = child.id() as i32;
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+                libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        {
+            kill_windows_process_tree(child.id());
+        }
         let _ = child.kill();
         let exit_code = child.wait().ok().and_then(|status| status.code());
         finish_stop(&self.log_path, exit_code)
     }
+}
+
+#[cfg(windows)]
+fn kill_windows_process_tree(pid: u32) {
+    let pid_text = pid.to_string();
+    let _ = Command::new("taskkill")
+        .args(["/PID", pid_text.as_str(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn finish_stop(log_path: &Path, exit_code: Option<i32>) -> Option<i32> {
@@ -339,6 +383,8 @@ mod tests {
         let resources = root.join("resources");
         fs::create_dir_all(resources.join("host-agent/dist")).unwrap();
         fs::write(resources.join("host-agent/dist/main.js"), "//").unwrap();
+        fs::create_dir_all(resources.join("scripts")).unwrap();
+        fs::write(resources.join("scripts/claude-hook-forwarder.mjs"), "//").unwrap();
         fs::create_dir_all(resources.join("node/bin")).unwrap();
         let node = resources.join("node/bin/node");
         fs::write(&node, "#!/bin/sh\nexit 0\n").unwrap();
@@ -370,11 +416,24 @@ mod tests {
         let root = temp_dir("missing-node");
         fs::create_dir_all(root.join("host-agent/dist")).unwrap();
         fs::write(root.join("host-agent/dist/main.js"), "//").unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::write(root.join("scripts/claude-hook-forwarder.mjs"), "//").unwrap();
         let result = HostLaunchSpec::from_config(&DesktopConfig::default(), &UserPaths::from_root(&root), &root);
         match result {
             Ok(spec) => assert_ne!(spec.program, root.join("node/bin/node")),
             Err(err) => assert!(err.contains("Node 22")),
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn launch_spec_missing_hook_script_errors() {
+        let root = temp_dir("missing-hook");
+        fs::create_dir_all(root.join("host-agent/dist")).unwrap();
+        fs::write(root.join("host-agent/dist/main.js"), "//").unwrap();
+        let err = HostLaunchSpec::from_config(&DesktopConfig::default(), &UserPaths::from_root(&root), &root)
+            .unwrap_err();
+        assert!(err.contains("claude-hook-forwarder.mjs"));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -421,6 +480,68 @@ mod tests {
         };
         assert!(manager.start(&spec).is_err());
         assert!(!manager.is_running());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(idx) = stat.rfind(')') {
+                if let Some(state) = stat[idx + 1..].trim_start().chars().next() {
+                    if state == 'Z' || state == 'X' {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_stop_terminates_process_group_children() {
+        let root = temp_dir("group");
+        let log_path = root.join("logs/host.log");
+        let pid_file = root.join("desc.pid");
+        let manager = SidecarManager::new(log_path);
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let spec = HostLaunchSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script],
+            envs: vec![],
+            cwd: Some(root.clone()),
+        };
+        manager.start(&spec).unwrap();
+        let mut descendant = None;
+        for _ in 0..100 {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    descendant = Some(pid);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let descendant = descendant.expect("应记录子进程 pid");
+        assert!(process_alive(descendant));
+        manager.stop();
+        let mut gone = false;
+        for _ in 0..100 {
+            if !process_alive(descendant) {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !gone {
+            unsafe {
+                libc::kill(descendant, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "停止 Host 后应清理其子进程");
         let _ = fs::remove_dir_all(root);
     }
 }

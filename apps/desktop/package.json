@@ -9,6 +9,8 @@
     "test": "node --test test/*.test.mjs",
     "build": "node scripts/check.mjs",
     "prepare:host": "node scripts/prepare-host.mjs",
+    "check:resources": "node scripts/verify-resources.mjs",
+    "set-version": "node scripts/set-version.mjs",
     "tauri": "tauri",
     "dev": "tauri dev",
     "desktop:build": "node scripts/prepare-host.mjs && tauri build",

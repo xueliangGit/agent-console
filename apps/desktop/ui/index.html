@@ -23,6 +23,7 @@
       </header>
 
       <div id="error-banner" class="banner error hidden" role="alert"></div>
+      <div id="tray-hint" class="banner warn hidden" role="status">当前系统未检测到托盘宿主，关闭窗口将最小化到任务栏，可通过页面“退出”按钮退出应用。</div>
       <div id="toast" class="toast hidden" role="status"></div>
 
       <main class="grid">
@@ -41,6 +42,7 @@
           </div>
           <div class="actions">
             <button class="btn primary" id="btn-open-console" type="button">打开控制台</button>
+            <button class="btn" id="btn-copy-url" type="button">复制地址</button>
             <button class="btn" id="btn-restart-host" type="button">重启 Host</button>
           </div>
           <div id="host-error" class="inline-error hidden"></div>
@@ -99,6 +101,7 @@
               <button class="btn" id="btn-reload-config" type="button">还原</button>
             </div>
           </form>
+          <div id="config-warning" class="inline-error hidden"></div>
         </section>
 
         <section class="card update-card">

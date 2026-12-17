@@ -1,5 +1,6 @@
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   cpSync,
@@ -7,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -14,6 +16,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyResources } from "./verify-resources.mjs";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(appDir, "../..");
@@ -24,6 +27,14 @@ const cacheDir = path.join(appDir, ".cache");
 const NODE_VERSION = process.env.AGENT_CONSOLE_NODE_VERSION || "22.22.0";
 const targetPlatform = process.env.AGENT_CONSOLE_TARGET_PLATFORM || process.platform;
 const targetArch = process.env.AGENT_CONSOLE_TARGET_ARCH || process.arch;
+
+const KNOWN_NODE_SHA256 = {
+  "v22.22.0-darwin-arm64.tar.gz": "5ed4db0fcf1eaf84d91ad12462631d73bf4576c1377e192d222e48026a902640",
+  "v22.22.0-darwin-x64.tar.gz": "5ea50c9d6dea3dfa3abb66b2656f7a4e1c8cef23432b558d45fb538c7b5dedce",
+  "v22.22.0-linux-arm64.tar.gz": "25ba95dfb96871fa2ef977f11f95ea90818c8fa15c0f2110771db08d4ba423be",
+  "v22.22.0-linux-x64.tar.gz": "c33c39ed9c80deddde77c960d00119918b9e352426fd604ba41638d6526a4744",
+  "v22.22.0-win-x64.zip": "c97fa376d2becdc8863fcd3ca2dd9a83a9f3468ee7ccf7a6d076ec66a645c77a",
+};
 
 if (!existsSync(hostDist)) {
   console.error("未找到 host-agent/dist/main.js，请先在仓库根目录执行 pnpm build");
@@ -61,6 +72,13 @@ writeFileSync(
   path.join(resourcesDir, "host-agent", "package.json"),
   `${JSON.stringify({ name: "agent-console-host-runtime", private: true, type: "module" }, null, 2)}\n`,
 );
+
+console.log("[prepare-host] 复制 Claude hooks 转发脚本");
+const hookForwarderSource = path.join(repoRoot, "host-agent", "scripts", "claude-hook-forwarder.mjs");
+if (!existsSync(hookForwarderSource)) throw new Error(`缺少 Claude hooks 转发脚本: ${hookForwarderSource}`);
+const scriptsDir = path.join(resourcesDir, "scripts");
+mkdirSync(scriptsDir, { recursive: true });
+cpSync(hookForwarderSource, path.join(scriptsDir, "claude-hook-forwarder.mjs"));
 
 copyStatic("skins/debug-web/public", "skins/debug-web/public");
 copyStatic("skins/mobile-web/public", "skins/mobile-web/public");
@@ -151,6 +169,56 @@ async function downloadFile(url, dest) {
   throw new Error(`下载 Node 运行时失败 ${url}: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
 }
 
+function sha256File(file) {
+  const hash = createHash("sha256");
+  hash.update(readFileSync(file));
+  return hash.digest("hex");
+}
+
+async function resolveExpectedNodeSha256(archiveFile) {
+  const override = process.env.AGENT_CONSOLE_NODE_SHA256;
+  if (override) {
+    const normalized = override.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(normalized)) {
+      throw new Error(`AGENT_CONSOLE_NODE_SHA256 不是有效的 SHA256: ${override}`);
+    }
+    return normalized;
+  }
+  const known = KNOWN_NODE_SHA256[archiveFile];
+  if (known) return known;
+  const url = `https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt`;
+  const res = await fetch(url, { redirect: "follow" });
+  if (!res.ok) throw new Error(`获取 Node 校验文件失败 HTTP ${res.status}: ${url}`);
+  const text = await res.text();
+  for (const line of text.split("\n")) {
+    const [hash, name] = line.trim().split(/\s+/);
+    if (name === archiveFile && /^[0-9a-f]{64}$/i.test(hash || "")) return hash.toLowerCase();
+  }
+  throw new Error(`未在 ${url} 中找到 ${archiveFile} 的 SHA256`);
+}
+
+async function ensureVerifiedArchive(archive, url, archiveFile, expectedSha256) {
+  if (existsSync(archive)) {
+    const actual = sha256File(archive);
+    if (actual !== expectedSha256) {
+      console.warn(`[prepare-host] 缓存 Node 归档 SHA256 不匹配，将重新下载: ${archiveFile}`);
+      rmSync(archive, { force: true });
+    }
+  }
+  if (!existsSync(archive)) {
+    console.log(`[prepare-host] 下载 Node ${NODE_VERSION} (${targetPlatform}-${targetArch})`);
+    await downloadFile(url, archive);
+  }
+  const actual = sha256File(archive);
+  if (actual !== expectedSha256) {
+    rmSync(archive, { force: true });
+    throw new Error(
+      `[prepare-host] Node 运行时 SHA256 校验失败: 预期 ${expectedSha256}，实际 ${actual} (${archiveFile})`,
+    );
+  }
+  console.log(`[prepare-host] Node 运行时 SHA256 校验通过: ${archiveFile}`);
+}
+
 async function provisionNodeRuntime() {
   const destDir = path.join(resourcesDir, "node");
   const destBinary = targetPlatform === "win32"
@@ -170,13 +238,11 @@ async function provisionNodeRuntime() {
   const info = nodeArchiveInfo(targetPlatform, targetArch);
   const extractDir = path.join(cacheDir, `node-v${NODE_VERSION}-${targetPlatform}-${targetArch}`);
   const cachedBinary = path.join(extractDir, info.binaryInArchive);
+  const archive = path.join(cacheDir, info.file);
+  const expectedSha256 = await resolveExpectedNodeSha256(info.file);
   if (!existsSync(cachedBinary)) {
     const url = `https://nodejs.org/dist/v${NODE_VERSION}/${info.file}`;
-    const archive = path.join(cacheDir, info.file);
-    if (!existsSync(archive)) {
-      console.log(`[prepare-host] 下载 Node ${NODE_VERSION} (${targetPlatform}-${targetArch})`);
-      await downloadFile(url, archive);
-    }
+    await ensureVerifiedArchive(archive, url, info.file, expectedSha256);
     mkdirSync(extractDir, { recursive: true });
     if (targetPlatform === "win32" && process.platform === "win32") {
       execFileSync(
@@ -186,6 +252,13 @@ async function provisionNodeRuntime() {
       );
     } else {
       execFileSync("tar", ["-xf", archive, "-C", extractDir], { stdio: "inherit" });
+    }
+  } else if (existsSync(archive)) {
+    const actual = sha256File(archive);
+    if (actual !== expectedSha256) {
+      throw new Error(
+        `[prepare-host] 缓存 Node 归档 SHA256 校验失败: 预期 ${expectedSha256}，实际 ${actual} (${info.file})`,
+      );
     }
   }
   if (!existsSync(cachedBinary)) {
@@ -198,7 +271,7 @@ async function provisionNodeRuntime() {
 }
 
 await provisionNodeRuntime();
-
+verifyResources(resourcesDir, targetPlatform);
 console.log(`[prepare-host] 完成: ${resourcesDir}`);
 console.log("[prepare-host] 资源清单:");
 for (const entry of readdirSync(resourcesDir)) {

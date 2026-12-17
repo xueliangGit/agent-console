@@ -2,14 +2,19 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readManifestVersions } from "./set-version.mjs";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repoRoot = path.resolve(appDir, "../..");
 const jsFiles = [
   "ui/format.js",
   "ui/app.js",
   "scripts/prepare-host.mjs",
+  "scripts/verify-resources.mjs",
+  "scripts/set-version.mjs",
   "scripts/check.mjs",
   "test/format.test.mjs",
+  "test/scripts.test.mjs",
 ];
 
 for (const file of jsFiles) {
@@ -36,6 +41,18 @@ for (const icon of requiredIcons) {
 
 if (!existsSync(path.join(appDir, "src-tauri", "Cargo.toml"))) {
   throw new Error("缺少 src-tauri/Cargo.toml");
+}
+
+if (!existsSync(path.join(repoRoot, "host-agent", "scripts", "claude-hook-forwarder.mjs"))) {
+  throw new Error("缺少 host-agent/scripts/claude-hook-forwarder.mjs");
+}
+
+const versions = readManifestVersions(appDir);
+const distinct = new Set(Object.values(versions));
+if (versions.tauriConfig !== conf.version || distinct.size !== 1) {
+  throw new Error(
+    `桌面版本号不一致: tauri.conf.json=${versions.tauriConfig}, Cargo.toml=${versions.cargo}, package.json=${versions.packageJson}`,
+  );
 }
 
 const indexHtml = readFileSync(path.join(appDir, "ui", "index.html"), "utf8");

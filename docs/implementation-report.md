@@ -105,7 +105,7 @@
 
 ```bash
 pnpm typecheck       # 全部 7 个 workspace 包通过（tsc --noEmit 或 node --check）
-pnpm test            # 251 用例全部通过
+pnpm test            # 266 用例全部通过（含桌面端 15 个 node:test；另有桌面 Rust 42 个单元测试）
 pnpm build           # protocol / host-agent / gateway / core-sdk（含浏览器 IIFE）构建通过
 pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent 名称
 ```
@@ -120,6 +120,7 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 | `@agent-console/core-sdk` | 100 | 连接/鉴权与本地 token、4003 `host revoked` 保留 token 且跳过 auth_required、seq 连续性/乱序缓冲/resync 缺口与 lastSeq/serverLastSeq 分离、消息投影（final 覆盖/interrupted/乐观替换）、16ms 微批、乐观更新与回滚、审批乐观/冲突/过期、重连退避/心跳/hello 超时、超时后显式 retry 复用幂等键与 120s 指纹/默认新 key/过期清理、allowRules 权威替换与合并、缓存恢复/保存、URL/pair 工具 |
 | `@agent-console/mobile-web` | 22 | ui-logic 排序/优先级、审批按钮与风险、高危弹窗 HTML/aria-modal、长按状态机、允许规则展示与撤销、流式消息上滑跟底控制器、能力标签、消息/会话卡片转义渲染、固定布局与全屏红屏 CSS 静态检查、app.js 接线；`node --check` |
 | `@agent-console/debug-web` | 9 | 流式合并、历史保留、用户消息顺序、interrupted、审批按钮、节流器；`node --check` |
+| `@agent-console/desktop` | 15 | 前端格式化/校验（网关 URL 格式、更新禁用文案）、Tauri 配置（macOS 11.0）、界面元素引用、资源校验（含 hooks 转发脚本）、三清单版本同步（`set-version.mjs`）与 release workflow 结构；`apps/desktop/src-tauri` 另有 42 个 Rust 单元测试（路径/配置读写校验与损坏备份、日志截取、健康/配对码、sidecar 进程组清理与 hooks 校验、更新状态机与禁用文案、打开控制台 fallback 链、托盘宿主检测与关窗策略） |
 
 额外真实进程冒烟（SQLite + memory 模式网关、Host + mock CLI、Host cloud-link、移动端静态目录 `skins/mobile-web/public`；以下为本地 token 鉴权改造前的记录，当前本地鉴权由 `host-agent/test/gateway.test.ts` 覆盖）：
 
@@ -158,11 +159,17 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 
 实现要点：
 
-- **Rust 壳（`apps/desktop/src-tauri`）**：`sidecar.rs` 使用内置 `resources/node/bin/node` 运行 `resources/host-agent/dist/main.js`，注入 Host 配置环境变量、重定向日志、退出/重启/安装前停止并释放 `host.lock.json`；`config.rs` 提供 `desktop-config.json` 原子读写/校验（网关模式校验 URL 与 `ENROLL_SECRET`，Unix 0600）；`health.rs` 读取 `/api/health` 与 `pairing.json` 计算配对码倒计时；`update.rs` 实现更新状态机、延迟+定时检查、后台下载进度与待安装流程（debug 或占位公钥时禁用）；`lib.rs` 注册单实例/自启/opener/updater 插件、托盘（打开控制台/显示配对码/检查更新/退出）、关窗最小化托盘（托盘不可用时降级退出）、SIGTERM/SIGINT 与退出事件清理。
-- **界面（`apps/desktop/ui`）**：显示 Host 状态/地址/版本/PID/运行时长、配对码与剩余时间、复制与打开控制台/日志、本地/网关模式与网关地址+ENROLL_SECRET 设置、自动更新状态/进度/手动检查/重启安装、日志查看、数据目录与退出；全部动态文本使用 `textContent`。
-- **资源随包分发（`scripts/prepare-host.mjs`）**：esbuild 打包 Host（external `node-pty`），复制 node-pty 原生模块与 `node-addon-api`、debug-web/mobile-web 皮肤与 core-sdk 浏览器包，下载对应平台官方 Node 22.22.0 单二进制（缓存于 `.cache/`，支持平台/架构/版本/本地路径环境变量覆盖）。
-- **自动更新与 CI**：`plugins.updater` endpoint 指向 `https://github.com/xueliangGit/agent-console/releases/latest/download/latest.json`，pubkey 占位符待用户生成密钥后替换；workflow 支持 `v*` tag 与 `workflow_dispatch`，矩阵覆盖 macOS x64/arm64（dmg/app）、Windows x64（NSIS/MSI）、Linux x64（deb/AppImage），通过 `tauri-action` 发布 Release；配置 `TAURI_SIGNING_PRIVATE_KEY` 时生成 `.sig` 与 `latest.json`，未配置时自动降级为无更新产物签名构建。
+- **Rust 壳（`apps/desktop/src-tauri`）**：
+  - `sidecar.rs` 使用内置 `resources/node/bin/node` 运行 `resources/host-agent/dist/main.js`，启动前校验 hooks 转发脚本存在；注入 Host 配置环境变量、重定向日志；Unix 下以独立进程组启动并清理整组进程（超时 SIGKILL），Windows 使用 `taskkill /PID /T /F` 清理进程树；退出/重启/安装前停止并释放 `host.lock.json`。
+  - `config.rs` 提供 `desktop-config.json` 原子写入/校验（Unix 0600）：网关 URL 校验要求 `http://`/`https://`、拒绝空白/控制字符、可解析且有有效主机名；损坏配置启动时重命名为 `.corrupt.<ms>` 后重写默认配置；Windows 覆盖保存失败时先备份旧文件、失败回滚恢复。
+  - `health.rs` 读取 `/api/health` 与 `pairing.json` 计算配对码倒计时；`browser.rs` 打开控制台链路：`xdg-open`→`gio open`→探测常见浏览器（chromium/chrome/firefox/edge 等；root 下为 Chromium 类加 `--no-sandbox`），macOS 用 `open`、Windows 用 `cmd start`/`rundll32`；URL 固定回环 `http://127.0.0.1:{port}/`（不携带 token，由 Host 注入的 `agent-console-local-token` meta 与前端自动读取完成鉴权）；全部失败时返回中文友好提示「没找到默认浏览器，请手动打开 …」，技术细节只写日志，界面提供“复制地址/复制配对码”入口。
+  - `tray_host.rs` 检测 Linux 真实托盘宿主（Session DBus 上 `org.kde.StatusNotifierWatcher`/`org.freedesktop.StatusNotifierWatcher` 或 X11 `_NET_SYSTEM_TRAY_S{screen}` selection owner）；`lib.rs` 保存 `TrayIcon` 句柄（避免构建返回值被释放）并以 `tray_ready = 托盘创建成功 && 宿主存在` 决策。有宿主时关窗隐藏到托盘（`set_visible(true)` 保持可见），托盘菜单含「显示主窗口/打开控制台/显示配对码/检查更新/退出」；无宿主时关窗仅最小化到任务栏并在界面提示，不把窗口藏到无法找回；退出仍通过应用按钮/菜单完整清理 Host。
+  - `update.rs` 实现更新状态机、延迟+定时检查、后台下载进度与待安装流程；未启用时 `check_update` 返回精确文案「自动更新未启用（开发构建或未配置签名公钥）」，不再误报“已触发检查更新”。
+  - `lib.rs` 注册单实例/自启/opener/updater 插件；开机自启应用失败时记录原始错误到日志并在界面展示中文警告；关闭策略按 `quitting/tray_ready` 决策；SIGTERM/SIGINT 与退出事件清理 sidecar。
+- **界面（`apps/desktop/ui`）**：显示 Host 状态/地址/版本/PID/运行时长、配对码与剩余时间、复制配对码/复制地址/打开控制台/日志、本地/网关模式与网关地址+ENROLL_SECRET 设置（同步格式校验与启用时提示）、自动更新状态/进度/手动检查/重启安装（卡片整行对齐日志卡，检查更新如实反馈未启用/已开始）、日志查看、数据目录、托盘不可用提示与自启警告、退出；全部动态文本使用 `textContent`。
+- **资源随包分发（`scripts/prepare-host.mjs` + `verify-resources.mjs`）**：esbuild 打包 Host（external `node-pty`），复制 `host-agent/scripts/claude-hook-forwarder.mjs` 到 `resources/scripts/`（`claude.ts` 解析 `../../scripts/...` 必需）、node-pty 原生模块与 `node-addon-api`、debug-web/mobile-web 皮肤与 core-sdk 浏览器包，下载对应平台官方 Node 22.22.0 单二进制并进行 SHA256 校验（内置五平台官方值，支持 `AGENT_CONSOLE_NODE_SHA256`/`SHASUMS256.txt` 回退）；末尾强制校验 Node、Host 入口、hooks 脚本、node-pty `.node` 与皮肤/SDK 资源，`check:resources` 可独立执行。
+- **自动更新与 CI**：`plugins.updater` endpoint 指向 `https://github.com/xueliangGit/agent-console/releases/latest/download/latest.json`，pubkey 占位符待用户生成密钥后替换；release workflow 要求 tag 形如 `vX.Y.Z`，构建前用 `set-version.mjs` 同步 `tauri.conf.json`/`Cargo.toml`/`package.json` 版本（发版流程：改版本号→打 tag→push）；`ci.yml` 在 `pnpm build` 后执行 `prepare:host`/`check:resources` 再跑 Rust 测试；未配置签名时通过内联 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 关闭更新产物签名，不生成错误 cwd 的临时配置；`tauri-action@v0` 与 `actions/*@v4` 为浮动主版本（文档说明可 pin SHA），多 matrix 并行更新同一 Release/`latest.json` 的合并风险与 `macos-13` runner 退役风险在 `docs/desktop-app.md` 说明。
 
-测试：Rust 31 个单元测试（`paths`/`config`/`logs`/`health`/`sidecar`/`update`，含 `/bin/sh` 子进程启停生命周期）；前端 10 个 `node:test` 测试与 `scripts/check.mjs` 配置/界面元素引用检查；原有 vitest 251 用例保持通过（总计 261 个 JS/TS 用例）。
+测试：Rust 42 个单元测试（`paths`/`config`/`logs`/`health`/`sidecar`/`update`/`browser`/`tray_host`，含进程组子进程清理、hooks 缺失、损坏配置备份、URL 校验、打开链路 fallback、托盘宿主判定与关窗策略）；桌面端 15 个 `node:test`（前端格式化/校验、Tauri 配置、资源校验、版本同步、workflow 结构与界面元素引用）与 `scripts/check.mjs` 检查；全仓 JS/TS 用例共 266 个全部通过。
 
-验证结果：Linux（Ubuntu 22.04 x64）本环境实测 `tauri build --bundles deb,appimage` 成功，产物为 deb 66,940,694 字节（63.84 MiB）/ AppImage 138,246,648 字节（131.84 MiB）/ Rust 可执行文件 21,892,808 字节；安装 deb 后在 Xvfb 下冒烟通过：窗口 `Agent Console`（1040x780）正常渲染并显示在线状态与配对码/倒计时，内置 Node 22.22.0 启动 Host sidecar，`/api/health` 返回 `ok:true`（`protocolVersion:1`），`pairing.json` 配对码可读，退出（SIGTERM）后桌面与 Host 进程均退出、`host.lock.json` 已删除、日志记录 `Host Agent 已停止 code=Some(0)`。未验证项：macOS/Windows 仅由 CI 配置构建，未在实机运行；自动更新签名密钥未配置，未实际执行远端下载/安装更新；真实桌面环境托盘交互与开机自启未实测；详细步骤、大小与限制见 `docs/desktop-app.md`。
+验证结果（本轮修复后重新打包）：Linux（Ubuntu 22.04 x64）本环境实测 `tauri build --bundles deb,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'` 成功，产物为 deb 66,950,874 字节（63.85 MiB，Installed-Size 206,469 KB ≈ 201.6 MiB）/ AppImage 138,258,936 字节（131.85 MiB）/ Rust 可执行文件 21,905,360 字节；`dpkg-deb -c` 核验包含 `resources/scripts/claude-hook-forwarder.mjs`、内置 Node 22.22.0、Host 入口、node-pty `pty.node`、皮肤与 SDK。安装 deb 后在 Xvfb 下冒烟：Host sidecar 启动、`/api/health` 与配对码正常；界面点击“打开控制台”经 fallback 由 `chromium --no-sandbox` 打开回环地址（URL 不含 token）；无托盘宿主的 `:1` 桌面关闭窗口最小化到任务栏并显示提示，不隐身；隔离 `:2` 带 systray 的桌面关闭窗口隐藏到托盘、托盘图标保持可见，托盘菜单可显示主窗口/退出并清理 Host；损坏配置备份并重写默认配置通过。未验证项：macOS/Windows 仅由 CI 配置构建，未在实机运行；自动更新签名密钥未配置，未实际执行远端下载/安装更新；真实 GNOME/KDE 桌面与开机自启未实测；详细步骤、大小与限制见 `docs/desktop-app.md`。

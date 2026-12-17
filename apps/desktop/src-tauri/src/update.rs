@@ -12,6 +12,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 pub const DEFAULT_INITIAL_DELAY_MS: u64 = 20_000;
 pub const DEFAULT_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
 pub const PUBKEY_PLACEHOLDER: &str = "REPLACE_WITH_TAURI_SIGNER_PUBLIC_KEY";
+pub const UPDATER_DISABLED_MESSAGE: &str = "自动更新未启用（开发构建或未配置签名公钥）";
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -53,7 +54,7 @@ impl UpdateState {
 
     pub fn begin_check(&mut self, now: i64) -> Result<(), String> {
         if !self.configured {
-            return Err("自动更新未启用（开发构建或尚未配置更新签名公钥）".to_string());
+            return Err(UPDATER_DISABLED_MESSAGE.to_string());
         }
         self.status = "checking".to_string();
         self.error = None;
@@ -218,7 +219,7 @@ impl UpdateController {
                 return;
             };
             if !state.configured {
-                state.error = Some("自动更新未启用（开发构建或尚未配置更新签名公钥）".to_string());
+                state.error = Some(UPDATER_DISABLED_MESSAGE.to_string());
                 self.log("跳过更新检查：未启用或未配置签名公钥");
                 return;
             }
@@ -419,7 +420,8 @@ mod tests {
     fn disabled_when_not_configured_and_toggle_keeps_disabled() {
         let mut state = UpdateState::new("0.1.0", false, false);
         assert_eq!(state.status, "disabled");
-        assert!(state.begin_check(1).is_err());
+        assert_eq!(state.begin_check(1).unwrap_err(), UPDATER_DISABLED_MESSAGE);
+        assert_eq!(UPDATER_DISABLED_MESSAGE, "自动更新未启用（开发构建或未配置签名公钥）");
         state.set_enabled(true);
         assert_eq!(state.status, "disabled");
         assert!(!state.should_auto_check());
