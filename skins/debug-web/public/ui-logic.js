@@ -327,6 +327,13 @@ const EVIDENCE_LABELS = {
   "updated-recent": "近期更新",
   "updated": "更新时间",
   "http-endpoint": "本地 HTTP 端点",
+  "state-pid": "state 记录的进程",
+  "process-matched": "匹配到 CLI 进程",
+  "state-updatedAt-recent": "state 更新时间新鲜",
+  "no-process-evidence": "无进程归属证据",
+  "event-old": "事件已过期",
+  "no-event-evidence": "无 event 记录",
+  "compacting": "正在压缩上下文",
 };
 
 export function localEvidenceText(evidence) {
@@ -374,4 +381,10 @@ export function localSessionCardHtml(session, now = Date.now()) {
     <div class="sub muted">最后活动 ${esc(relative)} · 来源 ${esc(s.statusSource || "未知")}${evidenceText ? ` · 依据 ${esc(evidenceText)}` : ""}</div>
     <div class="local-actions">${actionHtml}</div>
   </div>`;
+}
+
+export function localLoadMoreHtml(loaded, total, hasMore) {
+  if (!hasMore) return "";
+  const remaining = Math.max(0, Number(total || 0) - Number(loaded || 0));
+  return `<button type="button" class="ghost local-load-more" data-action="load-more-local">加载更多${remaining > 0 ? `（剩余 ${remaining}）` : ""}</button>`;
 }

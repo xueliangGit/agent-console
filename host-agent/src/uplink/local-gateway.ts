@@ -302,11 +302,20 @@ export class LocalGateway {
         : undefined;
       const refreshParam = (url.searchParams.get("refresh") ?? "").toLowerCase();
       const refresh = refreshParam === "1" || refreshParam === "true" || refreshParam === "yes";
+      const parseInteger = (raw: string | null): number | undefined => {
+        if (!raw || !/^-?\d+$/.test(raw.trim())) return undefined;
+        const n = Number(raw);
+        return Number.isFinite(n) ? Math.floor(n) : undefined;
+      };
+      const limit = parseInteger(url.searchParams.get("limit"));
+      const offset = parseInteger(url.searchParams.get("offset"));
       const scanner = this.options.localSessionsScanner ?? scanLocalSessions;
       const result = await scanner({
         homeDir: this.options.homeDir,
         clis,
         refresh,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(offset !== undefined ? { offset } : {}),
       });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(result));

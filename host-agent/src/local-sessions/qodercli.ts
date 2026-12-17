@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { ScanContext } from "./context.js";
 import { RECENT_ACTIVITY_MS } from "./claude.js";
-import type { LocalSession, LocalSessionProgress } from "./types.js";
+import type { LocalSession, LocalSessionProgress, ProcessEntry } from "./types.js";
 import {
   countJsonl,
   extractText,
@@ -72,6 +72,35 @@ function lastTimestamp(records: Record<string, unknown>[]): number | undefined {
   return undefined;
 }
 
+function firstPositiveInt(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    const n = typeof value === "number" ? value : Number(value);
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return undefined;
+}
+
+function looksLikeQoderCliCommand(command: string): boolean {
+  if (!command) return false;
+  if (/\.app\/Contents\/MacOS\//i.test(command) && !/qodercli/i.test(command)) return false;
+  if (/qodercli/i.test(command)) return true;
+  return /(?:^|[\s/])qoder(?:$|[\s/])/i.test(command);
+}
+
+function processMatchesSession(
+  proc: ProcessEntry,
+  sessionIds: string[],
+  cwd: string | undefined,
+  statePid: number | undefined,
+): boolean {
+  if (!looksLikeQoderCliCommand(proc.command)) return false;
+  if (statePid && proc.pid === statePid) return true;
+  for (const id of sessionIds) {
+    if (id && proc.command.includes(id)) return true;
+  }
+  return Boolean(cwd && proc.command.includes(cwd));
+}
+
 async function findStateFile(dir: string, sessionId: string): Promise<string | undefined> {
   const candidates = [
     path.join(dir, `${sessionId}.state.json`),
@@ -91,6 +120,13 @@ export async function scanQodercliSessions(ctx: ScanContext): Promise<LocalSessi
     .slice(0, ctx.maxPerCli);
 
   const sessions: LocalSession[] = [];
+  let processPromise: Promise<ProcessEntry[]> | undefined;
+  const getProcesses = () => {
+    if (!processPromise) {
+      processPromise = ctx.listProcesses().catch(() => [] as ProcessEntry[]);
+    }
+    return processPromise;
+  };
   for (const item of transcripts) {
     const sessionId = path.basename(item.path).replace(/\.jsonl$/, "");
     if (!sessionId) continue;
@@ -127,7 +163,52 @@ export async function scanQodercliSessions(ctx: ScanContext): Promise<LocalSessi
       const counts = await countJsonl(item.path, classifyQoderRecord, 4 * 1024 * 1024);
       const lastTs = lastTimestamp(tail);
       const effectiveTs = maxTimestamp(item.stat.mtimeMs, lastTs, stateUpdatedAt);
-      const recent = isFresh(effectiveTs, ctx.now, RECENT_ACTIVITY_MS);
+      const statePid = firstPositiveInt(
+        state?.pid,
+        state?.processId,
+        state?.process_id,
+        state?.ownerPid,
+        state?.owner_pid,
+      );
+      const sessionIds = [...new Set([sessionId, recordSessionId].filter(Boolean))];
+      const evidence: string[] = [];
+      let status: LocalSession["status"] = "idle";
+      let statusSource = state ? "state-updatedAt" : "file-mtime";
+      let running = false;
+
+      if (statePid && ctx.pidAlive(statePid)) {
+        const processes = await getProcesses();
+        const self = processes.find((proc) => proc.pid === statePid);
+        if (!self || looksLikeQoderCliCommand(self.command)) {
+          running = true;
+          status = "running";
+          statusSource = "state-pid";
+          evidence.push("state-pid", "pid-alive");
+        }
+      }
+      if (!running) {
+        const processes = await getProcesses();
+        const matched = processes.find((proc) => processMatchesSession(proc, sessionIds, cwd, statePid));
+        if (matched) {
+          running = true;
+          status = "running";
+          statusSource = "process-match";
+          evidence.push("process-matched", "pid-alive");
+        }
+      }
+      if (!running) {
+        const recentActivity = isFresh(effectiveTs, ctx.now, RECENT_ACTIVITY_MS);
+        if (recentActivity) {
+          status = "unknown";
+          statusSource = state ? "state-shared-updatedAt" : "file-mtime";
+          evidence.push(state ? "state-updatedAt-recent" : "file-mtime-recent", "no-process-evidence");
+        } else {
+          status = "idle";
+          statusSource = state ? "state-updatedAt" : "file-mtime";
+          evidence.push(state ? "state-updatedAt" : "file-mtime", "no-process-evidence");
+        }
+      }
+
       const progress: LocalSessionProgress = {};
       if (!counts.truncated) {
         const user = counts.counts.user ?? 0;
@@ -146,9 +227,9 @@ export async function scanQodercliSessions(ctx: ScanContext): Promise<LocalSessi
           sessionId: recordSessionId,
           title,
           projectPath: cwd,
-          status: recent ? "running" : "idle",
-          statusSource: state ? "state-updatedAt" : "file-mtime",
-          evidence: state ? ["state-updatedAt", "file-mtime"] : ["file-mtime"],
+          status,
+          statusSource,
+          evidence,
           approvalKnown: false,
           needsApproval: false,
           updatedAt: effectiveTs,

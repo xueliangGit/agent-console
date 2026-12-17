@@ -13,6 +13,7 @@ import {
   finalizeOpenMessages,
   formatRelativeTime,
   localCliFilterOptionsHtml,
+  localLoadMoreHtml,
   localSessionCardHtml,
   localSessionCounts,
   localStatusLabel,
@@ -183,7 +184,20 @@ describe("debug-web page defaults and failure UX wiring", () => {
     assert.match(app, /\/api\/local-sessions/);
     assert.match(app, /import-local/);
     assert.match(app, /resumeNativeKey/);
+    assert.match(html, /id="local-load-more"/);
+    assert.match(app, /load-more-local/);
+    assert.match(app, /loadMoreLocalSessions/);
+    assert.match(app, /\blimit\b/);
+    assert.match(app, /\boffset\b/);
     assert.doesNotMatch(app, /discover=/);
+  });
+
+  it("renders a load-more button only when more local sessions exist", () => {
+    const more = localLoadMoreHtml(100, 545, true);
+    assert.match(more, /data-action="load-more-local"/);
+    assert.match(more, /加载更多/);
+    assert.match(more, /剩余 445/);
+    assert.equal(localLoadMoreHtml(545, 545, false), "");
   });
 });
 

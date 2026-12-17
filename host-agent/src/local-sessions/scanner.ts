@@ -18,9 +18,10 @@ import {
   type LocalSessionScanResult,
   type LocalSessionStatus,
 } from "./types.js";
-import { isProcessAlive } from "./util.js";
+import { isProcessAlive, listProcesses } from "./util.js";
 
-const DEFAULT_MAX_PER_CLI = 200;
+const DEFAULT_MAX_PER_CLI = 1000;
+const MAX_PER_CLI_LIMIT = 5000;
 const CACHE_TTL_MS = 2000;
 
 const SCANNERS: Record<LocalCliId, (ctx: ScanContext) => Promise<LocalSession[]>> = {
@@ -72,22 +73,81 @@ function sortSessions(a: LocalSession, b: LocalSession): number {
   return a.sessionId.localeCompare(b.sessionId);
 }
 
+function buildFullResult(
+  generatedAt: number,
+  sessions: LocalSession[],
+  clis: LocalCliId[],
+  errors: LocalSessionScanError[],
+): LocalSessionScanResult {
+  const counts: Record<string, number> = {};
+  for (const cli of clis) counts[cli] = 0;
+  for (const session of sessions) {
+    counts[session.cli] = (counts[session.cli] ?? 0) + 1;
+  }
+  counts.total = sessions.length;
+  return {
+    generatedAt,
+    sessions,
+    errors,
+    counts,
+    partial: errors.length > 0,
+    total: sessions.length,
+    returned: sessions.length,
+    offset: 0,
+    limit: Math.max(sessions.length, 1),
+    truncated: false,
+    hasMore: false,
+  };
+}
+
+function paginateResult(
+  full: LocalSessionScanResult,
+  offsetInput: number | undefined,
+  limitInput: number | undefined,
+): LocalSessionScanResult {
+  const total = full.sessions.length;
+  const offset = Math.max(0, Math.floor(offsetInput ?? 0));
+  const hasLimit = typeof limitInput === "number" && Number.isFinite(limitInput);
+  const limit = hasLimit
+    ? Math.max(1, Math.min(MAX_PER_CLI_LIMIT, Math.floor(limitInput)))
+    : Math.max(total, 1);
+  const page = full.sessions.slice(offset, hasLimit ? offset + limit : undefined);
+  const returned = page.length;
+  const hasMore = offset + returned < total;
+  return {
+    generatedAt: full.generatedAt,
+    sessions: page,
+    errors: full.errors,
+    counts: { ...full.counts },
+    partial: full.partial,
+    total,
+    returned,
+    offset,
+    limit: hasLimit ? limit : total,
+    truncated: hasMore,
+    hasMore,
+  };
+}
+
 export async function scanLocalSessions(options: LocalSessionScanOptions = {}): Promise<LocalSessionScanResult> {
   const homeDir = options.homeDir ?? os.homedir();
   const now = options.now ?? Date.now();
   const maxPerCli = Math.max(
     1,
-    Math.min(1000, Math.floor(options.maxPerCli ?? DEFAULT_MAX_PER_CLI)),
+    Math.min(MAX_PER_CLI_LIMIT, Math.floor(options.maxPerCli ?? DEFAULT_MAX_PER_CLI)),
   );
   const clis = normalizeCliFilter(options.clis);
   const useCache =
-    !options.refresh && options.now === undefined && options.pidAlive === undefined;
+    !options.refresh &&
+    options.now === undefined &&
+    options.pidAlive === undefined &&
+    options.listProcesses === undefined;
   const cacheKey = `${homeDir}|${clis.join(",")}|${maxPerCli}`;
 
   if (useCache) {
     const cached = cache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
-      return cached.result;
+      return paginateResult(cached.result, options.offset, options.limit);
     }
   }
 
@@ -95,6 +155,7 @@ export async function scanLocalSessions(options: LocalSessionScanOptions = {}): 
     homeDir,
     now,
     pidAlive: options.pidAlive ?? isProcessAlive,
+    listProcesses: options.listProcesses ?? listProcesses,
     maxPerCli,
   };
 
@@ -127,24 +188,11 @@ export async function scanLocalSessions(options: LocalSessionScanOptions = {}): 
     }
   }
 
-  const sessions = [...deduped.values()].sort(sortSessions);
-  const counts: Record<string, number> = {};
-  for (const cli of clis) counts[cli] = 0;
-  for (const session of sessions) {
-    counts[session.cli] = (counts[session.cli] ?? 0) + 1;
-  }
-  counts.total = sessions.length;
-
-  const result: LocalSessionScanResult = {
-    generatedAt: now,
-    sessions,
-    errors,
-    counts,
-    partial: errors.length > 0,
-  };
+  const full = buildFullResult(now, [...deduped.values()].sort(sortSessions), clis, errors);
+  const result = paginateResult(full, options.offset, options.limit);
 
   if (useCache) {
-    cache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, result });
+    cache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, result: full });
     if (cache.size > 8) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);

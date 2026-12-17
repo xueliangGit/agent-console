@@ -17,6 +17,7 @@ import {
   safeReadText,
   safeStat,
   sanitizeTitle,
+  stripInjectedBlocks,
   walkFiles,
 } from "./util.js";
 
@@ -48,15 +49,24 @@ async function loadHistoryTitles(historyPath: string): Promise<Map<string, strin
             : undefined;
     if (!sessionId) continue;
     const display = sanitizeTitle(
-      typeof record.display === "string"
-        ? record.display
-        : typeof record.title === "string"
-          ? record.title
-          : "",
+      cleanCbcUserText(
+        typeof record.display === "string"
+          ? record.display
+          : typeof record.title === "string"
+            ? record.title
+            : "",
+      ),
     );
     if (display) map.set(sessionId, display);
   }
   return map;
+}
+
+function cleanCbcUserText(raw: string): string {
+  let text = stripInjectedBlocks(raw, ["system-reminder", "command-caveat"]);
+  text = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  text = text.replace(/^Caveat:\s*/i, "").trim();
+  return text;
 }
 
 function firstUserText(records: Record<string, unknown>[]): string {
@@ -70,8 +80,8 @@ function firstUserText(records: Record<string, unknown>[]): string {
             ? record.type
             : "";
     if (role !== "user") continue;
-    const text = extractText(record.content ?? (record.message as any)?.content);
-    if (text.trim()) return text;
+    const text = cleanCbcUserText(extractText(record.content ?? (record.message as any)?.content));
+    if (text) return text;
   }
   return "";
 }

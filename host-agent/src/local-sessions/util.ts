@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createReadStream, type Stats } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
@@ -8,6 +9,7 @@ import {
   type LocalSession,
   type LocalSessionProgress,
   type LocalSessionStatus,
+  type ProcessEntry,
 } from "./types.js";
 
 const SENSITIVE_PATTERNS: Array<[RegExp, string]> = [
@@ -39,6 +41,17 @@ export function sanitizeTitle(input: unknown, maxLength = 120): string {
   );
   if (!cleaned) return "";
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 1)}…` : cleaned;
+}
+
+export function stripInjectedBlocks(input: string, tags: string[]): string {
+  let out = input;
+  for (const tag of tags) {
+    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`<${escaped}\\b[^>]*>[\\s\\S]*?<\\/${escaped}>`, "gi"), " ");
+    out = out.replace(new RegExp(`<${escaped}\\b[^>]*\\/>`, "gi"), " ");
+    out = out.replace(new RegExp(`<${escaped}\\b[^>]*>[\\s\\S]*$`, "gi"), " ");
+  }
+  return out;
 }
 
 export function extractText(content: unknown): string {
@@ -87,6 +100,35 @@ export function normalizeTimestamp(value: unknown): number | undefined {
     if (!Number.isNaN(parsed) && parsed > 0) return parsed;
   }
   return undefined;
+}
+
+export async function listProcesses(): Promise<ProcessEntry[]> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        "ps",
+        ["-axo", "pid=,command="],
+        { timeout: 1500, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout) => {
+          if (err || !stdout) {
+            resolve([]);
+            return;
+          }
+          const entries: ProcessEntry[] = [];
+          for (const rawLine of String(stdout).split(/\r?\n/)) {
+            const match = rawLine.match(/^\s*(\d+)\s+(.+)$/);
+            if (!match) continue;
+            const pid = Number(match[1]);
+            if (!Number.isFinite(pid) || pid <= 0) continue;
+            entries.push({ pid, command: match[2].trim() });
+          }
+          resolve(entries);
+        },
+      );
+    } catch {
+      resolve([]);
+    }
+  });
 }
 
 export function isProcessAlive(pid: number): boolean {

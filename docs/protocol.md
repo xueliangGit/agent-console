@@ -95,7 +95,7 @@ Command 动作（8，含评审新增 `revoke_allow`）：`send_message`、`appro
 | `GET` | `/api/health` | 无 | 主机信息、协议版本、已注册适配器摘要（仍需可信 Host/Origin） |
 | `GET` | `/api/probes` | 本地 token | `{adapters:[{id, displayName, capabilities, probe, discovered}]}`，移动端新建会话据此展示适配器能力（不硬编码名称） |
 | `GET` | `/api/bootstrap`、`POST /api/resync` | 本地 token | 与云端同形状的同步接口 |
-| `GET` | `/api/local-sessions` | 本地 token | 只读发现本机 8 个 CLI（claude、cbc、qodercli、agy、dsh、opencode、codex、gemini）已有/运行中会话；支持 `cli`（逗号分隔筛选）、`refresh`（`1`/`true`/`yes` 跳过 2s 缓存）；返回 `{generatedAt, sessions, errors, counts, partial}`，与 Host 自身会话区分；仅元数据（无正文），`waiting_approval`/`needsApproval` 仅在有明确证据时设置（如 Claude `sessions/<pid>.json` 的 `waiting`+`waitingFor` 权限），残留会话标记 `stale` |
+| `GET` | `/api/local-sessions` | 本地 token | 只读发现本机 8 个 CLI（claude、cbc、qodercli、agy、dsh、opencode、codex、gemini）已有/运行中会话；支持 `cli`（逗号分隔筛选）、`refresh`（`1`/`true`/`yes` 跳过 2s 缓存）、`limit`（每页条数，默认 100，最大 5000）与 `offset`（跳过条数，默认 0）；返回 `{generatedAt, sessions, errors, counts, partial, total, returned, offset, limit, truncated, hasMore}`，其中 `counts` 为分页前各 CLI 及 `counts.total` 的总发现数，`sessions` 为当前页，`truncated`/`hasMore` 表示 `offset + returned < total`；与 Host 自身会话区分；仅元数据（无正文），`waiting_approval`/`needsApproval` 仅在有明确证据时设置（如 Claude `sessions/<pid>.json` 的 `waiting`+`waitingFor` 权限且 pid 存活、socket 存在），残留会话标记 `stale` |
 | `GET` | `/sdk/core-sdk.js` | 无 | 读取 `AGENT_CONSOLE_SDK_BUNDLE`（默认 `packages/core-sdk/dist/browser/core-sdk.js`），未构建返回 404 文案 |
 | `GET` | `/ws` | 本地 token（Bearer / `x-agent-console-token` / `?token=`） | 本地客户端 WebSocket，仍校验 Host/Origin |
 | `GET` | `/*` | 无（HTML 注入本地 token meta） | `AGENT_CONSOLE_STATIC_DIR` 静态目录（默认 debug-web，可切移动端 PWA），无扩展名回退 `index.html`，防目录穿越 |

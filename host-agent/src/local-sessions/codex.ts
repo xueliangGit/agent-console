@@ -150,7 +150,7 @@ async function scanFromSqlite(
   const sessions: LocalSession[] = [];
   const rows = withReadOnlySqlite(dbPath, (db) => {
     if (!sqliteTableExists(db, "threads")) return [];
-    return sqliteAll(db, "SELECT * FROM threads ORDER BY updated_at DESC LIMIT 500");
+    return sqliteAll(db, `SELECT * FROM threads ORDER BY updated_at DESC LIMIT ${ctx.maxPerCli}`);
   });
   for (const row of rows) {
     const sessionId = typeof row.id === "string" ? row.id.trim() : "";

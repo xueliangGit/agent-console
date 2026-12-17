@@ -86,6 +86,48 @@ function setupClaude(home: string, now: number): void {
   );
   setMtime(waitTranscript, now - 1000);
 
+  writeFile(
+    path.join(root, "sessions", "55555.json"),
+    JSON.stringify({
+      pid: 55555,
+      sessionId: "claude-wait-old-1",
+      cwd: "/tmp/demo-old",
+      startedAt: new Date(now - 90 * 60_000).toISOString(),
+      status: "waiting",
+      waitingFor: "permission prompt",
+      updatedAt: new Date(now - 87 * 60_000).toISOString(),
+      name: "Old waiting approval",
+      messagingSocketPath: socketPath,
+    }),
+  );
+  const oldWaitTranscript = path.join(root, "projects", "-tmp-demo-old", "claude-wait-old-1.jsonl");
+  writeFile(
+    oldWaitTranscript,
+    jsonl([
+      { type: "user", cwd: "/tmp/demo-old", timestamp: now - 88 * 60_000, message: { role: "user", content: "Old approval task" } },
+    ]),
+  );
+  setMtime(oldWaitTranscript, now - 87 * 60_000);
+
+  writeFile(
+    path.join(root, "sessions", "66666.json"),
+    JSON.stringify({
+      pid: 66666,
+      sessionId: "claude-socket-gone-1",
+      cwd: "/tmp/demo-gone",
+      status: "waiting",
+      waitingFor: "permission prompt",
+      updatedAt: new Date(now - 60_000).toISOString(),
+      messagingSocketPath: path.join(home, "gone.sock"),
+    }),
+  );
+  const goneTranscript = path.join(root, "projects", "-tmp-demo-gone", "claude-socket-gone-1.jsonl");
+  writeFile(
+    goneTranscript,
+    jsonl([{ type: "user", message: { role: "user", content: "Gone socket task" }, timestamp: now - 60_000 }]),
+  );
+  setMtime(goneTranscript, now - 60_000);
+
   const staleSocket = path.join(home, "missing.sock");
   writeFile(
     path.join(root, "sessions", "22222.json"),
@@ -155,7 +197,14 @@ function setupCbc(home: string, now: number): void {
   writeFile(
     freshTranscript,
     jsonl([
-      { type: "message", role: "user", cwd: "/tmp/cbc", content: "Build feature", timestamp: now - 20_000 },
+      {
+        type: "message",
+        role: "user",
+        cwd: "/tmp/cbc",
+        content:
+          '<system-reminder data-role="command-caveat">Caveat: The user has not used any tools yet.</system-reminder>\nBuild feature',
+        timestamp: now - 20_000,
+      },
       { type: "message", role: "assistant", content: "Done", timestamp: now - 10_000 },
     ]),
   );
@@ -200,9 +249,40 @@ function setupQoder(home: string, now: number): void {
       revision: 3,
       createdAt: now - 60_000,
       updatedAt: now - 1000,
+      pid: 55555,
       data: {},
       items: [{ id: 1 }, { id: 2 }, { id: 3 }],
     }),
+  );
+
+  writeFile(
+    path.join(root, "qoder-shared-1.jsonl"),
+    jsonl([
+      {
+        type: "user",
+        message: { role: "user", content: "Shared qoder task", cwd: "/tmp/qoder-shared", sessionId: "qoder-shared-1" },
+        timestamp: now - 5000,
+      },
+    ]),
+  );
+  writeFile(
+    path.join(root, "qoder-shared-1.state.json"),
+    JSON.stringify({ sessionId: "qoder-shared-1", createdAt: now - 60_000, updatedAt: now - 1000, items: [1] }),
+  );
+
+  writeFile(
+    path.join(root, "qoder-proc-1.jsonl"),
+    jsonl([
+      {
+        type: "user",
+        message: { role: "user", content: "Process matched task", cwd: "/tmp/qoder-proc", sessionId: "qoder-proc-1" },
+        timestamp: now - 5000,
+      },
+    ]),
+  );
+  writeFile(
+    path.join(root, "qoder-proc-1.state.json"),
+    JSON.stringify({ sessionId: "qoder-proc-1", createdAt: now - 60_000, updatedAt: now - 1000, items: [1] }),
   );
 
   const oldTranscript = path.join(root, "qoder-old-1.jsonl");
@@ -297,9 +377,38 @@ function setupDsh(home: string, now: number): void {
     JSON.stringify({
       version: 7,
       identity: { createdAt: now - 60_000, cwd: "/tmp/dsh", inheritedEventCount: 0 },
-      rows: [{ type: "meta", data: { title: "DSH cache title" } }],
+      rows: { title: { val: "DSH cache title" } },
     }),
   );
+
+  const v4File = path.join(root, "sessions", "%2Ftmp%2Fdsh-v4", "dsh-v4-1", "session.v4.jsonl.zstd");
+  const v4Payload = jsonl([
+    { type: "session", version: 4, id: "dsh-v4-1", createdAt: now - 60_000, cwd: "/tmp/dsh-v4", isSeeded: false, delegationDepth: 0 },
+    { type: "turn/start", seq: 0, time: now - 5000, data: { turn: 1 } },
+    { type: "session/title", seq: 1, time: now - 4900, data: { title: "Slash schema title", source: { kind: "user" } } },
+    { type: "step/start", seq: 2, time: now - 4800, data: { turn: 1, step: 1 } },
+    {
+      type: "user/message",
+      seq: 3,
+      time: now - 4700,
+      data: { id: "u1", role: "user", content: [{ type: "text", text: "Real v4 prompt" }], source: { kind: "user" } },
+      surfaceOp: "append",
+    },
+    { type: "assistant/chunk", seq: 4, time: now - 4600, data: { turn: 1, step: 1, chunk: { type: "text-delta", text: "ok" } } },
+    {
+      type: "assistant/message",
+      seq: 5,
+      time: now - 4500,
+      data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+      surfaceOp: "append",
+    },
+    { type: "tool/call", seq: 6, time: now - 4400, data: { turn: 1, step: 1, callId: "c1", name: "bash", arguments: "{}" } },
+    { type: "tool/result", seq: 7, time: now - 4300, data: { turn: 1, step: 1, message: { role: "tool", content: "done" } }, surfaceOp: "append" },
+    { type: "step/end", seq: 8, time: now - 4200, data: { turn: 1, step: 1 } },
+    { type: "turn/end", seq: 9, time: now - 4100, data: { turn: 1, reason: { kind: "completed" } } },
+  ]);
+  writeFile(v4File, zlib.zstdCompressSync(Buffer.from(v4Payload, "utf8")));
+  setMtime(v4File, now - 1000);
 
   const oldFile = path.join(root, "sessions", "%2Ftmp%2Fold", "dsh-old-1", "session.v4.jsonl.zstd");
   const oldPayload = jsonl([
@@ -364,12 +473,14 @@ function setupOpencode(home: string, now: number): string {
   );
   insertSession.run("oc-old-1", "/tmp/oc-old", "Archived session", now - 7_200_000, now - 3_600_000, null, now - 3_500_000, null, null, 0, 0, 0, "{}");
   insertSession.run("oc-compact-1", "/tmp/oc-compact", "Compacting session", now - 60_000, now - 3_600_000, now - 1000, null, null, null, 10, 5, 0.001, "{}");
+  insertSession.run("oc-stale-1", "/tmp/oc-stale", "No event evidence", now - 7_200_000, now - 3_600_000, null, null, null, null, 0, 0, 0, "{}");
   const insertMessage = db.prepare("INSERT INTO message VALUES (?, ?, ?)");
   insertMessage.run("m1", "oc-1", JSON.stringify({ role: "user" }));
   insertMessage.run("m2", "oc-1", JSON.stringify({ role: "assistant" }));
   const insertEvent = db.prepare("INSERT INTO event VALUES (?, ?, ?, ?)");
   insertEvent.run("e1", "oc-1", "session.updated", now - 500);
   db.close();
+  setMtime(dbPath, now);
   return dbPath;
 }
 
@@ -516,7 +627,13 @@ function setupGemini(home: string, now: number): void {
         lastUpdated: new Date(now - 1000).toISOString(),
         kind: "chat",
       },
-      { id: "1", timestamp: new Date(now - 20_000).toISOString(), type: "user", content: "Gemini question" },
+      {
+        id: "1",
+        timestamp: new Date(now - 20_000).toISOString(),
+        type: "user",
+        content:
+          "<session_context>\nThis is the Gemini CLI. We are setting up the context for our chat.\n</session_context>\nGemini question",
+      },
       { id: "2", timestamp: new Date(now - 10_000).toISOString(), type: "assistant", content: { parts: [{ text: "Answer" }] } },
       { id: "3", $set: { type: "tool", content: "tool" } },
     ]),
@@ -532,7 +649,13 @@ function setupGemini(home: string, now: number): void {
         startTime: new Date(now - 3_600_000).toISOString(),
         lastUpdated: new Date(now - 3_600_000).toISOString(),
       },
-      { id: "1", timestamp: new Date(now - 3_600_000).toISOString(), type: "user", content: "Old gemini" },
+      {
+        id: "1",
+        timestamp: new Date(now - 3_600_000).toISOString(),
+        type: "user",
+        content: "<session_context>\nThis is the Gemini CLI.\n</session_context>",
+      },
+      { id: "2", timestamp: new Date(now - 3_599_000).toISOString(), type: "user", content: "Old gemini" },
     ]),
   );
   setMtime(old, now - 3_600_000);
@@ -546,11 +669,11 @@ describe("local session scanners (all 8 CLIs)", () => {
       homeDir: home,
       now,
       clis: ["claude"],
-      pidAlive: (pid) => pid === 11111,
+      pidAlive: (pid) => pid === 11111 || pid === 55555 || pid === 66666,
     });
     expect(result.errors).toEqual([]);
     expect(result.partial).toBe(false);
-    expect(result.counts.claude).toBe(4);
+    expect(result.counts.claude).toBe(6);
 
     const waiting = findSession(result.sessions, "claude-wait-1");
     expect(waiting.status).toBe("waiting_approval");
@@ -567,6 +690,21 @@ describe("local session scanners (all 8 CLIs)", () => {
     expect(waiting.progress?.totalTokens).toBe(15);
     expect(waiting.progress?.messageCount).toBe(2);
     expect(waiting.progress?.toolCallCount).toBe(1);
+
+    const oldWaiting = findSession(result.sessions, "claude-wait-old-1");
+    expect(oldWaiting.status).toBe("waiting_approval");
+    expect(oldWaiting.needsApproval).toBe(true);
+    expect(oldWaiting.stale).toBe(false);
+    expect(oldWaiting.evidence).toEqual(
+      expect.arrayContaining(["status-field", "pid-alive", "socket-exists", "waiting-for-permission"]),
+    );
+    expect(oldWaiting.evidence).not.toContain("heartbeat-stale");
+
+    const socketGone = findSession(result.sessions, "claude-socket-gone-1");
+    expect(socketGone.status).toBe("idle");
+    expect(socketGone.stale).toBe(true);
+    expect(socketGone.evidence).toContain("socket-missing");
+    expect(socketGone.needsApproval).toBe(false);
 
     const stale = findSession(result.sessions, "claude-stale-1");
     expect(stale.status).toBe("idle");
@@ -603,6 +741,8 @@ describe("local session scanners (all 8 CLIs)", () => {
     expect(running.needsApproval).toBe(false);
     expect(running.approvalKnown).toBe(false);
     expect(running.projectPath).toBe("/tmp/cbc");
+    expect(running.title).toBe("Build feature");
+    expect(running.title).not.toContain("Caveat");
 
     const stale = findSession(result.sessions, "cbc-stale-1");
     expect(stale.status).toBe("idle");
@@ -610,24 +750,46 @@ describe("local session scanners (all 8 CLIs)", () => {
     expect(stale.evidence).toEqual(expect.arrayContaining(["pid-dead", "heartbeat-stale"]));
   });
 
-  it("discovers qodercli state updates and idle fallback", async () => {
+  it("requires process evidence for qodercli running and degrades shared state to unknown", async () => {
     const { home, now } = makeHome();
     setupQoder(home, now);
-    const result = await scanLocalSessions({ homeDir: home, now, clis: ["qodercli"] });
+    const result = await scanLocalSessions({
+      homeDir: home,
+      now,
+      clis: ["qodercli"],
+      pidAlive: (pid) => pid === 55555,
+      listProcesses: async () => [
+        { pid: 77777, command: "node /usr/local/bin/qodercli --session-id qoder-proc-1" },
+      ],
+    });
     expect(result.errors).toEqual([]);
-    expect(result.counts.qodercli).toBe(2);
+    expect(result.counts.qodercli).toBe(4);
 
     const recent = findSession(result.sessions, "qoder-1");
     expect(recent.status).toBe("running");
-    expect(recent.statusSource).toBe("state-updatedAt");
+    expect(recent.statusSource).toBe("state-pid");
+    expect(recent.evidence).toEqual(expect.arrayContaining(["state-pid", "pid-alive"]));
     expect(recent.projectPath).toBe("/tmp/qoder");
     expect(recent.title).toBe("Qoder task");
     expect(recent.progress?.stepCount).toBe(3);
     expect(recent.approvalKnown).toBe(false);
 
+    const shared = findSession(result.sessions, "qoder-shared-1");
+    expect(shared.status).toBe("unknown");
+    expect(shared.statusSource).toBe("state-shared-updatedAt");
+    expect(shared.evidence).toEqual(
+      expect.arrayContaining(["state-updatedAt-recent", "no-process-evidence"]),
+    );
+
+    const proc = findSession(result.sessions, "qoder-proc-1");
+    expect(proc.status).toBe("running");
+    expect(proc.statusSource).toBe("process-match");
+    expect(proc.evidence).toEqual(expect.arrayContaining(["process-matched", "pid-alive"]));
+
     const old = findSession(result.sessions, "qoder-old-1");
     expect(old.status).toBe("idle");
     expect(old.stale).toBe(false);
+    expect(old.evidence).toContain("no-process-evidence");
   });
 
   it("reads agy sqlite summaries read-only with status mapping", async () => {
@@ -657,7 +819,7 @@ describe("local session scanners (all 8 CLIs)", () => {
     if (!zlib.zstdCompressSync) return;
     const result = await scanLocalSessions({ homeDir: home, now, clis: ["dsh"] });
     expect(result.errors).toEqual([]);
-    expect(result.counts.dsh).toBe(2);
+    expect(result.counts.dsh).toBe(3);
 
     const fresh = findSession(result.sessions, "dsh-1");
     expect(fresh.title).toBe("DSH cache title");
@@ -673,6 +835,17 @@ describe("local session scanners (all 8 CLIs)", () => {
     const old = findSession(result.sessions, "dsh-old-1");
     expect(old.status).toBe("idle");
     expect(old.title).toBe("Old dsh");
+
+    const v4 = findSession(result.sessions, "dsh-v4-1");
+    expect(v4.title).toBe("Slash schema title");
+    expect(v4.projectPath).toBe("/tmp/dsh-v4");
+    expect(v4.status).toBe("running");
+    expect(v4.progress?.messageCount).toBe(2);
+    expect(v4.progress?.userMessageCount).toBe(1);
+    expect(v4.progress?.assistantMessageCount).toBe(1);
+    expect(v4.progress?.toolCallCount).toBe(1);
+    expect(v4.progress?.stepCount).toBe(1);
+    expect(v4.progress?.lastSeq).toBe(9);
     expect(result.sessions.some((s) => s.sessionId === "dsh-bad-1")).toBe(false);
   });
 
@@ -682,7 +855,7 @@ describe("local session scanners (all 8 CLIs)", () => {
     const before = readFileSync(dbPath);
     const result = await scanLocalSessions({ homeDir: home, now, clis: ["opencode"] });
     expect(result.errors).toEqual([]);
-    expect(result.counts.opencode).toBe(3);
+    expect(result.counts.opencode).toBe(4);
 
     const running = findSession(result.sessions, "oc-1");
     expect(running.status).toBe("running");
@@ -700,7 +873,13 @@ describe("local session scanners (all 8 CLIs)", () => {
     expect(archived.evidence).toContain("archived");
 
     const compacting = findSession(result.sessions, "oc-compact-1");
-    expect(compacting.status).toBe("running");
+    expect(compacting.status).toBe("unknown");
+    expect(compacting.evidence).toEqual(expect.arrayContaining(["compacting", "no-event-evidence"]));
+
+    const staleNoEvents = findSession(result.sessions, "oc-stale-1");
+    expect(staleNoEvents.status).toBe("unknown");
+    expect(staleNoEvents.updatedAt).toBe(now - 3_600_000);
+    expect(staleNoEvents.updatedAt).not.toBe(now);
 
     expect(readFileSync(dbPath).equals(before)).toBe(true);
     expect(() => withReadOnlySqlite(dbPath, (db) => db.exec("CREATE TABLE should_fail (x)"))).toThrow();
@@ -761,9 +940,13 @@ describe("local session scanners (all 8 CLIs)", () => {
     expect(fresh.progress?.toolCallCount).toBe(1);
     expect(fresh.approvalKnown).toBe(false);
 
+    expect(fresh.title).not.toContain("This is the Gemini CLI");
+    expect(fresh.title).not.toContain("session_context");
+
     const old = findSession(result.sessions, "gem-old-1");
     expect(old.status).toBe("idle");
     expect(old.projectPath).toBe("/tmp/gemini-b");
+    expect(old.title).toBe("Old gemini");
   });
 
   it("isolates a single failing CLI into errors and keeps partial results", async () => {
@@ -779,7 +962,7 @@ describe("local session scanners (all 8 CLIs)", () => {
     expect(result.partial).toBe(true);
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0].cli).toBe("opencode");
-    expect(result.counts.claude).toBe(4);
+    expect(result.counts.claude).toBe(6);
     expect(result.counts.opencode).toBe(0);
     expect(result.sessions.some((s) => s.sessionId === "claude-wait-1")).toBe(true);
   });
@@ -797,10 +980,10 @@ describe("local session scanners (all 8 CLIs)", () => {
     });
     expect(result.errors).toEqual([]);
     expect(result.counts.total).toBe(result.sessions.length);
-    expect(result.counts.claude).toBe(4);
+    expect(result.counts.claude).toBe(6);
     expect(result.counts.cbc).toBe(2);
     expect(result.counts.gemini).toBe(2);
-    if (zlib.zstdCompressSync) expect(result.counts.dsh).toBe(2);
+    if (zlib.zstdCompressSync) expect(result.counts.dsh).toBe(3);
     // waiting_approval sessions sort before idle ones
     expect(result.sessions[0].status).toBe("waiting_approval");
 
@@ -818,5 +1001,77 @@ describe("local session scanners (all 8 CLIs)", () => {
     const filtered = await scanLocalSessions({ homeDir: home, now, clis: ["cbc"], refresh: true });
     expect(filtered.sessions.every((s) => s.cli === "cbc")).toBe(true);
     expect(filtered.counts.claude).toBeUndefined();
+  });
+
+  it("paginates results with total/truncated metadata and keeps per-cli totals", async () => {
+    const { home, now } = makeHome();
+    setupClaude(home, now);
+    const pidAlive = (pid: number) => pid === 11111 || pid === 55555 || pid === 66666;
+    const first = await scanLocalSessions({ homeDir: home, now, clis: ["claude"], limit: 2, pidAlive });
+    expect(first.sessions).toHaveLength(2);
+    expect(first.total).toBe(6);
+    expect(first.returned).toBe(2);
+    expect(first.offset).toBe(0);
+    expect(first.limit).toBe(2);
+    expect(first.truncated).toBe(true);
+    expect(first.hasMore).toBe(true);
+    expect(first.counts.claude).toBe(6);
+    expect(first.counts.total).toBe(6);
+
+    const second = await scanLocalSessions({ homeDir: home, now, clis: ["claude"], limit: 2, offset: 2, pidAlive });
+    expect(second.sessions).toHaveLength(2);
+    expect(second.offset).toBe(2);
+    expect(second.truncated).toBe(true);
+    expect(second.sessions[0].id).not.toBe(first.sessions[0].id);
+    expect(second.sessions[0].id).not.toBe(first.sessions[1].id);
+
+    const last = await scanLocalSessions({ homeDir: home, now, clis: ["claude"], limit: 2, offset: 4, pidAlive });
+    expect(last.sessions).toHaveLength(2);
+    expect(last.hasMore).toBe(false);
+    expect(last.truncated).toBe(false);
+  });
+
+  it("keeps more than 200 agy CLI sessions by default", async () => {
+    const { home, now } = makeHome();
+    const root = path.join(home, ".gemini", "antigravity");
+    mkdirSync(root, { recursive: true });
+    const dbPath = path.join(root, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      `CREATE TABLE conversation_summaries (
+        conversation_id TEXT,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time INTEGER,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT
+      )`,
+    );
+    const insert = db.prepare(
+      `INSERT INTO conversation_summaries
+        (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 0; i < 210; i += 1) {
+      insert.run(
+        `agy-bulk-${i}`,
+        `Agy bulk ${i}`,
+        "",
+        1,
+        now - i * 1000,
+        "file:///tmp/agy-bulk",
+        "CASCADE_RUN_STATUS_IDLE",
+        "CORTEX_TRAJECTORY_SOURCE_CLI",
+      );
+    }
+    db.close();
+    const result = await scanLocalSessions({ homeDir: home, now, clis: ["agy"] });
+    expect(result.errors).toEqual([]);
+    expect(result.counts.agy).toBe(210);
+    expect(result.sessions).toHaveLength(210);
+    expect(result.total).toBe(210);
+    expect(result.truncated).toBe(false);
   });
 });

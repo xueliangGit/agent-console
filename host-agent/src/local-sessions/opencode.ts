@@ -70,7 +70,7 @@ export async function scanOpencodeSessions(ctx: ScanContext): Promise<LocalSessi
   const sessions: LocalSession[] = [];
   withReadOnlySqlite(dbPath, (db) => {
     if (!sqliteTableExists(db, "session")) return;
-    const rows = sqliteAll(db, "SELECT * FROM session ORDER BY time_updated DESC LIMIT 500");
+    const rows = sqliteAll(db, `SELECT * FROM session ORDER BY time_updated DESC LIMIT ${ctx.maxPerCli}`);
     const messageCounts = computeSessionMessageCounts(
       db,
       rows
@@ -91,10 +91,10 @@ export async function scanOpencodeSessions(ctx: ScanContext): Promise<LocalSessi
       const createdAt = normalizeTimestamp(row.time_created);
       const updatedField = normalizeTimestamp(row.time_updated);
       const lastEvent = eventTimes.get(sessionId);
-      const updatedAt = maxTimestamp(updatedField, lastEvent, createdAt, dbStat.mtimeMs);
+      const updatedAt = maxTimestamp(updatedField, createdAt, lastEvent);
       const archived = Boolean(archivedAt);
-      const recent = !archived && isFresh(updatedAt, ctx.now, RECENT_ACTIVITY_MS);
       const compacting = Boolean(row.time_compacting);
+      const eventRecent = lastEvent !== undefined && isFresh(lastEvent, ctx.now, RECENT_ACTIVITY_MS);
 
       const tokens = [
         row.tokens_input,
@@ -123,14 +123,19 @@ export async function scanOpencodeSessions(ctx: ScanContext): Promise<LocalSessi
         status = "idle";
         statusSource = "sqlite-session-field";
         evidence.push("archived");
-      } else if (recent || compacting) {
+      } else if (eventRecent) {
         status = "running";
-        statusSource = lastEvent && lastEvent >= (updatedField ?? 0) ? "sqlite-event" : "sqlite-session-field";
-        evidence.push(lastEvent && isFresh(lastEvent, ctx.now, RECENT_ACTIVITY_MS) ? "event-recent" : "session-updated-recent");
-      } else {
+        statusSource = "sqlite-event";
+        evidence.push("event-recent");
+      } else if (lastEvent !== undefined) {
         status = "idle";
+        statusSource = "sqlite-event";
+        evidence.push("event-old");
+      } else {
+        status = "unknown";
         statusSource = "sqlite-session-field";
-        evidence.push("session-updated");
+        if (compacting) evidence.push("compacting");
+        evidence.push("no-event-evidence");
       }
 
       const directory =

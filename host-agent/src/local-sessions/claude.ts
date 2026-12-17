@@ -211,8 +211,14 @@ export async function scanClaudeSessions(ctx: ScanContext): Promise<LocalSession
       normalizeTimestamp(record.updatedAt) ?? normalizeTimestamp(record.updated_at) ?? st?.mtimeMs ?? ctx.now;
     const startedAt = normalizeTimestamp(record.startedAt) ?? normalizeTimestamp(record.started_at);
     const socketPath = typeof record.messagingSocketPath === "string" ? record.messagingSocketPath : undefined;
+    const statusRaw = typeof record.status === "string" ? record.status : undefined;
+    const waitingFor = typeof record.waitingFor === "string" ? record.waitingFor : undefined;
+    const pidAlive = Boolean(pid && ctx.pidAlive(pid));
+    const waitingPermission =
+      (statusRaw ?? "").toLowerCase() === "waiting" &&
+      /permission|approval|allow|confirm/i.test(waitingFor ?? "");
     const staleReasons: string[] = [];
-    if (!pid || !ctx.pidAlive(pid)) staleReasons.push("pid-dead");
+    if (!pidAlive) staleReasons.push("pid-dead");
     let socketChecked = false;
     let socketExists = false;
     if (socketPath) {
@@ -220,13 +226,16 @@ export async function scanClaudeSessions(ctx: ScanContext): Promise<LocalSession
       socketExists = await pathExists(socketPath);
       if (!socketExists) staleReasons.push("socket-missing");
     }
-    if (!isFresh(updatedAt, ctx.now, CLAUDE_ACTIVE_TTL_MS)) staleReasons.push("heartbeat-stale");
+    const activeEvidence = pidAlive && (socketExists || waitingPermission);
+    if (!activeEvidence && !isFresh(updatedAt, ctx.now, CLAUDE_ACTIVE_TTL_MS)) {
+      staleReasons.push("heartbeat-stale");
+    }
     const info: ClaudeActiveInfo = {
       sessionId,
       cwd: typeof record.cwd === "string" ? record.cwd : undefined,
       name: typeof record.name === "string" ? record.name : undefined,
-      statusRaw: typeof record.status === "string" ? record.status : undefined,
-      waitingFor: typeof record.waitingFor === "string" ? record.waitingFor : undefined,
+      statusRaw,
+      waitingFor,
       pid,
       updatedAt,
       startedAt,

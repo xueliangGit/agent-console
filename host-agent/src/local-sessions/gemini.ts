@@ -16,6 +16,7 @@ import {
   safeReadText,
   safeStat,
   sanitizeTitle,
+  stripInjectedBlocks,
 } from "./util.js";
 
 function resolveProjectsMap(value: unknown): Map<string, string> {
@@ -112,6 +113,14 @@ function classifyGeminiRecord(record: Record<string, unknown>): string | string[
   return tags;
 }
 
+function cleanGeminiUserText(raw: string): string {
+  let text = stripInjectedBlocks(raw, ["session_context", "system-reminder", "environment_context"]);
+  text = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  if (/^This is the Gemini CLI\b/i.test(text)) return "";
+  return text;
+}
+
 function firstUserText(records: Record<string, unknown>[]): string {
   for (const record of records) {
     const patch =
@@ -128,8 +137,8 @@ function firstUserText(records: Record<string, unknown>[]): string {
             : "";
     if (type !== "user" && type !== "human") continue;
     const content = patch?.content ?? record.content ?? record.message ?? record.parts;
-    const text = extractText(content);
-    if (text.trim()) return text;
+    const text = cleanGeminiUserText(extractText(content));
+    if (text) return text;
   }
   return "";
 }

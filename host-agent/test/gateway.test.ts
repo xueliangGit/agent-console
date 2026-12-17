@@ -11,7 +11,7 @@ import {
   type ProtocolMessage,
 } from "@agent-console/protocol";
 import { AdapterRegistry } from "../src/adapters/registry.js";
-import type { LocalSessionScanOptions } from "../src/local-sessions/types.js";
+import type { LocalSessionScanOptions, LocalSessionScanResult } from "../src/local-sessions/types.js";
 import { LocalGateway } from "../src/uplink/local-gateway.js";
 import {
   FakeAdapter,
@@ -39,13 +39,7 @@ async function startGateway(
     host?: string;
     allowedOrigins?: string[];
     homeDir?: string;
-    localSessionsScanner?: (options: LocalSessionScanOptions) => Promise<{
-      generatedAt: number;
-      sessions: unknown[];
-      errors: Array<{ cli: string; message: string }>;
-      counts: Record<string, number>;
-      partial: boolean;
-    }>;
+    localSessionsScanner?: (options: LocalSessionScanOptions) => Promise<LocalSessionScanResult>;
   },
 ) {
   const adapter = new FakeAdapter();
@@ -215,7 +209,7 @@ describe("LocalGateway", () => {
     expect(Array.isArray(resync2.events)).toBe(true);
   });
 
-  it("serves /api/local-sessions with cli filter and refresh query", async () => {
+  it("serves /api/local-sessions with cli filter, refresh and pagination query", async () => {
     const calls: LocalSessionScanOptions[] = [];
     const { info } = await startGateway(5000, {
       homeDir: "/tmp/fake-home-for-local-sessions",
@@ -227,19 +221,34 @@ describe("LocalGateway", () => {
           errors: [],
           counts: { total: 0 },
           partial: false,
+          total: 0,
+          returned: 0,
+          offset: options.offset ?? 0,
+          limit: options.limit ?? 0,
+          truncated: false,
+          hasMore: false,
         };
       },
     });
-    const filtered = await fetch(`${info.url}/api/local-sessions?cli=claude,codex&refresh=1`, {
-      headers: authHeaders(info.token),
-    });
+    const filtered = await fetch(
+      `${info.url}/api/local-sessions?cli=claude,codex&refresh=1&limit=50&offset=100`,
+      { headers: authHeaders(info.token) },
+    );
     expect(filtered.status).toBe(200);
-    expect(await filtered.json()).toMatchObject({ generatedAt: 123456, partial: false, counts: { total: 0 } });
+    expect(await filtered.json()).toMatchObject({
+      generatedAt: 123456,
+      partial: false,
+      counts: { total: 0 },
+      total: 0,
+      truncated: false,
+    });
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
       homeDir: "/tmp/fake-home-for-local-sessions",
       clis: ["claude", "codex"],
       refresh: true,
+      limit: 50,
+      offset: 100,
     });
 
     const plain = await fetch(`${info.url}/api/local-sessions`, {
@@ -249,6 +258,8 @@ describe("LocalGateway", () => {
     expect(calls).toHaveLength(2);
     expect(calls[1].clis).toBeUndefined();
     expect(calls[1].refresh).toBe(false);
+    expect(calls[1].limit).toBeUndefined();
+    expect(calls[1].offset).toBeUndefined();
   });
 
   it("enforces hello before other messages and protocol version", async () => {

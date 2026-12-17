@@ -3,6 +3,7 @@ import type { ScanContext } from "./context.js";
 import { RECENT_ACTIVITY_MS } from "./claude.js";
 import type { LocalSession, LocalSessionProgress } from "./types.js";
 import {
+  extractText,
   isFresh,
   makeLocalSession,
   maxTimestamp,
@@ -27,9 +28,18 @@ function findTitleDeep(value: unknown, depth = 0, seen = new Set<unknown>()): st
   }
   const record = value as Record<string, unknown>;
   for (const key of ["title", "name", "display", "summary", "topic"]) {
-    if (typeof record[key] === "string") {
-      const title = sanitizeTitle(record[key]);
+    const raw = record[key];
+    if (typeof raw === "string") {
+      const title = sanitizeTitle(raw);
       if (title) return title;
+    } else if (raw && typeof raw === "object") {
+      const nested = raw as Record<string, unknown>;
+      for (const nestedKey of ["val", "value", "text"]) {
+        if (typeof nested[nestedKey] === "string") {
+          const title = sanitizeTitle(nested[nestedKey]);
+          if (title) return title;
+        }
+      }
     }
   }
   for (const nested of Object.values(record)) {
@@ -74,22 +84,36 @@ function eventText(record: Record<string, unknown>): string {
     const value = rec[key];
     if (typeof value === "string" && value.trim()) return value;
     if (value && typeof value === "object") {
-      const nested = value as Record<string, unknown>;
-      if (typeof nested.text === "string") return nested.text;
-      if (typeof nested.content === "string") return nested.content;
-      if (Array.isArray(nested.content)) {
-        const parts = nested.content
-          .map((item) =>
-            item && typeof item === "object" && typeof (item as Record<string, unknown>).text === "string"
-              ? String((item as Record<string, unknown>).text)
-              : "",
-          )
-          .filter(Boolean);
-        if (parts.length > 0) return parts.join("\n");
-      }
+      const text = extractText(value);
+      if (text.trim()) return text;
     }
   }
   return "";
+}
+
+function titleFromEvent(record: Record<string, unknown>): string {
+  const data = record.data;
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>;
+    const direct = rec.title ?? rec.name ?? rec.display;
+    if (typeof direct === "string") return sanitizeTitle(direct);
+    if (direct && typeof direct === "object") {
+      const nested = direct as Record<string, unknown>;
+      for (const key of ["val", "value", "text"]) {
+        if (typeof nested[key] === "string") return sanitizeTitle(nested[key]);
+      }
+    }
+  }
+  return sanitizeTitle(eventText(record));
+}
+
+function sourceKind(record: Record<string, unknown>): string {
+  const data = record.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return "";
+  const source = (data as Record<string, unknown>).source;
+  if (!source || typeof source !== "object") return "";
+  const kind = (source as Record<string, unknown>).kind;
+  return typeof kind === "string" ? kind : "";
 }
 
 interface DshHeadSummary {
@@ -98,9 +122,11 @@ interface DshHeadSummary {
   userMessageCount: number;
   assistantMessageCount: number;
   toolCallCount: number;
+  stepCount: number;
   lastSeq: number;
   lastTime: number;
   titleCandidate: string;
+  explicitTitle: string;
 }
 
 function summarizeHead(text: string): DshHeadSummary {
@@ -110,42 +136,82 @@ function summarizeHead(text: string): DshHeadSummary {
   let userMessageCount = 0;
   let assistantMessageCount = 0;
   let toolCallCount = 0;
+  let stepCount = 0;
   let lastSeq = 0;
   let lastTime = 0;
   let titleCandidate = "";
+  let userTitleCandidate = "";
+  let explicitTitle = "";
   for (const record of records) {
     const type = typeof record.type === "string" ? record.type : "";
     const seq = Number(record.seq);
     if (Number.isFinite(seq) && seq > lastSeq) lastSeq = Math.floor(seq);
     const time = normalizeTimestamp(record.time ?? record.timestamp);
     if (time && time > lastTime) lastTime = time;
-    if (!header && (type === "header" || (typeof record.id === "string" && record.createdAt && type === ""))) {
+    if (
+      !header &&
+      (type === "header" ||
+        type === "session" ||
+        (typeof record.id === "string" && record.createdAt !== undefined) ||
+        (typeof record.id === "string" && typeof record.cwd === "string"))
+    ) {
       header = record;
       continue;
     }
-    if (!header && typeof record.id === "string" && typeof record.cwd === "string") {
-      header = record;
+    if (type === "session/title") {
+      const title = titleFromEvent(record);
+      if (title) explicitTitle = title;
       continue;
     }
-    const data = (record.data ?? {}) as Record<string, unknown>;
+    const data =
+      record.data && typeof record.data === "object" && !Array.isArray(record.data)
+        ? (record.data as Record<string, unknown>)
+        : {};
+    const message =
+      data.message && typeof data.message === "object" && !Array.isArray(data.message)
+        ? (data.message as Record<string, unknown>)
+        : undefined;
     const role =
       typeof data.role === "string"
         ? data.role
-        : typeof record.role === "string"
-          ? record.role
-          : "";
-    const isUser = type === "user_message" || type === "user" || role === "user";
+        : typeof message?.role === "string"
+          ? String(message.role)
+          : typeof record.role === "string"
+            ? record.role
+            : "";
+    const isUser =
+      type === "user/message" ||
+      type === "user_message" ||
+      type === "user" ||
+      (type === "" && role === "user");
     const isAssistant =
+      type === "assistant/message" ||
       type === "assistant_message" ||
       type === "assistant" ||
       type === "assistant_delta" ||
-      role === "assistant";
-    if (isUser) userMessageCount += 1;
+      (type === "" && role === "assistant");
+    if (isUser) {
+      userMessageCount += 1;
+      if (!titleCandidate || !userTitleCandidate) {
+        const textValue = sanitizeTitle(eventText(record));
+        if (textValue) {
+          if (!titleCandidate) titleCandidate = textValue;
+          if (!userTitleCandidate && /user|human|prompt/i.test(sourceKind(record))) {
+            userTitleCandidate = textValue;
+          }
+        }
+      }
+    }
     if (isAssistant) assistantMessageCount += 1;
     if (isUser || isAssistant) messageCount += 1;
-    if (/tool/i.test(type) || /tool/i.test(role)) toolCallCount += 1;
-    if (!titleCandidate && isUser) {
-      titleCandidate = sanitizeTitle(eventText(record));
+    if (type === "step/start") stepCount += 1;
+    if (
+      type === "tool/call" ||
+      type === "tool_call" ||
+      type === "tool_use" ||
+      (/tool/i.test(type) && !/result/i.test(type) && type !== "tool/result")
+    ) {
+      toolCallCount += 1;
     }
   }
   return {
@@ -154,9 +220,11 @@ function summarizeHead(text: string): DshHeadSummary {
     userMessageCount,
     assistantMessageCount,
     toolCallCount,
+    stepCount,
     lastSeq,
     lastTime,
-    titleCandidate,
+    titleCandidate: userTitleCandidate || titleCandidate,
+    explicitTitle,
   };
 }
 
@@ -206,13 +274,19 @@ export async function scanDshSessions(ctx: ScanContext): Promise<LocalSession[]>
         progress.assistantMessageCount = summary.assistantMessageCount;
       }
       if (summary.toolCallCount > 0) progress.toolCallCount = summary.toolCallCount;
+      if (summary.stepCount > 0) progress.stepCount = summary.stepCount;
       if (summary.lastSeq > 0) progress.lastSeq = summary.lastSeq;
 
       sessions.push(
         makeLocalSession({
           cli: "dsh",
           sessionId,
-          title: cache?.title || sanitizeTitle(header?.title) || summary.titleCandidate || undefined,
+          title:
+            summary.explicitTitle ||
+            cache?.title ||
+            sanitizeTitle(header?.title) ||
+            summary.titleCandidate ||
+            undefined,
           projectPath: cwd,
           status: recent ? "running" : "idle",
           statusSource: "file-mtime",

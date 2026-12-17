@@ -68,6 +68,11 @@ export interface LocalSession {
   notes?: string;
 }
 
+export interface ProcessEntry {
+  pid: number;
+  command: string;
+}
+
 export interface LocalSessionScanOptions {
   homeDir?: string;
   now?: number;
@@ -75,6 +80,9 @@ export interface LocalSessionScanOptions {
   refresh?: boolean;
   maxPerCli?: number;
   pidAlive?: (pid: number) => boolean;
+  listProcesses?: () => Promise<ProcessEntry[]>;
+  limit?: number;
+  offset?: number;
 }
 
 export interface LocalSessionScanError {
@@ -88,6 +96,12 @@ export interface LocalSessionScanResult {
   errors: LocalSessionScanError[];
   counts: Record<string, number>;
   partial: boolean;
+  total: number;
+  returned: number;
+  offset: number;
+  limit: number;
+  truncated: boolean;
+  hasMore: boolean;
 }
 
 export function isLocalCliId(value: string): value is LocalCliId {
