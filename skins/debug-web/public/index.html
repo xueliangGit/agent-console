@@ -49,6 +49,20 @@
         <div id="session-list" class="session-list"></div>
       </section>
 
+      <section class="panel" id="local-sessions-panel">
+        <div class="panel-head">
+          <h2>本机会话</h2>
+          <div class="panel-actions">
+            <select id="local-cli-filter" aria-label="按 CLI 筛选">
+              <option value="all">全部 CLI</option>
+            </select>
+            <button type="button" class="ghost" data-action="refresh-local">刷新</button>
+          </div>
+        </div>
+        <div id="local-sessions-summary" class="muted local-summary"></div>
+        <div id="local-session-list" class="local-session-list"></div>
+      </section>
+
       <section class="panel">
         <div class="panel-head">
           <h2>适配器探测</h2>

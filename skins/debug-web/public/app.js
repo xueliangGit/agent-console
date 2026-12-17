@@ -5,7 +5,11 @@ import {
   createThrottler,
   endedInfoText,
   escapeHtml as esc,
+  filterLocalSessions,
   finalizeOpenMessages,
+  localCliFilterOptionsHtml,
+  localSessionCardHtml,
+  localSessionCounts,
   messageStateLabel,
   resumeBlockedReason,
 } from "./ui-logic.js";
@@ -30,6 +34,12 @@ const state = {
   ended: new Map(),
   reconnectDelay: 500,
   heartbeatTimer: null,
+  localSessions: [],
+  localSessionErrors: [],
+  localCliFilter: "all",
+  localSessionsLoadedAt: null,
+  localSessionsLoading: false,
+  localRefreshTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -137,6 +147,14 @@ async function handleMessage(msg) {
       }, 15000);
       await hydrateHistory();
       await refreshProbes();
+      await refreshLocalSessions(true);
+      if (!state.localRefreshTimer) {
+        state.localRefreshTimer = setInterval(() => {
+          if (state.connected && document.visibilityState !== "hidden") {
+            void refreshLocalSessions(false);
+          }
+        }, 15000);
+      }
       render();
       break;
     }
@@ -400,6 +418,59 @@ function updateAdapterHint() {
     : `不可用: ${p.reason ?? "未知原因"}（PTY 兜底请选 pty）`;
 }
 
+async function refreshLocalSessions(forceRefresh = false) {
+  if (state.localSessionsLoading) return;
+  state.localSessionsLoading = true;
+  try {
+    const url = forceRefresh ? "/api/local-sessions?refresh=1" : "/api/local-sessions";
+    const res = await fetch(url, { headers: authHeaders() });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    state.localSessions = Array.isArray(data.sessions) ? data.sessions : [];
+    state.localSessionErrors = Array.isArray(data.errors) ? data.errors : [];
+    state.localSessionsLoadedAt = data.generatedAt ?? Date.now();
+    renderLocalSessions();
+    renderAdapters();
+  } catch (err) {
+    state.localSessionErrors = [{ cli: "local-sessions", message: err.message || String(err) }];
+    renderLocalSessions();
+    if (forceRefresh) showNotice(`刷新本机会话失败: ${err.message}`, true);
+  } finally {
+    state.localSessionsLoading = false;
+  }
+}
+
+function renderLocalSessions() {
+  const listEl = $("local-session-list");
+  const filterEl = $("local-cli-filter");
+  const summaryEl = $("local-sessions-summary");
+  if (!listEl) return;
+  const counts = localSessionCounts(state.localSessions);
+  if (filterEl) {
+    filterEl.innerHTML = localCliFilterOptionsHtml(state.localCliFilter, counts);
+    if (filterEl.value !== state.localCliFilter) filterEl.value = state.localCliFilter;
+  }
+  const filtered = filterLocalSessions(state.localSessions, state.localCliFilter);
+  const errorsText = state.localSessionErrors.length
+    ? ` · 部分探测降级: ${state.localSessionErrors.map((e) => `${e.cli}: ${e.message}`).join("; ")}`
+    : "";
+  const loadedText = state.localSessionsLoadedAt
+    ? ` · 扫描于 ${new Date(state.localSessionsLoadedAt).toLocaleTimeString()}`
+    : "";
+  if (summaryEl) {
+    summaryEl.textContent = `共 ${counts.total} 个，显示 ${filtered.length} 个${loadedText}${errorsText}`;
+  }
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="muted">未发现本机会话</div>`;
+    return;
+  }
+  const now = Date.now();
+  listEl.innerHTML = filtered.map((s) => localSessionCardHtml(s, now)).join("");
+}
+
 function sendCommand(action, sessionId, args) {
   const cmdId = uuid();
   const cmd = {
@@ -431,6 +502,7 @@ function sendCommand(action, sessionId, args) {
 function render() {
   renderSessionList();
   renderAdapters();
+  renderLocalSessions();
   renderDetail();
 }
 
@@ -440,15 +512,17 @@ function renderAdapters() {
     el.innerHTML = `<span class="muted">尚未探测</span>`;
     return;
   }
+  const counts = localSessionCounts(state.localSessions);
   el.innerHTML = state.adapters
     .map((a) => {
       const p = a.probe || {};
       const caps = a.capabilities;
+      const localCount = counts[a.id] ?? 0;
       return `<div class="adapter-item">
         <div><strong>${esc(a.id)}</strong> ${a.fallback ? '<span class="badge">兜底</span>' : ""}</div>
         <div class="muted">${p.available ? `✅ ${esc(p.binary ?? "")} ${esc(p.version ?? "")}` : `❌ ${esc(p.reason ?? "不可用")}`}</div>
         <div class="muted">fidelity=${esc(caps.fidelity)} · approval=${esc(caps.approval)}/${esc(caps.approvalShape)} · diff=${caps.diff} · resume=${caps.resume}</div>
-        <div class="muted">discover=${a.discovered?.length ?? 0}</div>
+        <div class="muted"><button type="button" class="ghost link-btn" data-action="filter-local" data-cli="${esc(a.id)}">浏览本机会话 (${localCount})</button></div>
       </div>`;
     })
     .join("");
@@ -661,6 +735,43 @@ document.addEventListener("click", async (ev) => {
         await refreshProbes();
         renderAdapters();
         break;
+      case "refresh-local":
+        await refreshLocalSessions(true);
+        showNotice("本机会话已刷新");
+        break;
+      case "filter-local":
+        state.localCliFilter = target.dataset.cli || "all";
+        renderLocalSessions();
+        $("local-sessions-panel")?.scrollIntoView({ block: "nearest" });
+        break;
+      case "import-local": {
+        const local = state.localSessions.find((s) => s.id === target.dataset.localId);
+        if (!local) return;
+        if (!local.resumable || local.importBlockedReason) {
+          showNotice(local.importBlockedReason || "该会话无法导入/续聊", true);
+          return;
+        }
+        const projectPath = local.projectPath || local.cwd;
+        if (!projectPath) {
+          showNotice("缺少项目路径，无法导入/续聊", true);
+          return;
+        }
+        target.disabled = true;
+        const ack = await sendCommand("new_session", null, {
+          agent: local.cli,
+          projectPath,
+          title: local.title,
+          resumeNativeKey: `${local.cli}:${local.sessionId}`,
+        });
+        const sid = ack.result?.sessionId;
+        if (sid) {
+          state.selected = sid;
+          showNotice(`已在控制台导入会话: ${sid}`);
+        }
+        await refreshBootstrap();
+        await refreshLocalSessions(true);
+        break;
+      }
       case "select-session":
         state.selected = target.dataset.sessionId;
         render();
@@ -734,6 +845,13 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("input", (ev) => {
   if (ev.target?.id === "msg-input" && state.selected) {
     state.drafts.set(state.selected, ev.target.value);
+  }
+});
+
+document.addEventListener("change", (ev) => {
+  if (ev.target?.id === "local-cli-filter") {
+    state.localCliFilter = ev.target.value || "all";
+    renderLocalSessions();
   }
 });
 

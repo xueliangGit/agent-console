@@ -53,6 +53,25 @@ describe("CommandRunner + approvals", () => {
     expect(badHost.error?.code).toBe("host_offline");
   });
 
+  it("passes resumeNativeKey from new_session to adapter spawn", async () => {
+    const { adapter, core } = setup();
+    const ack = await core.handleCommand(
+      makeCommand({
+        action: "new_session",
+        args: {
+          agent: "fake",
+          projectPath: "/tmp/p-resume",
+          title: "Imported session",
+          resumeNativeKey: "claude:claude-native-123",
+        },
+      }),
+    );
+    expect(ack.status).toBe("accepted");
+    const sessionId = (ack.result as { sessionId: string }).sessionId;
+    expect(adapter.spawnOptions.get(sessionId)?.resumeNativeKey).toBe("claude:claude-native-123");
+    expect(adapter.spawnOptions.get(sessionId)?.title).toBe("Imported session");
+  });
+
   it("enforces one active session per project+agent and max concurrency", async () => {
     const adapter = new FakeAdapter();
     const registry = new AdapterRegistry();

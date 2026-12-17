@@ -128,6 +128,7 @@ export class FakeAdapter implements AgentAdapter {
   >();
   probeResult: ProbeResult = { available: true, version: "1.0.0", binary: "fake" };
   approvalRequests: ApprovalRequest[] = [];
+  spawnOptions = new Map<string, SpawnOptions>();
 
   async probe(): Promise<ProbeResult> {
     return this.probeResult;
@@ -147,6 +148,7 @@ export class FakeAdapter implements AgentAdapter {
   }
 
   async spawn(opts: SpawnOptions): Promise<AdapterSession> {
+    this.spawnOptions.set(opts.sessionId, opts);
     const state = {
       sink: opts.sink,
       services: opts.services,

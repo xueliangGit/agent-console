@@ -16,6 +16,11 @@ import {
   type Session,
 } from "@agent-console/protocol";
 import type { HostCore } from "../core.js";
+import { scanLocalSessions } from "../local-sessions/scanner.js";
+import type {
+  LocalSessionScanOptions,
+  LocalSessionScanResult,
+} from "../local-sessions/types.js";
 
 export interface LocalGatewayOptions {
   core: HostCore;
@@ -27,6 +32,8 @@ export interface LocalGatewayOptions {
   allowedOrigins?: string[];
   heartbeatIntervalMs?: number;
   heartbeatJitterMs?: number;
+  homeDir?: string;
+  localSessionsScanner?: (options: LocalSessionScanOptions) => Promise<LocalSessionScanResult>;
 }
 
 export interface LocalGatewayAddress {
@@ -259,7 +266,12 @@ export class LocalGateway {
       );
       return;
     }
-    if (url.pathname === "/api/probes" || url.pathname === "/api/bootstrap" || url.pathname === "/api/resync") {
+    if (
+      url.pathname === "/api/probes" ||
+      url.pathname === "/api/local-sessions" ||
+      url.pathname === "/api/bootstrap" ||
+      url.pathname === "/api/resync"
+    ) {
       if (!this.isValidToken(this.tokenFromRequest(req, url))) {
         res.writeHead(401, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "unauthorized" }));
@@ -278,6 +290,26 @@ export class LocalGateway {
       );
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ adapters: list }));
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/local-sessions") {
+      const cliParam = url.searchParams.get("cli") ?? undefined;
+      const clis = cliParam
+        ? cliParam
+            .split(",")
+            .map((value) => value.trim())
+            .filter(Boolean)
+        : undefined;
+      const refreshParam = (url.searchParams.get("refresh") ?? "").toLowerCase();
+      const refresh = refreshParam === "1" || refreshParam === "true" || refreshParam === "yes";
+      const scanner = this.options.localSessionsScanner ?? scanLocalSessions;
+      const result = await scanner({
+        homeDir: this.options.homeDir,
+        clis,
+        refresh,
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(result));
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/bootstrap") {

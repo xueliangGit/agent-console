@@ -1,0 +1,155 @@
+import os from "node:os";
+import { scanAgySessions } from "./agy.js";
+import { scanCbcSessions } from "./cbc.js";
+import { scanClaudeSessions } from "./claude.js";
+import type { ScanContext } from "./context.js";
+import { scanCodexSessions } from "./codex.js";
+import { scanDshSessions } from "./dsh.js";
+import { scanGeminiSessions } from "./gemini.js";
+import { scanOpencodeSessions } from "./opencode.js";
+import { scanQodercliSessions } from "./qodercli.js";
+import {
+  LOCAL_CLI_IDS,
+  isLocalCliId,
+  type LocalCliId,
+  type LocalSession,
+  type LocalSessionScanError,
+  type LocalSessionScanOptions,
+  type LocalSessionScanResult,
+  type LocalSessionStatus,
+} from "./types.js";
+import { isProcessAlive } from "./util.js";
+
+const DEFAULT_MAX_PER_CLI = 200;
+const CACHE_TTL_MS = 2000;
+
+const SCANNERS: Record<LocalCliId, (ctx: ScanContext) => Promise<LocalSession[]>> = {
+  claude: scanClaudeSessions,
+  cbc: scanCbcSessions,
+  qodercli: scanQodercliSessions,
+  agy: scanAgySessions,
+  dsh: scanDshSessions,
+  opencode: scanOpencodeSessions,
+  codex: scanCodexSessions,
+  gemini: scanGeminiSessions,
+};
+
+const STATUS_PRIORITY: Record<LocalSessionStatus, number> = {
+  waiting_approval: 0,
+  running: 1,
+  waiting_input: 2,
+  unknown: 3,
+  idle: 4,
+};
+
+interface CacheEntry {
+  expiresAt: number;
+  result: LocalSessionScanResult;
+}
+
+const cache = new Map<string, CacheEntry>();
+
+export function clearLocalSessionCache(): void {
+  cache.clear();
+}
+
+function normalizeCliFilter(clis: string[] | undefined): LocalCliId[] {
+  if (!clis || clis.length === 0) return [...LOCAL_CLI_IDS];
+  const selected = new Set<LocalCliId>();
+  for (const raw of clis) {
+    const cli = String(raw).trim().toLowerCase();
+    if (isLocalCliId(cli)) selected.add(cli);
+  }
+  return LOCAL_CLI_IDS.filter((cli) => selected.has(cli));
+}
+
+function sortSessions(a: LocalSession, b: LocalSession): number {
+  const rankDiff = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
+  if (rankDiff !== 0) return rankDiff;
+  if (a.stale !== b.stale) return a.stale ? 1 : -1;
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+  if (a.cli !== b.cli) return LOCAL_CLI_IDS.indexOf(a.cli) - LOCAL_CLI_IDS.indexOf(b.cli);
+  return a.sessionId.localeCompare(b.sessionId);
+}
+
+export async function scanLocalSessions(options: LocalSessionScanOptions = {}): Promise<LocalSessionScanResult> {
+  const homeDir = options.homeDir ?? os.homedir();
+  const now = options.now ?? Date.now();
+  const maxPerCli = Math.max(
+    1,
+    Math.min(1000, Math.floor(options.maxPerCli ?? DEFAULT_MAX_PER_CLI)),
+  );
+  const clis = normalizeCliFilter(options.clis);
+  const useCache =
+    !options.refresh && options.now === undefined && options.pidAlive === undefined;
+  const cacheKey = `${homeDir}|${clis.join(",")}|${maxPerCli}`;
+
+  if (useCache) {
+    const cached = cache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.result;
+    }
+  }
+
+  const ctx: ScanContext = {
+    homeDir,
+    now,
+    pidAlive: options.pidAlive ?? isProcessAlive,
+    maxPerCli,
+  };
+
+  const errors: LocalSessionScanError[] = [];
+  const results = await Promise.all(
+    clis.map(async (cli) => {
+      try {
+        const scanner = SCANNERS[cli];
+        const found = await scanner(ctx);
+        return { cli, found };
+      } catch (err) {
+        errors.push({
+          cli,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return { cli, found: [] as LocalSession[] };
+      }
+    }),
+  );
+
+  const deduped = new Map<string, LocalSession>();
+  for (const { found } of results) {
+    const sorted = [...found].sort(sortSessions).slice(0, maxPerCli);
+    for (const session of sorted) {
+      if (!isLocalCliId(session.cli)) continue;
+      const existing = deduped.get(session.id);
+      if (!existing || session.updatedAt > existing.updatedAt) {
+        deduped.set(session.id, session);
+      }
+    }
+  }
+
+  const sessions = [...deduped.values()].sort(sortSessions);
+  const counts: Record<string, number> = {};
+  for (const cli of clis) counts[cli] = 0;
+  for (const session of sessions) {
+    counts[session.cli] = (counts[session.cli] ?? 0) + 1;
+  }
+  counts.total = sessions.length;
+
+  const result: LocalSessionScanResult = {
+    generatedAt: now,
+    sessions,
+    errors,
+    counts,
+    partial: errors.length > 0,
+  };
+
+  if (useCache) {
+    cache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, result });
+    if (cache.size > 8) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }
+
+  return result;
+}

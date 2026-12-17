@@ -464,6 +464,7 @@ export const CommandSchema = z.discriminatedUnion("action", [
       projectPath: z.string().min(1),
       title: z.string().optional(),
       initialPrompt: z.string().max(20_000).optional(),
+      resumeNativeKey: z.string().min(1).optional(),
     }),
   }),
   z.object({

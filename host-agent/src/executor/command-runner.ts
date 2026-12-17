@@ -303,6 +303,7 @@ export class CommandRunner {
         projectPath: identity.normalizedPath,
         title,
         initialPrompt: cmd.args.initialPrompt,
+        resumeNativeKey: cmd.args.resumeNativeKey,
         sink: this.ops.createSink(sessionId),
         services: this.ops.servicesFor(sessionId),
       });

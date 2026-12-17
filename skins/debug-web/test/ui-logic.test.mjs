@@ -9,7 +9,13 @@ import {
   canResumeSession,
   createThrottler,
   endedInfoText,
+  filterLocalSessions,
   finalizeOpenMessages,
+  formatRelativeTime,
+  localCliFilterOptionsHtml,
+  localSessionCardHtml,
+  localSessionCounts,
+  localStatusLabel,
   messageStateLabel,
   resumeBlockedReason,
 } from "../public/ui-logic.js";
@@ -167,6 +173,144 @@ describe("debug-web page defaults and failure UX wiring", () => {
     assert.match(app, /resumeBlockedReason/);
     assert.match(app, /ended-notice/);
     assert.match(app, /该会话没有 nativeKey（启动即失败），请修正后新建会话/);
+  });
+
+  it("wires the local sessions browser panel", () => {
+    assert.match(html, /本机会话/);
+    assert.match(html, /id="local-cli-filter"/);
+    assert.match(html, /data-action="refresh-local"/);
+    assert.match(html, /id="local-session-list"/);
+    assert.match(app, /\/api\/local-sessions/);
+    assert.match(app, /import-local/);
+    assert.match(app, /resumeNativeKey/);
+    assert.doesNotMatch(app, /discover=/);
+  });
+});
+
+describe("debug-web local session rendering", () => {
+  const now = 2_000_000_000_000;
+
+  it("labels statuses and highlights Claude waiting approval with hint", () => {
+    assert.equal(localStatusLabel("waiting_approval"), "需要确认审批");
+    assert.equal(localStatusLabel("running"), "运行中");
+    assert.equal(localStatusLabel("waiting_input"), "等待输入");
+    assert.equal(localStatusLabel("idle"), "空闲");
+    assert.equal(localStatusLabel("unknown"), "未知");
+
+    const session = {
+      id: "claude:c1",
+      cli: "claude",
+      sessionId: "c1",
+      title: "Fix <login>",
+      projectPath: "/tmp/demo",
+      status: "waiting_approval",
+      statusSource: "claude-session-status",
+      evidence: ["status-field", "pid-alive", "socket-exists", "waiting-for-permission"],
+      approvalKnown: true,
+      needsApproval: true,
+      approvalHint: "permission prompt",
+      stale: false,
+      updatedAt: now - 5000,
+      lastActivityAt: now - 5000,
+      progress: { messageCount: 2, totalTokens: 15 },
+      resumable: true,
+      importBlockedReason: "该会话仍在终端中运行，无法直接接管",
+    };
+    const html = localSessionCardHtml(session, now);
+    assert.match(html, /需要确认审批/);
+    assert.match(html, /permission prompt/);
+    assert.match(html, /needs-approval/);
+    assert.match(html, /无法直接接管/);
+    assert.doesNotMatch(html, /data-action="import-local"/);
+    assert.match(html, /Fix &lt;login&gt;/);
+    assert.match(html, /消息 2/);
+    assert.match(html, /tokens 15/);
+    assert.match(html, /进程存活/);
+    assert.match(html, /claude-session-status/);
+  });
+
+  it("renders import action for idle resumable sessions and never leaks unknown fields", () => {
+    const session = {
+      id: "codex:x1",
+      cli: "codex",
+      sessionId: "x1",
+      title: "Old task",
+      projectPath: "/tmp/codex",
+      status: "idle",
+      statusSource: "sqlite-thread-updated",
+      evidence: ["sqlite-thread-row", "updated"],
+      approvalKnown: false,
+      needsApproval: false,
+      stale: false,
+      updatedAt: now - 65_000,
+      lastActivityAt: now - 65_000,
+      progress: { stepCount: 3, estimatedCostUsd: 0.0123 },
+      resumable: true,
+      token: "super-secret-token",
+      credentials: "should-not-render",
+    };
+    const html = localSessionCardHtml(session, now);
+    assert.match(html, /data-action="import-local"/);
+    assert.match(html, /data-local-id="codex:x1"/);
+    assert.match(html, /导入\/续聊/);
+    assert.match(html, /审批：无法从本地元数据判断/);
+    assert.match(html, /步骤 3/);
+    assert.match(html, /费用 \$0\.0123/);
+    assert.match(html, /1 分钟前/);
+    assert.doesNotMatch(html, /super-secret-token/);
+    assert.doesNotMatch(html, /should-not-render/);
+  });
+
+  it("marks stale residuals and explains why they are not active", () => {
+    const html = localSessionCardHtml(
+      {
+        id: "cbc:s1",
+        cli: "cbc",
+        sessionId: "s1",
+        title: "Stale",
+        status: "idle",
+        statusSource: "stale-session-file",
+        evidence: ["pid-dead", "heartbeat-stale", "file-mtime"],
+        approvalKnown: false,
+        needsApproval: false,
+        stale: true,
+        updatedAt: now - 3_600_000,
+        lastActivityAt: now - 3_600_000,
+        resumable: false,
+        importBlockedReason: "缺少项目路径或会话 ID，无法续聊",
+      },
+      now,
+    );
+    assert.match(html, /残留/);
+    assert.match(html, /不计为运行中或待审批/);
+    assert.match(html, /进程已退出/);
+    assert.match(html, /缺少项目路径或会话 ID/);
+    assert.doesNotMatch(html, /data-action="import-local"/);
+  });
+
+  it("filters, counts and formats relative times", () => {
+    const sessions = [
+      { id: "a", cli: "claude", status: "idle", updatedAt: 1 },
+      { id: "b", cli: "codex", status: "running", updatedAt: 2 },
+      { id: "c", cli: "claude", status: "waiting_approval", updatedAt: 3 },
+    ];
+    const sorted = filterLocalSessions(sessions, "all");
+    assert.equal(sorted[0].id, "c");
+    assert.equal(sorted[1].id, "b");
+    const onlyClaude = filterLocalSessions(sessions, "claude");
+    assert.deepEqual(onlyClaude.map((s) => s.id), ["c", "a"]);
+    const counts = localSessionCounts(sessions);
+    assert.equal(counts.total, 3);
+    assert.equal(counts.claude, 2);
+    assert.equal(counts.codex, 1);
+    assert.equal(counts.gemini, 0);
+    const options = localCliFilterOptionsHtml("claude", counts);
+    assert.match(options, /<option value="all">全部 CLI \(3\)<\/option>/);
+    assert.match(options, /<option value="claude" selected>Claude Code \(2\)<\/option>/);
+    assert.equal(formatRelativeTime(now - 10_000, now), "刚刚");
+    assert.equal(formatRelativeTime(now - 120_000, now), "2 分钟前");
+    assert.equal(formatRelativeTime(now - 7_200_000, now), "2 小时前");
+    assert.equal(formatRelativeTime(undefined, now), "");
   });
 });
 

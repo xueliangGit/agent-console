@@ -1,0 +1,95 @@
+export const LOCAL_CLI_IDS = [
+  "claude",
+  "cbc",
+  "qodercli",
+  "agy",
+  "dsh",
+  "opencode",
+  "codex",
+  "gemini",
+] as const;
+
+export type LocalCliId = (typeof LOCAL_CLI_IDS)[number];
+
+export const LOCAL_CLI_DISPLAY_NAMES: Record<LocalCliId, string> = {
+  claude: "Claude Code",
+  cbc: "CodeBuddy Code (cbc)",
+  qodercli: "Qoder CLI",
+  agy: "Agy",
+  dsh: "DeepSeek Harness (dsh)",
+  opencode: "OpenCode",
+  codex: "Codex CLI",
+  gemini: "Gemini CLI",
+};
+
+export const LOCAL_SESSION_STATUSES = [
+  "running",
+  "waiting_approval",
+  "waiting_input",
+  "idle",
+  "unknown",
+] as const;
+
+export type LocalSessionStatus = (typeof LOCAL_SESSION_STATUSES)[number];
+
+export interface LocalSessionProgress {
+  messageCount?: number;
+  userMessageCount?: number;
+  assistantMessageCount?: number;
+  stepCount?: number;
+  toolCallCount?: number;
+  totalTokens?: number;
+  estimatedCostUsd?: number;
+  lastSeq?: number;
+}
+
+export interface LocalSession {
+  id: string;
+  cli: LocalCliId;
+  cliDisplayName: string;
+  sessionId: string;
+  title: string;
+  projectPath?: string;
+  cwd?: string;
+  status: LocalSessionStatus;
+  statusSource: string;
+  evidence: string[];
+  approvalKnown: boolean;
+  needsApproval: boolean;
+  approvalHint?: string;
+  stale: boolean;
+  updatedAt: number;
+  lastActivityAt: number;
+  createdAt?: number;
+  sourcePath?: string;
+  progress?: LocalSessionProgress;
+  resumable: boolean;
+  importBlockedReason?: string;
+  notes?: string;
+}
+
+export interface LocalSessionScanOptions {
+  homeDir?: string;
+  now?: number;
+  clis?: string[];
+  refresh?: boolean;
+  maxPerCli?: number;
+  pidAlive?: (pid: number) => boolean;
+}
+
+export interface LocalSessionScanError {
+  cli: string;
+  message: string;
+}
+
+export interface LocalSessionScanResult {
+  generatedAt: number;
+  sessions: LocalSession[];
+  errors: LocalSessionScanError[];
+  counts: Record<string, number>;
+  partial: boolean;
+}
+
+export function isLocalCliId(value: string): value is LocalCliId {
+  return (LOCAL_CLI_IDS as readonly string[]).includes(value);
+}
