@@ -14,6 +14,10 @@ import {
 } from "@agent-console/protocol";
 import { buildHookOutput } from "./hook-format.js";
 import {
+  isAskUserQuestionTool,
+  summarizeApprovalInput,
+} from "../ask-user-question.js";
+import {
   AdapterError,
   UnsupportedCapabilityError,
   type AdapterSession,
@@ -529,19 +533,25 @@ export class ClaudeCompatAdapter implements AgentAdapter {
           if (eventName === "PreToolUse" || eventName === "PermissionRequest") {
             const tool = String(payload.tool_name ?? "unknown");
             const input = (payload.tool_input ?? {}) as Record<string, unknown>;
-            const command =
-              typeof input.command === "string"
-                ? input.command
-                : typeof input.file_path === "string"
-                  ? input.file_path
-                  : JSON.stringify(input);
+            const command = summarizeApprovalInput(tool, input);
             let decision: "approve" | "reject" | "always_allow" = "reject";
+            let answers: Record<string, string> | undefined;
             try {
-              decision = await services.requestApproval({ tool, command, input });
+              if (services.requestApprovalResult) {
+                const result = await services.requestApprovalResult({ tool, command, input });
+                decision = result.decision;
+                answers = result.answers;
+              } else {
+                decision = await services.requestApproval({ tool, command, input });
+              }
             } catch {
               decision = "reject";
             }
-            const out = buildHookOutput(eventName, decision);
+            const updatedInput =
+              decision !== "reject" && isAskUserQuestionTool(tool) && answers
+                ? { ...input, answers }
+                : undefined;
+            const out = buildHookOutput(eventName, decision, undefined, updatedInput);
             res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(out));
           } else {
             res.writeHead(200, { "content-type": "application/json" }).end("{}");

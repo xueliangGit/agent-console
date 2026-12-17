@@ -190,6 +190,67 @@ describe("Claude Code adapter with mock CLI (hooks + stream-json)", () => {
     await waitFor(() => core.store.getSession(sessionId)?.status === "idle", { label: "idle after reject" });
   }, 25_000);
 
+  it("round-trips AskUserQuestion answers through PreToolUse updatedInput", async () => {
+    const { core } = setup();
+    const { sessionId } = await newClaudeSession(core, "ask");
+    await core.handleCommand(
+      makeCommand({ action: "send_message", args: { text: "ask a question" } }, sessionId),
+    );
+    const approval = await waitFor(
+      () => core.store.listPendingApprovals().find((a) => a.tool === "AskUserQuestion"),
+      { timeout: 8000, label: "ask approval" },
+    );
+    expect(approval.risk).toBe("low");
+    expect(approval.questions?.[0]?.question).toBe("选择部署环境？");
+    expect(approval.command).not.toContain('"questions"');
+
+    const missing = await core.handleCommand(
+      makeCommand({ action: "approve", args: { approvalId: approval.approvalId } }, sessionId),
+    );
+    expect(missing.status).toBe("rejected");
+    expect(missing.error?.message).toContain("请回答全部问题");
+
+    const approved = await core.handleCommand(
+      makeCommand(
+        {
+          action: "approve",
+          args: {
+            approvalId: approval.approvalId,
+            expectedRevision: approval.revision,
+            answers: { "选择部署环境？": "生产环境" },
+          },
+        },
+        sessionId,
+      ),
+    );
+    expect(approved.status).toBe("accepted");
+    await waitFor(
+      () => allMessageContent(core, sessionId).includes('"选择部署环境？":"生产环境"'),
+      { timeout: 8000, label: "ask answer echoed" },
+    );
+    await waitFor(() => core.store.getSession(sessionId)?.status === "idle", { label: "idle after ask" });
+
+    await core.handleCommand(
+      makeCommand({ action: "send_message", args: { text: "ask again" } }, sessionId),
+    );
+    const second = await waitFor(
+      () => core.store.listPendingApprovals().find((a) => a.sessionId === sessionId),
+      { timeout: 8000, label: "second ask approval" },
+    );
+    const rejected = await core.handleCommand(
+      makeCommand(
+        { action: "reject", args: { approvalId: second.approvalId, reason: "先不回答" } },
+        sessionId,
+      ),
+    );
+    expect(rejected.status).toBe("accepted");
+    await waitFor(() => allMessageContent(core, sessionId).includes("权限被拒绝"), {
+      timeout: 8000,
+      label: "ask rejection path",
+    });
+    await waitFor(() => core.store.getSession(sessionId)?.status === "idle", { label: "idle after ask reject" });
+  }, 25_000);
+
   it("emits diff.updated for Write tool and supports initialPrompt", async () => {
     const { core } = setup();
     const projectDir = tempDir("claude-write-");

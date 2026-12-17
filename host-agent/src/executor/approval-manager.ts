@@ -9,6 +9,11 @@ import {
   type ErrorInfo,
 } from "@agent-console/protocol";
 import type { ApprovalDecision, ApprovalRequest } from "../adapters/types.js";
+import {
+  isAskUserQuestionTool,
+  normalizeAskUserQuestionInput,
+  validateAskUserAnswers,
+} from "../ask-user-question.js";
 import type { SessionStore } from "../state/session-store.js";
 import { assessRisk } from "./risk.js";
 
@@ -75,9 +80,18 @@ export class ApprovalManager {
     opts: { onCreated?: (approval: Approval) => void } = {},
   ): Promise<ApprovalOutcome> {
     const now = this.now();
-    const risk = req.risk ?? this.assessRisk(req.tool, req.command);
+    const isAsk = isAskUserQuestionTool(req.tool);
+    let questions = isAsk ? normalizeAskUserQuestionInput(req.input) : undefined;
+    if (isAsk && !questions && typeof req.command === "string" && req.command.trim().startsWith("{")) {
+      try {
+        questions = normalizeAskUserQuestionInput(JSON.parse(req.command));
+      } catch {
+        questions = undefined;
+      }
+    }
+    const risk = isAsk ? "low" : (req.risk ?? this.assessRisk(req.tool, req.command));
 
-    if (risk !== "high") {
+    if (risk !== "high" && !isAsk) {
       const rule = this.findMatchingRule(sessionId, req.tool, req.command);
       if (rule) {
         const approvalId = generateApprovalId(now);
@@ -91,6 +105,7 @@ export class ApprovalManager {
           expiresAt: now + (this.opts.ttlMs ?? APPROVAL_TTL_MS),
           createdAt: now,
           revision: 1,
+          ...(questions ? { questions } : {}),
         };
         this.store.saveApproval(pending);
         this.store.emit(sessionId, "approval.requested", { approval: pending });
@@ -127,6 +142,7 @@ export class ApprovalManager {
       expiresAt: now + (this.opts.ttlMs ?? APPROVAL_TTL_MS),
       createdAt: now,
       revision: 1,
+      ...(questions ? { questions } : {}),
     };
     this.store.saveApproval(approval);
     this.store.emit(sessionId, "approval.requested", { approval });
@@ -206,6 +222,16 @@ export class ApprovalManager {
         },
       };
     }
+    if (cmd.action === "always_allow" && isAskUserQuestionTool(approval.tool)) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_command",
+          message: "问答请求不可总是允许",
+          details: { approval },
+        },
+      };
+    }
     if (approval.status === "expired") {
       return {
         ok: false,
@@ -248,6 +274,34 @@ export class ApprovalManager {
       };
     }
 
+    const isAsk = isAskUserQuestionTool(approval.tool);
+    let validatedAnswers: Record<string, string> | undefined;
+    if (cmd.action === "approve" && isAsk) {
+      if (!approval.questions || approval.questions.length === 0) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_command",
+            message: "问题内容无法解析，仅可拒绝该请求",
+            details: { approval },
+          },
+        };
+      }
+      const rawAnswers = "answers" in cmd.args ? cmd.args.answers : undefined;
+      const validation = validateAskUserAnswers(approval.questions, rawAnswers);
+      if (!validation.ok) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_command",
+            message: "请回答全部问题后再提交",
+            details: { approval, missing: validation.missing },
+          },
+        };
+      }
+      validatedAnswers = validation.answers;
+    }
+
     const now = this.now();
     const nextStatus = cmd.action === "reject" ? "rejected" : "approved";
     const decided: Approval = {
@@ -257,6 +311,7 @@ export class ApprovalManager {
       decidedOn: cmd.action,
       decidedBy: cmd.issuedBy,
       reason: "reason" in cmd.args ? cmd.args.reason : approval.reason,
+      ...(validatedAnswers ? { answers: validatedAnswers } : {}),
     };
     this.store.saveApproval(decided);
     this.store.emit(decided.sessionId, "approval.resolved", {

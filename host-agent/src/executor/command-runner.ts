@@ -356,6 +356,26 @@ export class CommandRunner {
     if (isAck(session)) return session;
     const s = session;
 
+    const extra = s.extra && typeof s.extra === "object" ? s.extra : {};
+    if (extra.source === "external-terminal") {
+      return commandAck(
+        cmd,
+        "rejected",
+        undefined,
+        errorInfo("invalid_command", "外部终端会话不在控制台托管，不能发消息，仅转发审批"),
+      );
+    }
+    if (extra.readOnly === true || extra.source === "local-discovery" || extra.origin === "local-discovery") {
+      return commandAck(
+        cmd,
+        "rejected",
+        undefined,
+        errorInfo("invalid_command", "本机发现会话为只读，不能直接发送消息，请先导入/续聊"),
+      );
+    }
+    if (s.archivedAt) {
+      return commandAck(cmd, "rejected", undefined, errorInfo("invalid_command", "会话已归档，不能发送消息"));
+    }
     if (s.blockedReason && ["auth_required", "login_expired", "subscription_expired"].includes(s.blockedReason)) {
       this.store.emit(s.sessionId, "message.rejected", {
         reason: "agent_auth_unavailable",
@@ -365,6 +385,14 @@ export class CommandRunner {
     }
     if (s.status === "done" || s.status === "failed") {
       return commandAck(cmd, "rejected", undefined, errorInfo("invalid_command", "会话已结束，请 resume 或新建会话"));
+    }
+    if (s.blockedReason) {
+      return commandAck(
+        cmd,
+        "rejected",
+        undefined,
+        errorInfo("invalid_command", `会话受限（${s.blockedReason}），不能发送消息`),
+      );
     }
     if (cmd.args.text.length > 20_000) {
       this.store.emit(s.sessionId, "message.rejected", {

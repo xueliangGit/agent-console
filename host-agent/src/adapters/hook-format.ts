@@ -14,6 +14,7 @@ export function buildHookOutput(
   eventName: string,
   decision: ApprovalDecision,
   reason?: string,
+  updatedInput?: Record<string, unknown>,
 ): HookOutput {
   const allowed = decision !== "reject";
   const message = reason ?? hookDecisionReason(decision);
@@ -21,7 +22,12 @@ export function buildHookOutput(
     return {
       hookSpecificOutput: {
         hookEventName: eventName,
-        decision: allowed ? { behavior: "allow" } : { behavior: "deny", message },
+        decision: allowed
+          ? {
+              behavior: "allow",
+              ...(updatedInput ? { updatedInput } : {}),
+            }
+          : { behavior: "deny", message },
       },
     };
   }
@@ -30,6 +36,7 @@ export function buildHookOutput(
       hookEventName: eventName,
       permissionDecision: allowed ? "allow" : "deny",
       permissionDecisionReason: message,
+      ...(allowed && updatedInput ? { updatedInput } : {}),
     },
   };
 }

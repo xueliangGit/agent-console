@@ -58,6 +58,16 @@ export class HostCore {
   servicesFor(sessionId: string): RuntimeServices {
     return {
       requestApproval: (req) => this.approvals.requestApproval(sessionId, req),
+      requestApprovalResult: async (req) => {
+        const outcome = await this.approvals.requestApprovalDetailed(sessionId, req);
+        const decision = outcome.decision === "expired" ? "reject" : outcome.decision;
+        return {
+          decision,
+          approvalId: outcome.approval.approvalId,
+          ...(outcome.approval.questions ? { questions: outcome.approval.questions } : {}),
+          ...(outcome.approval.answers ? { answers: outcome.approval.answers } : {}),
+        };
+      },
     };
   }
 

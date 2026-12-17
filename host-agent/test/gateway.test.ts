@@ -340,6 +340,16 @@ describe("LocalGateway", () => {
         sessions,
         errors: [],
         counts: { claude: sessions.length, total: sessions.length },
+        statusCounts: {
+          total: sessions.length,
+          running: 0,
+          waiting_approval: 0,
+          waiting_input: 0,
+          idle: 0,
+          unknown: 0,
+          stale: sessions.length,
+          external: 0,
+        },
         partial: false,
         total: sessions.length,
         returned: sessions.length,
@@ -395,6 +405,14 @@ describe("LocalGateway", () => {
     expect(data.total).toBe(2);
     expect(data.returned).toBe(2);
     expect(data.hasMore).toBe(false);
+    const statusCounts = (data as { statusCounts?: Record<string, number> }).statusCounts;
+    expect(statusCounts).toMatchObject({
+      total: 2,
+      waiting_approval: 1,
+      running: 1,
+      stale: 0,
+      external: 2,
+    });
 
     const codexOnly = await fetch(`${info.url}/api/local-sessions?cli=codex`, {
       headers: authHeaders(info.token),

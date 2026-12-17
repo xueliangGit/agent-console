@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ALWAYS_ALLOW_TTL_MS,
   APPROVAL_TTL_MS,
+  ApprovalSchema,
   BootstrapSnapshotSchema,
   COMMAND_ACTIONS,
   CommandSchema,
@@ -486,5 +487,53 @@ describe("Identity helpers", () => {
   it("titles from first message within 30 chars", () => {
     expect(titleFromFirstMessage("  hello   world  ")).toBe("hello world");
     expect(titleFromFirstMessage("a".repeat(40))).toHaveLength(31);
+  });
+});
+
+describe("AskUserQuestion protocol models", () => {
+  it("parses ask questions with defaults and answer payloads", () => {
+    const approval = ApprovalSchema.parse({
+      approvalId: "a_ask",
+      sessionId: "s_abcd1234",
+      tool: "AskUserQuestion",
+      command: "问答：选择环境",
+      risk: "low",
+      status: "pending",
+      expiresAt: now + 1000,
+      createdAt: now,
+      questions: [
+        {
+          question: "选择部署环境？",
+          header: "部署",
+          options: [{ label: "测试环境", description: "staging" }, { label: "生产环境" }],
+        },
+      ],
+    });
+    expect(approval.questions?.[0]?.multiSelect).toBe(false);
+    expect(approval.questions?.[0]?.options?.[1]).toEqual({ label: "生产环境", description: "" });
+
+    const decided = ApprovalSchema.parse({
+      ...approval,
+      status: "approved",
+      answers: { "选择部署环境？": "测试环境" },
+    });
+    expect(decided.answers?.["选择部署环境？"]).toBe("测试环境");
+  });
+
+  it("accepts answers in approve commands", () => {
+    const cmd = CommandSchema.parse({
+      cmdId: "c1",
+      idempotencyKey: "k1",
+      hostId: "h_test",
+      sessionId: "s_abcd1234",
+      action: "approve",
+      args: { approvalId: "a_ask", expectedRevision: 1, answers: { Q1: "A1" } },
+      issuedBy: "debug-web",
+      issuedAt: now,
+    });
+    expect(cmd.action).toBe("approve");
+    if (cmd.action === "approve") {
+      expect(cmd.args.answers).toEqual({ Q1: "A1" });
+    }
   });
 });

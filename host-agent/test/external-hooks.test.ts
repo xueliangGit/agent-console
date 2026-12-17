@@ -153,6 +153,28 @@ describe("hook output formats", () => {
         decision: { behavior: "deny", message: "不要执行" },
       },
     });
+    const updatedInput = { questions: [{ question: "Q?" }], answers: { "Q?": "A" } };
+    expect(buildHookOutput("PermissionRequest", "approve", undefined, updatedInput)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PermissionRequest",
+        decision: { behavior: "allow", updatedInput },
+      },
+    });
+    expect(buildHookOutput("PreToolUse", "approve", undefined, updatedInput)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+        permissionDecisionReason: "approved on host",
+        updatedInput,
+      },
+    });
+    expect(buildHookOutput("PreToolUse", "reject", "no", updatedInput)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: "no",
+      },
+    });
   });
 });
 
@@ -242,6 +264,105 @@ describe("ExternalHookServer", () => {
     const after = core.store.getSession(sessions[0].sessionId)!;
     expect(after.pendingApprovals).toEqual([]);
     expect(after.status).toBe("running");
+  });
+
+  it("rejects send_message to external terminal and read-only sessions with clear errors", async () => {
+    const { core } = setupCore();
+    const { addr, token } = await startServer(core);
+    const pre = await postHook(addr.url, token, {
+      session_id: "ext-send-reject",
+      cwd: "/tmp/ext-send",
+      hook_event_name: "PreToolUse",
+      tool_name: "Read",
+      tool_input: { file_path: "/tmp/ext-send/a.txt" },
+    });
+    expect(pre.status).toBe(200);
+    const extSession = core.store
+      .listSessions()
+      .find((s) => (s.extra as Record<string, unknown>)?.externalSessionId === "ext-send-reject")!;
+    const extAck = await core.handleCommand(
+      makeCommand({ action: "send_message", args: { text: "hi" } }, extSession.sessionId),
+    );
+    expect(extAck.status).toBe("rejected");
+    expect(extAck.error?.code).toBe("invalid_command");
+    expect(extAck.error?.message).toContain("外部终端会话不在控制台托管");
+
+    const readOnly = core.store.createSession({
+      sessionId: "s_readonly",
+      agent: "claude",
+      title: "readonly",
+      projectPath: "/tmp/ro",
+      projectId: "p_ro",
+      capabilities: {},
+      extra: { source: "local-discovery", readOnly: true },
+    });
+    const roAck = await core.handleCommand(
+      makeCommand({ action: "send_message", args: { text: "hi" } }, readOnly.sessionId),
+    );
+    expect(roAck.status).toBe("rejected");
+    expect(roAck.error?.code).toBe("invalid_command");
+    expect(roAck.error?.message).toContain("只读");
+  });
+
+  it("returns updatedInput with answers for AskUserQuestion approvals", async () => {
+    const { core } = setupCore();
+    const { addr, token } = await startServer(core);
+    const askInput = {
+      questions: [
+        {
+          question: "选择部署环境？",
+          header: "部署",
+          options: [
+            { label: "测试环境", description: "staging" },
+            { label: "生产环境", description: "production" },
+          ],
+          multiSelect: false,
+        },
+      ],
+    };
+    const pendingReq = postHook(
+      addr.url,
+      token,
+      permissionPayload({
+        session_id: "ext-ask",
+        tool_name: "AskUserQuestion",
+        tool_input: askInput,
+      }),
+    );
+    const approval = await waitFor(() => core.store.listPendingApprovals()[0]);
+    expect(approval.tool).toBe("AskUserQuestion");
+    expect(approval.risk).toBe("low");
+    expect(approval.questions).toHaveLength(1);
+    expect(approval.command).toContain("选择部署环境？");
+    expect(approval.command).not.toContain('"questions"');
+
+    await core.handleCommand(
+      makeCommand(
+        {
+          action: "approve",
+          args: {
+            approvalId: approval.approvalId,
+            expectedRevision: approval.revision,
+            answers: { "选择部署环境？": "生产环境" },
+          },
+        },
+        approval.sessionId,
+      ),
+    );
+    const res = await pendingReq;
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PermissionRequest",
+        decision: {
+          behavior: "allow",
+          updatedInput: { ...askInput, answers: { "选择部署环境？": "生产环境" } },
+        },
+      },
+    });
+    const decided = core.store.getApproval(approval.approvalId)!;
+    expect(decided.answers).toEqual({ "选择部署环境？": "生产环境" });
+    expect(core.store.getSession(approval.sessionId)?.status).toBe("running");
   });
 
   it("redacts sensitive tool input in approval command and external session title", async () => {
@@ -469,6 +590,48 @@ describe("external hook forwarder", () => {
       hookSpecificOutput: {
         hookEventName: "PermissionRequest",
         decision: { behavior: "deny", message: "允许但不要联网" },
+      },
+    });
+
+    const askInput = { questions: [{ question: "继续吗？", options: [{ label: "是" }] }] };
+    const askRun = spawnForwarder(
+      [],
+      env,
+      JSON.stringify(
+        permissionPayload({
+          session_id: "ext-fwd-ask",
+          cwd: dir,
+          tool_name: "AskUserQuestion",
+          tool_input: askInput,
+        }),
+      ),
+      dir,
+    );
+    const askApproval = await waitFor(() =>
+      core.store.listPendingApprovals().find((a) => a.tool === "AskUserQuestion"),
+    );
+    await core.handleCommand(
+      makeCommand(
+        {
+          action: "approve",
+          args: {
+            approvalId: askApproval.approvalId,
+            expectedRevision: askApproval.revision,
+            answers: { "继续吗？": "是" },
+          },
+        },
+        askApproval.sessionId,
+      ),
+    );
+    const askRes = await askRun.exit;
+    expect(askRes.code).toBe(0);
+    expect(JSON.parse(askRes.stdout)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PermissionRequest",
+        decision: {
+          behavior: "allow",
+          updatedInput: { ...askInput, answers: { "继续吗？": "是" } },
+        },
       },
     });
   });

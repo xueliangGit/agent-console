@@ -1,11 +1,17 @@
 import {
+  OVERVIEW_PAGE_SIZE,
   applyMessageEvent,
+  approvalAnswersText,
   approvalCardHtml,
+  approvalSummaryText,
+  buildAskUserAnswers,
   buildEndedInfo,
+  buildOverviewEntries,
   createThrottler,
   endedInfoText,
   escapeHtml as esc,
   filterLocalSessions,
+  filterOverviewEntries,
   finalizeOpenMessages,
   localCliFilterOptionsHtml,
   localCliMeta,
@@ -13,7 +19,15 @@ import {
   localSessionCardHtml,
   localSessionCounts,
   messageStateLabel,
+  overviewCliOptionsHtml,
+  overviewCounts,
+  overviewEntryCardHtml,
+  overviewSummaryHtml,
+  paginateOverviewEntries,
+  parseAskUserQuestion,
   resumeBlockedReason,
+  sendBlockedReason,
+  sortOverviewEntries,
 } from "./ui-logic.js";
 
 const state = {
@@ -48,6 +62,22 @@ const state = {
   localSessionsHasMore: false,
   localSessionsCounts: null,
   localRefreshTimer: null,
+  view: "overview",
+  overviewStatusFilter: "all",
+  overviewCliFilter: "all",
+  overviewSearch: "",
+  overviewVisibleCount: OVERVIEW_PAGE_SIZE,
+  overviewDeferredRender: false,
+  overviewLocalSessions: [],
+  overviewLocalErrors: [],
+  overviewLocalStatusCounts: null,
+  overviewLocalCounts: null,
+  overviewLocalTotal: 0,
+  overviewLocalHasMore: false,
+  overviewLocalLoadedAt: null,
+  overviewLocalRequestSeq: 0,
+  overviewLocalLoading: false,
+  overviewLocalLoadingMore: false,
 };
 
 const LOCAL_SESSIONS_PAGE_SIZE = 100;
@@ -158,10 +188,12 @@ async function handleMessage(msg) {
       await hydrateHistory();
       await refreshProbes();
       await refreshLocalSessions(true);
+      await refreshOverviewLocal(true);
       if (!state.localRefreshTimer) {
         state.localRefreshTimer = setInterval(() => {
           if (state.connected && document.visibilityState !== "hidden") {
             void refreshLocalSessions(false);
+            if (state.view === "overview") void refreshOverviewLocal(false);
           }
         }, 15000);
       }
@@ -313,7 +345,7 @@ function applyEvent(e) {
       state.approvals.set(a.approvalId, a);
       if (session) {
         session.status = "waiting_approval";
-        session.step = { kind: "approval", label: a.command, tool: a.tool };
+        session.step = { kind: "approval", label: approvalSummaryText(a), tool: a.tool };
         if (!session.pendingApprovals?.includes(a.approvalId)) {
           session.pendingApprovals = [...(session.pendingApprovals || []), a.approvalId];
         }
@@ -469,6 +501,7 @@ function scheduleLocalSessionsRefresh() {
   localSessionsRefreshTimer = setTimeout(() => {
     localSessionsRefreshTimer = null;
     void refreshLocalSessions(false);
+    void refreshOverviewLocal(false);
   }, 150);
 }
 
@@ -568,6 +601,87 @@ async function loadMoreLocalSessions() {
     showNotice(`加载更多本机会话失败: ${err.message || String(err)}`, true);
   } finally {
     state.localSessionsLoadingMore = false;
+  }
+}
+
+function mergeOverviewLocalMeta(data) {
+  if (data?.statusCounts && typeof data.statusCounts === "object") {
+    state.overviewLocalStatusCounts = { ...data.statusCounts };
+  }
+  if (data?.counts && typeof data.counts === "object") {
+    state.overviewLocalCounts = { ...data.counts };
+  }
+}
+
+async function refreshOverviewLocal(forceRefresh = false) {
+  const seq = ++state.overviewLocalRequestSeq;
+  const limit = Math.max(
+    LOCAL_SESSIONS_PAGE_SIZE,
+    state.overviewLocalSessions.length || LOCAL_SESSIONS_PAGE_SIZE,
+  );
+  state.overviewLocalLoading = true;
+  try {
+    const data = await fetchLocalSessions(localSessionsParams("all", limit, 0, forceRefresh));
+    if (seq !== state.overviewLocalRequestSeq) return;
+    state.overviewLocalLoading = false;
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    state.overviewLocalSessions = sessions;
+    state.overviewLocalErrors = Array.isArray(data.errors) ? data.errors : [];
+    state.overviewLocalLoadedAt = data.generatedAt ?? Date.now();
+    state.overviewLocalTotal = Math.max(
+      0,
+      typeof data.total === "number"
+        ? data.total
+        : Number(data?.counts?.total) || sessions.length,
+    );
+    state.overviewLocalHasMore = Boolean(
+      data.hasMore ?? data.truncated ?? sessions.length < state.overviewLocalTotal,
+    );
+    mergeOverviewLocalMeta(data);
+    renderOverview();
+  } catch (err) {
+    if (seq !== state.overviewLocalRequestSeq) return;
+    state.overviewLocalLoading = false;
+    state.overviewLocalErrors = [{ cli: "local-sessions", message: err.message || String(err) }];
+    renderOverview();
+    if (forceRefresh) showNotice(`刷新总览本机会话失败: ${err.message}`, true);
+  } finally {
+    if (seq === state.overviewLocalRequestSeq) state.overviewLocalLoading = false;
+  }
+}
+
+async function loadMoreOverviewLocal() {
+  if (state.overviewLocalLoading || state.overviewLocalLoadingMore || !state.overviewLocalHasMore) {
+    return;
+  }
+  const seq = state.overviewLocalRequestSeq;
+  state.overviewLocalLoadingMore = true;
+  try {
+    const offset = state.overviewLocalSessions.length;
+    const data = await fetchLocalSessions(
+      localSessionsParams("all", LOCAL_SESSIONS_PAGE_SIZE, offset, true),
+    );
+    if (seq !== state.overviewLocalRequestSeq) return;
+    const incoming = Array.isArray(data.sessions) ? data.sessions : [];
+    const seen = new Set(state.overviewLocalSessions.map((s) => s.id));
+    const appended = incoming.filter((s) => s?.id && !seen.has(s.id));
+    state.overviewLocalSessions = [...state.overviewLocalSessions, ...appended];
+    state.overviewLocalErrors = Array.isArray(data.errors) ? data.errors : [];
+    state.overviewLocalLoadedAt = data.generatedAt ?? Date.now();
+    state.overviewLocalTotal = Math.max(
+      0,
+      typeof data.total === "number"
+        ? data.total
+        : Number(data?.counts?.total) || state.overviewLocalSessions.length,
+    );
+    state.overviewLocalHasMore = Boolean(
+      data.hasMore ?? data.truncated ?? state.overviewLocalSessions.length < state.overviewLocalTotal,
+    );
+    mergeOverviewLocalMeta(data);
+  } catch (err) {
+    showNotice(`加载更多总览会话失败: ${err.message || String(err)}`, true);
+  } finally {
+    state.overviewLocalLoadingMore = false;
   }
 }
 
@@ -678,10 +792,260 @@ function sendCommand(action, sessionId, args) {
   return promise;
 }
 
+function applyViewVisibility() {
+  const overviewEl = $("overview-view");
+  const sessionEl = $("session-view");
+  if (overviewEl) overviewEl.classList.toggle("hidden", state.view !== "overview");
+  if (sessionEl) sessionEl.classList.toggle("hidden", state.view !== "session");
+  document.querySelectorAll('[data-action="switch-view"]').forEach((btn) => {
+    const active = btn.dataset.view === state.view;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
+function overviewHostEntries() {
+  return buildOverviewEntries({
+    hostSessions: [...state.sessions.values()],
+    approvals: state.approvals,
+    localSessions: state.overviewLocalSessions,
+  });
+}
+
+function computeOverviewCounts(entries) {
+  const hostEntries = entries.filter((e) => e.kind === "host");
+  const hostCounts = overviewCounts(hostEntries);
+  const localStatus = state.overviewLocalStatusCounts;
+  if (!localStatus || typeof localStatus !== "object") return overviewCounts(entries);
+  const localCounts =
+    state.overviewLocalCounts && typeof state.overviewLocalCounts === "object"
+      ? state.overviewLocalCounts
+      : {};
+  const byCli = { ...hostCounts.byCli };
+  for (const [cli, value] of Object.entries(localCounts)) {
+    if (cli === "total" || typeof value !== "number" || !Number.isFinite(value)) continue;
+    byCli[cli] = (byCli[cli] || 0) + value;
+  }
+  const localNum = (key) => {
+    const n = Number(localStatus[key]);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  return {
+    total: hostCounts.total + localNum("total"),
+    running: hostCounts.running + localNum("running") + localNum("waiting_input"),
+    waiting_approval: hostCounts.waiting_approval + localNum("waiting_approval"),
+    idle: hostCounts.idle + localNum("idle"),
+    failed: hostCounts.failed,
+    unknown: hostCounts.unknown + localNum("unknown"),
+    stale: hostCounts.stale + localNum("stale"),
+    external: hostCounts.external + localNum("external"),
+    byCli,
+  };
+}
+
+function renderOverview() {
+  const summaryEl = $("overview-summary");
+  const listEl = $("overview-list");
+  if (!summaryEl || !listEl) return;
+  const entries = overviewHostEntries();
+  const counts = computeOverviewCounts(entries);
+  summaryEl.innerHTML = overviewSummaryHtml(counts);
+
+  const cliSelect = $("overview-cli-filter");
+  if (cliSelect) {
+    const optionsHtml = overviewCliOptionsHtml(counts, state.overviewCliFilter);
+    if (cliSelect.dataset.optionsHtml !== optionsHtml) {
+      cliSelect.innerHTML = optionsHtml;
+      cliSelect.dataset.optionsHtml = optionsHtml;
+    }
+    if (cliSelect.value !== state.overviewCliFilter) cliSelect.value = state.overviewCliFilter;
+  }
+  const statusSelect = $("overview-status-filter");
+  if (statusSelect && statusSelect.value !== state.overviewStatusFilter) {
+    statusSelect.value = state.overviewStatusFilter;
+  }
+
+  const metaEl = $("overview-scan-meta");
+  if (metaEl) {
+    const errorsText = state.overviewLocalErrors.length
+      ? ` · 部分探测降级: ${state.overviewLocalErrors.map((e) => `${e.cli}: ${e.message}`).join("; ")}`
+      : "";
+    const loadedAtText = state.overviewLocalLoadedAt
+      ? ` · 扫描于 ${new Date(state.overviewLocalLoadedAt).toLocaleTimeString()}`
+      : "";
+    metaEl.textContent = `本机会话共 ${state.overviewLocalTotal} 个，已加载 ${state.overviewLocalSessions.length} 个${loadedAtText}${errorsText}`;
+  }
+
+  const sorted = sortOverviewEntries(
+    filterOverviewEntries(entries, {
+      status: state.overviewStatusFilter,
+      cli: state.overviewCliFilter,
+      search: state.overviewSearch,
+    }),
+  );
+  const page = paginateOverviewEntries(sorted, state.overviewVisibleCount);
+  const moreEl = $("overview-load-more");
+  if (moreEl) {
+    if (page.hasMore || state.overviewLocalHasMore) {
+      moreEl.innerHTML = `<button type="button" class="ghost local-load-more" data-action="load-more-overview">加载更多（已显示 ${esc(page.items.length)} / 已加载 ${esc(sorted.length)}）</button>`;
+    } else {
+      moreEl.innerHTML = "";
+    }
+  }
+
+  const active = document.activeElement;
+  const editingList =
+    active &&
+    listEl.contains(active) &&
+    ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName);
+  if (editingList) {
+    state.overviewDeferredRender = true;
+    return;
+  }
+  state.overviewDeferredRender = false;
+
+  if (state.overviewLocalLoading && !state.overviewLocalSessions.length && state.sessions.size === 0) {
+    listEl.innerHTML = `<div class="muted">正在加载总览会话…</div>`;
+    return;
+  }
+  if (!page.items.length) {
+    listEl.innerHTML = `<div class="empty">没有符合条件的会话</div>`;
+    return;
+  }
+  const now = Date.now();
+  listEl.innerHTML = page.items.map((entry) => overviewEntryCardHtml(entry, now)).join("");
+}
+
+async function loadMoreOverview() {
+  state.overviewVisibleCount += OVERVIEW_PAGE_SIZE;
+  const entries = overviewHostEntries();
+  const sorted = sortOverviewEntries(
+    filterOverviewEntries(entries, {
+      status: state.overviewStatusFilter,
+      cli: state.overviewCliFilter,
+      search: state.overviewSearch,
+    }),
+  );
+  if (sorted.length < state.overviewVisibleCount && state.overviewLocalHasMore) {
+    await loadMoreOverviewLocal();
+  }
+  renderOverview();
+}
+
+function findApprovalById(approvalId) {
+  if (!approvalId) return null;
+  if (state.approvals.has(approvalId)) return state.approvals.get(approvalId);
+  for (const list of [state.localSessions, state.overviewLocalSessions]) {
+    for (const session of list) {
+      for (const approval of session.pendingApprovals || []) {
+        if (approval?.approvalId === approvalId) return approval;
+      }
+      if (session.lastApproval?.approvalId === approvalId) return session.lastApproval;
+    }
+  }
+  return null;
+}
+
+function collectAskAnswersFromCard(card, approval) {
+  const parsed = parseAskUserQuestion(approval);
+  if (!parsed.isAsk || !parsed.valid) return { ok: false, answers: {}, missing: [] };
+  const stateByIndex = parsed.questions.map((_, index) => {
+    const selected = [
+      ...card.querySelectorAll(`.ask-option-input[data-question-index="${index}"]`),
+    ]
+      .filter((input) => input.checked)
+      .map((input) => input.value);
+    const otherInput = card.querySelector(
+      `.ask-other-input[data-question-index="${index}"]`,
+    );
+    return { selected, other: otherInput?.value ?? "" };
+  });
+  return buildAskUserAnswers(parsed.questions, stateByIndex);
+}
+
+async function importLocalSession(local, button, switchView = false) {
+  if (!local) return null;
+  if (!local.resumable || local.importBlockedReason) {
+    showNotice(local.importBlockedReason || "该会话无法导入/续聊", true);
+    return null;
+  }
+  const projectPath = local.projectPath || local.cwd;
+  if (!projectPath) {
+    showNotice("缺少项目路径，无法导入/续聊", true);
+    return null;
+  }
+  if (button) button.disabled = true;
+  try {
+    const ack = await sendCommand("new_session", null, {
+      agent: local.cli,
+      projectPath,
+      title: local.title,
+      resumeNativeKey: `${local.cli}:${local.sessionId}`,
+    });
+    const sid = ack.result?.sessionId;
+    if (sid) {
+      state.selected = sid;
+      showNotice(`已在控制台导入会话: ${sid}`);
+      if (switchView) state.view = "session";
+    }
+    await refreshBootstrap();
+    await refreshLocalSessions(true);
+    await refreshOverviewLocal(true);
+    if (switchView) render();
+    return sid || null;
+  } finally {
+    if (button && document.body.contains(button)) button.disabled = false;
+  }
+}
+
+async function openOverviewEntry(target) {
+  const kind = target.dataset.overviewKind;
+  if (kind === "host") {
+    const sessionId = target.dataset.sessionId;
+    if (!sessionId) return;
+    if (!state.sessions.has(sessionId)) await refreshBootstrap();
+    if (!state.sessions.has(sessionId)) {
+      showNotice("会话不存在或已移除", true);
+      return;
+    }
+    state.selected = sessionId;
+    state.view = "session";
+    render();
+    return;
+  }
+  if (kind === "external") {
+    const sessionId = target.dataset.hostSessionId || target.dataset.sessionId;
+    if (!sessionId) {
+      showNotice("外部终端会话详情暂不可用", true);
+      return;
+    }
+    if (!state.sessions.has(sessionId)) await refreshBootstrap();
+    if (!state.sessions.has(sessionId)) {
+      showNotice("外部终端会话详情暂不可用，请刷新后重试", true);
+      return;
+    }
+    state.selected = sessionId;
+    state.view = "session";
+    render();
+    return;
+  }
+  if (kind === "local") {
+    const local = state.overviewLocalSessions.find((s) => s.id === target.dataset.localId);
+    if (!local) {
+      showNotice("本机会话数据已更新，请刷新后重试", true);
+      return;
+    }
+    await importLocalSession(local, target.closest("button") || null, true);
+    return;
+  }
+}
+
 function render() {
+  applyViewVisibility();
   renderSessionList();
   renderAdapters();
   renderLocalSessions();
+  renderOverview();
   renderDetail();
 }
 
@@ -755,6 +1119,7 @@ function renderDetail() {
   const endedText = endedInfoText(endedInfo);
   const missingNativeKey = s.status === "failed" && !String(s.nativeKey ?? "").trim();
   const resumeReason = resumeBlockedReason(s);
+  const sendReason = sendBlockedReason(s);
   const endedSummary = endedInfo?.summary || "";
 
   const approvalsHtml = pendingApprovals.map((a) => approvalCardHtml(a)).join("");
@@ -762,9 +1127,15 @@ function renderDetail() {
   const historyApprovals = approvals
     .filter((a) => a.status !== "pending")
     .slice(-5)
-    .map(
-      (a) => `<div class="muted">${esc(a.approvalId)} · ${esc(a.tool)} · ${esc(a.status)}${a.decidedOn ? ` (${esc(a.decidedOn)})` : ""}${a.reason ? ` · 原因: ${esc(a.reason)}` : ""} · rev ${a.revision} · ${esc(a.command.slice(0, 80))}</div>`,
-    )
+    .map((a) => {
+      const summary = approvalSummaryText(a);
+      const answersText = approvalAnswersText(a);
+      return `<div class="approval-history-item muted">
+        <div>${esc(a.approvalId)} · ${esc(a.tool)} · ${esc(a.status)}${a.decidedOn ? ` (${esc(a.decidedOn)})` : ""}${a.reason ? ` · 原因: ${esc(a.reason)}` : ""} · rev ${esc(a.revision)}</div>
+        <div class="approval-history-summary">${esc(summary)}</div>
+        ${answersText ? `<div class="approval-history-answers">回答：${esc(answersText)}</div>` : ""}
+      </div>`;
+    })
     .join("");
 
   const messagesHtml = messages.length
@@ -875,19 +1246,18 @@ function renderDetail() {
       <h3>发送消息</h3>
       <div class="send-box">
         <textarea id="msg-input" placeholder="${
-          ended
-            ? resumeReason
-              ? esc(resumeReason)
-              : "会话已结束，可 resume 后继续"
+          sendReason
+            ? esc(sendReason)
             : "输入消息，Ctrl/Cmd+Enter 发送"
-        }" ${ended ? "disabled" : ""}>${esc(draft)}</textarea>
+        }" ${sendReason ? "disabled" : ""}>${esc(draft)}</textarea>
         <div class="row">
-          <button class="primary" data-action="send-message" ${ended ? "disabled" : ""}>发送 send_message</button>
+          <button class="primary" data-action="send-message" ${sendReason ? "disabled" : ""}>发送 send_message</button>
         </div>
+        ${sendReason ? `<div class="send-disabled-note">${esc(sendReason)}</div>` : ""}
       </div>
     </div>
   `;
-  if (inputWasFocused && !ended) {
+  if (inputWasFocused && !sendReason) {
     const input = $("msg-input");
     if (input) {
       input.focus();
@@ -915,6 +1285,23 @@ document.addEventListener("click", async (ev) => {
         await refreshProbes();
         renderAdapters();
         break;
+      case "switch-view":
+        state.view = target.dataset.view === "session" ? "session" : "overview";
+        render();
+        if (state.view === "overview" && !state.overviewLocalLoadedAt) {
+          await refreshOverviewLocal(false);
+        }
+        break;
+      case "refresh-overview":
+        await Promise.all([refreshBootstrap(), refreshOverviewLocal(true), refreshLocalSessions(false)]);
+        showNotice("总览已刷新");
+        break;
+      case "load-more-overview":
+        await loadMoreOverview();
+        break;
+      case "open-overview":
+        await openOverviewEntry(target);
+        break;
       case "refresh-local":
         await refreshLocalSessions(true);
         showNotice("本机会话已刷新");
@@ -928,30 +1315,7 @@ document.addEventListener("click", async (ev) => {
         break;
       case "import-local": {
         const local = state.localSessions.find((s) => s.id === target.dataset.localId);
-        if (!local) return;
-        if (!local.resumable || local.importBlockedReason) {
-          showNotice(local.importBlockedReason || "该会话无法导入/续聊", true);
-          return;
-        }
-        const projectPath = local.projectPath || local.cwd;
-        if (!projectPath) {
-          showNotice("缺少项目路径，无法导入/续聊", true);
-          return;
-        }
-        target.disabled = true;
-        const ack = await sendCommand("new_session", null, {
-          agent: local.cli,
-          projectPath,
-          title: local.title,
-          resumeNativeKey: `${local.cli}:${local.sessionId}`,
-        });
-        const sid = ack.result?.sessionId;
-        if (sid) {
-          state.selected = sid;
-          showNotice(`已在控制台导入会话: ${sid}`);
-        }
-        await refreshBootstrap();
-        await refreshLocalSessions(true);
+        await importLocalSession(local, target, false);
         break;
       }
       case "select-session":
@@ -959,6 +1323,12 @@ document.addEventListener("click", async (ev) => {
         render();
         break;
       case "send-message": {
+        const selectedSession = state.selected ? state.sessions.get(state.selected) : null;
+        const blockedReason = sendBlockedReason(selectedSession);
+        if (blockedReason) {
+          showNotice(blockedReason, true);
+          return;
+        }
         const input = $("msg-input");
         const text = input?.value.trim();
         if (!text || !state.selected) return;
@@ -1015,7 +1385,44 @@ document.addEventListener("click", async (ev) => {
         }
         await sendCommand(action, sessionId, args);
         showNotice(`已发送 ${action}`);
-        setTimeout(() => void refreshLocalSessions(false), 100);
+        setTimeout(() => {
+          void refreshLocalSessions(false);
+          void refreshOverviewLocal(false);
+        }, 100);
+        break;
+      }
+      case "submit-answers": {
+        const sessionId = target.dataset.sessionId || state.selected;
+        if (!sessionId) return;
+        const card = target.closest(".approval-card");
+        if (!card) return;
+        const approvalId = target.dataset.approvalId;
+        const approval = findApprovalById(approvalId);
+        if (!approval) {
+          showNotice("审批数据已更新，请刷新后重试", true);
+          return;
+        }
+        const collected = collectAskAnswersFromCard(card, approval);
+        if (!collected.ok) {
+          showNotice(
+            collected.missing.length
+              ? "请回答全部问题后再提交"
+              : "问题内容无法解析，仅可拒绝该请求",
+            true,
+          );
+          return;
+        }
+        const expectedRevision = Number(target.dataset.revision);
+        await sendCommand("approve", sessionId, {
+          approvalId,
+          expectedRevision,
+          answers: collected.answers,
+        });
+        showNotice("已提交回答");
+        setTimeout(() => {
+          void refreshLocalSessions(false);
+          void refreshOverviewLocal(false);
+        }, 100);
         break;
       }
       case "revoke_allow": {
@@ -1035,11 +1442,39 @@ document.addEventListener("input", (ev) => {
   if (ev.target?.id === "msg-input" && state.selected) {
     state.drafts.set(state.selected, ev.target.value);
   }
+  if (ev.target?.id === "overview-search") {
+    state.overviewSearch = ev.target.value || "";
+    state.overviewVisibleCount = OVERVIEW_PAGE_SIZE;
+    renderOverview();
+  }
 });
 
 document.addEventListener("change", (ev) => {
   if (ev.target?.id === "local-cli-filter") {
     selectLocalCliFilter(ev.target.value || "all");
+  }
+  if (ev.target?.id === "overview-status-filter") {
+    state.overviewStatusFilter = ev.target.value || "all";
+    state.overviewVisibleCount = OVERVIEW_PAGE_SIZE;
+    renderOverview();
+  }
+  if (ev.target?.id === "overview-cli-filter") {
+    state.overviewCliFilter = ev.target.value || "all";
+    state.overviewVisibleCount = OVERVIEW_PAGE_SIZE;
+    renderOverview();
+  }
+});
+
+document.addEventListener("focusout", (ev) => {
+  if (!state.overviewDeferredRender) return;
+  const listEl = $("overview-list");
+  if (!listEl) return;
+  const next = ev.relatedTarget;
+  if (next && listEl.contains(next)) return;
+  if (ev.target && listEl.contains(ev.target)) {
+    setTimeout(() => {
+      if (state.overviewDeferredRender) renderOverview();
+    }, 0);
   }
 });
 

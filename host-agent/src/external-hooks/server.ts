@@ -4,6 +4,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import path from "node:path";
 import { CapabilitiesSchema, type Approval, type Session } from "@agent-console/protocol";
 import { buildHookOutput } from "../adapters/hook-format.js";
+import {
+  isAskUserQuestionTool,
+  summarizeApprovalInput,
+} from "../ask-user-question.js";
 import type { HostCore } from "../core.js";
 import type {
   LocalExternalSessionOverlay,
@@ -58,24 +62,7 @@ export function redactSensitiveText(text: string): string {
 }
 
 export function summarizeToolInput(tool: string, input: Record<string, unknown>): string {
-  if (typeof input.command === "string" && input.command.trim()) return input.command;
-  if (typeof input.file_path === "string" && input.file_path.trim()) {
-    const description =
-      typeof input.description === "string" && input.description.trim()
-        ? ` — ${input.description.trim()}`
-        : "";
-    return `${input.file_path}${description}`;
-  }
-  if (typeof input.path === "string" && input.path.trim()) return input.path;
-  if (typeof input.url === "string" && input.url.trim()) return input.url;
-  if (typeof input.pattern === "string" && input.pattern.trim()) {
-    return `${tool}: ${input.pattern}`;
-  }
-  try {
-    return JSON.stringify(input);
-  } catch {
-    return tool;
-  }
+  return summarizeApprovalInput(tool, input);
 }
 
 function approvalInfo(approval: Approval): LocalSessionApprovalInfo {
@@ -91,6 +78,8 @@ function approvalInfo(approval: Approval): LocalSessionApprovalInfo {
     createdAt: approval.createdAt,
     ...(approval.reason !== undefined ? { reason: approval.reason } : {}),
     ...(approval.decidedOn !== undefined ? { decidedOn: approval.decidedOn } : {}),
+    ...(approval.questions !== undefined ? { questions: approval.questions } : {}),
+    ...(approval.answers !== undefined ? { answers: approval.answers } : {}),
   };
 }
 
@@ -360,7 +349,8 @@ export class ExternalHookServer {
         ? (payload.tool_input as Record<string, unknown>)
         : {};
     const rawSummary = summarizeToolInput(tool, input);
-    const risk = this.core.approvals.assessRisk(tool, rawSummary);
+    const isAsk = isAskUserQuestionTool(tool);
+    const risk = isAsk ? "low" : this.core.approvals.assessRisk(tool, rawSummary);
     const command = truncate(redactSensitiveText(rawSummary), 500);
 
     let approvalId: string | undefined;
@@ -386,7 +376,7 @@ export class ExternalHookServer {
     try {
       const outcome = await this.core.approvals.requestApprovalDetailed(
         session.sessionId,
-        { tool, command, risk },
+        { tool, command, risk, input },
         {
           onCreated: (approval) => {
             approvalId = approval.approvalId;
@@ -404,7 +394,11 @@ export class ExternalHookServer {
         sendJson(200, buildHookOutput("PermissionRequest", "reject", reason));
         return;
       }
-      sendJson(200, buildHookOutput("PermissionRequest", "approve"));
+      const updatedInput =
+        isAsk && outcome.approval.answers
+          ? { ...input, answers: outcome.approval.answers }
+          : undefined;
+      sendJson(200, buildHookOutput("PermissionRequest", outcome.decision, undefined, updatedInput));
     } catch (err) {
       this.log?.(
         `[external-hooks] approval failed: ${err instanceof Error ? err.message : String(err)}`,

@@ -2274,6 +2274,16 @@ export class Core {
         { approval },
       );
     }
+    if (
+      action === "always_allow" &&
+      String(approval.tool ?? "").toLowerCase() === "askuserquestion"
+    ) {
+      throw new CoreActionError(
+        "invalid_command",
+        "AskUserQuestion 不支持 always_allow 自动放行",
+        { approval },
+      );
+    }
     const session = this.state.sessions[approval.sessionId];
     const hostId =
       session?.hostId ??
@@ -2304,8 +2314,15 @@ export class Core {
     });
   }
 
-  async approve(approvalId: string): Promise<CommandAck> {
-    return this.decideApproval("approve", approvalId);
+  async approve(
+    approvalId: string,
+    options?: { answers?: Record<string, string> },
+  ): Promise<CommandAck> {
+    return this.decideApproval(
+      "approve",
+      approvalId,
+      options?.answers ? { answers: options.answers } : undefined,
+    );
   }
 
   async reject(approvalId: string, reason?: string): Promise<CommandAck> {

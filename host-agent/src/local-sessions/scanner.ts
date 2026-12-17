@@ -17,6 +17,7 @@ import {
   type LocalSessionScanOptions,
   type LocalSessionScanResult,
   type LocalSessionStatus,
+  type LocalSessionStatusCounts,
 } from "./types.js";
 import { isProcessAlive, listProcesses } from "./util.js";
 
@@ -85,11 +86,34 @@ function buildFullResult(
     counts[session.cli] = (counts[session.cli] ?? 0) + 1;
   }
   counts.total = sessions.length;
+  const statusCounts: LocalSessionStatusCounts = {
+    total: sessions.length,
+    running: 0,
+    waiting_approval: 0,
+    waiting_input: 0,
+    idle: 0,
+    unknown: 0,
+    stale: 0,
+    external: 0,
+  };
+  for (const session of sessions) {
+    if (session.origin === "external-terminal") statusCounts.external += 1;
+    if (session.stale) {
+      statusCounts.stale += 1;
+      continue;
+    }
+    if (session.status === "running") statusCounts.running += 1;
+    else if (session.status === "waiting_approval") statusCounts.waiting_approval += 1;
+    else if (session.status === "waiting_input") statusCounts.waiting_input += 1;
+    else if (session.status === "idle") statusCounts.idle += 1;
+    else statusCounts.unknown += 1;
+  }
   return {
     generatedAt,
     sessions,
     errors,
     counts,
+    statusCounts,
     partial: errors.length > 0,
     total: sessions.length,
     returned: sessions.length,
@@ -119,6 +143,7 @@ function paginateResult(
     sessions: page,
     errors: full.errors,
     counts: { ...full.counts },
+    ...(full.statusCounts ? { statusCounts: { ...full.statusCounts } } : {}),
     partial: full.partial,
     total,
     returned,

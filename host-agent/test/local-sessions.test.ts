@@ -1114,6 +1114,37 @@ describe("local session scanners (all 8 CLIs)", () => {
     expect(last.truncated).toBe(false);
   });
 
+  it("computes statusCounts for the full result and preserves them across pages", async () => {
+    const { home, now } = makeHome();
+    setupClaude(home, now);
+    setupCbc(home, now);
+    const pidAlive = (pid: number) => pid === 11111 || pid === 55555 || pid === 66666 || pid === 33333;
+    const full = await scanLocalSessions({ homeDir: home, now, clis: ["claude", "cbc"], pidAlive });
+    const status = full.statusCounts!;
+    expect(status.total).toBe(full.sessions.length);
+    expect(status.total).toBeGreaterThan(1);
+    expect(status.waiting_approval).toBeGreaterThan(0);
+    expect(status.stale).toBeGreaterThan(0);
+    expect(
+      status.running +
+        status.waiting_approval +
+        status.waiting_input +
+        status.idle +
+        status.unknown +
+        status.stale,
+    ).toBe(status.total);
+
+    const paged = await scanLocalSessions({
+      homeDir: home,
+      now,
+      clis: ["claude", "cbc"],
+      limit: 2,
+      pidAlive,
+    });
+    expect(paged.sessions).toHaveLength(2);
+    expect(paged.statusCounts).toEqual(status);
+  });
+
   it("keeps more than 200 agy CLI sessions by default", async () => {
     const { home, now } = makeHome();
     const root = path.join(home, ".gemini", "antigravity");

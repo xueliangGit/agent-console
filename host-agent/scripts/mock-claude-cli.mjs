@@ -119,8 +119,8 @@ function runStreamJson() {
   });
 
   function askHook(toolName, toolInput) {
-    if (!hookCommand) return "allow";
-    if (!process.env.HOST_AGENT_HOOK_URL) return "allow";
+    if (!hookCommand) return { decision: "allow" };
+    if (!process.env.HOST_AGENT_HOOK_URL) return { decision: "allow" };
     const payload = JSON.stringify({
       hook_event_name: "PreToolUse",
       session_id: sessionId,
@@ -134,13 +134,20 @@ function runStreamJson() {
       encoding: "utf8",
       timeout: 10 * 60 * 1000,
     });
-    if (res.error || res.status !== 0) return "deny";
+    if (res.error || res.status !== 0) return { decision: "deny" };
     try {
       const parsed = JSON.parse(res.stdout || "{}");
       const decision = parsed?.hookSpecificOutput?.permissionDecision;
-      return decision === "allow" || decision === "deny" ? decision : "deny";
+      return {
+        decision: decision === "allow" || decision === "deny" ? decision : "deny",
+        updatedInput:
+          parsed?.hookSpecificOutput?.updatedInput &&
+          typeof parsed.hookSpecificOutput.updatedInput === "object"
+            ? parsed.hookSpecificOutput.updatedInput
+            : undefined,
+      };
     } catch {
-      return "deny";
+      return { decision: "deny" };
     }
   }
 
@@ -206,16 +213,33 @@ function runStreamJson() {
     const noTool = /\bno[- ]?tool\b/i.test(text);
     const wantDanger = /\bdanger\b/i.test(text);
     const wantWrite = /\bwrite\b/i.test(text);
+    const wantAsk = /\bask\b/i.test(text);
     const toolId = `toolu_${sessionId}_${turnId}`;
     let finalText = `已完成：${text}`;
 
     if (!noTool) {
-      const toolName = wantWrite ? "Write" : "Bash";
-      const toolInput = wantWrite
+      const toolName = wantAsk ? "AskUserQuestion" : wantWrite ? "Write" : "Bash";
+      const toolInput = wantAsk
+        ? {
+            questions: [
+              {
+                question: "选择部署环境？",
+                header: "部署",
+                multiSelect: false,
+                options: [
+                  { label: "测试环境", description: "staging" },
+                  { label: "生产环境", description: "production" },
+                ],
+              },
+            ],
+          }
+        : wantWrite
         ? { file_path: "demo.txt", content: `updated by ${sessionId}` }
         : { command: wantDanger ? "rm -rf /tmp/demo" : "ls -la" };
 
-      const decision = askHook(toolName, toolInput);
+      const hookResult = askHook(toolName, toolInput);
+      const decision = hookResult.decision;
+      const effectiveInput = hookResult.updatedInput ?? toolInput;
       if (decision !== "allow") {
         finalText = `权限被拒绝，未执行 ${toolName}。`;
       } else {
@@ -227,7 +251,7 @@ function runStreamJson() {
             role: "assistant",
             content: [
               { type: "text", text: `准备执行 ${toolName}` },
-              { type: "tool_use", id: toolId, name: toolName, input: toolInput },
+              { type: "tool_use", id: toolId, name: toolName, input: effectiveInput },
             ],
           },
         });
@@ -242,12 +266,18 @@ function runStreamJson() {
                 type: "tool_result",
                 tool_use_id: toolId,
                 is_error: false,
-                content: `${toolName} ok`,
+                content: wantAsk
+                  ? `AskUserQuestion ok ${JSON.stringify(effectiveInput.answers ?? {})}`
+                  : `${toolName} ok`,
               },
             ],
           },
         });
-        finalText = wantWrite ? `已完成：${text}（已写入 demo.txt）` : `已完成：${text}（工具 ${toolName} 已执行）`;
+        finalText = wantAsk
+          ? `已完成：${text}（回答 ${JSON.stringify(effectiveInput.answers ?? {})}）`
+          : wantWrite
+            ? `已完成：${text}（已写入 demo.txt）`
+            : `已完成：${text}（工具 ${toolName} 已执行）`;
       }
     }
 

@@ -273,9 +273,142 @@ export function formatCountdown(expiresAt, now = Date.now()) {
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
+export function normalizeAskQuestions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== "object") continue;
+    const question = typeof item.question === "string" ? item.question.trim() : "";
+    if (!question) continue;
+    const options = [];
+    if (Array.isArray(item.options)) {
+      for (const rawOption of item.options.slice(0, 50)) {
+        if (!rawOption || typeof rawOption !== "object") continue;
+        const label = typeof rawOption.label === "string" ? rawOption.label.trim() : "";
+        if (!label) continue;
+        options.push({
+          label,
+          description: typeof rawOption.description === "string" ? rawOption.description.trim() : "",
+        });
+      }
+    }
+    out.push({
+      question,
+      header: typeof item.header === "string" ? item.header.trim() : "",
+      options,
+      multiSelect: item.multiSelect === true,
+    });
+  }
+  return out;
+}
+
+export function parseAskUserQuestion(approval) {
+  const isAsk = String(approval?.tool ?? "").toLowerCase() === "askuserquestion";
+  if (!isAsk) return { isAsk: false, valid: false, questions: [] };
+  let raw = approval?.questions;
+  if (!Array.isArray(raw)) {
+    const command = typeof approval?.command === "string" ? approval.command.trim() : "";
+    if (command.startsWith("{") || command.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(command);
+        raw = Array.isArray(parsed?.questions)
+          ? parsed.questions
+          : Array.isArray(parsed)
+            ? parsed
+            : undefined;
+      } catch {
+        raw = undefined;
+      }
+    }
+  }
+  const questions = normalizeAskQuestions(raw);
+  return { isAsk: true, valid: questions.length > 0, questions };
+}
+
+export function resolveAskAnswer(question, selectedLabels, otherText) {
+  const multi = question?.multiSelect === true;
+  const validLabels = new Set((question?.options ?? []).map((o) => o.label));
+  const selected = [];
+  for (const label of Array.isArray(selectedLabels) ? selectedLabels : []) {
+    const value = String(label ?? "").trim();
+    if (!value) continue;
+    if (validLabels.size > 0 && !validLabels.has(value)) continue;
+    if (!selected.includes(value)) selected.push(value);
+  }
+  const other = String(otherText ?? "").trim();
+  if (other) {
+    if (multi && selected.length > 0) {
+      return [...selected, other].filter((v, i, arr) => arr.indexOf(v) === i).join(", ");
+    }
+    return other;
+  }
+  return selected.join(", ");
+}
+
+export function buildAskUserAnswers(questions, stateByIndex) {
+  const answers = {};
+  const missing = [];
+  const list = Array.isArray(questions) ? questions : [];
+  const readState = (index) => {
+    if (Array.isArray(stateByIndex)) return stateByIndex[index] ?? {};
+    if (!stateByIndex || typeof stateByIndex !== "object") return {};
+    return stateByIndex[index] ?? stateByIndex[String(index)] ?? {};
+  };
+  list.forEach((question, index) => {
+    const state = readState(index) ?? {};
+    const selected = state.selected ?? state.selectedLabels ?? [];
+    const other = state.other ?? state.otherText ?? "";
+    const answer = resolveAskAnswer(question, selected, other);
+    if (!answer) {
+      missing.push(index);
+      return;
+    }
+    answers[question.question] = answer;
+  });
+  return { ok: missing.length === 0 && list.length > 0, answers, missing };
+}
+
+function mobileAskQuestionsHtml(approvalId, questions) {
+  const esc = escapeHtml;
+  return `<div class="ask-questions">
+    ${questions
+      .map((q, index) => {
+        const inputType = q.multiSelect ? "checkbox" : "radio";
+        const optionsHtml = q.options.length
+          ? `<div class="ask-options">${q.options
+              .map(
+                (option) => `<label class="ask-option">
+                  <input type="${inputType}" class="ask-option-input" name="ask-${esc(approvalId)}-${index}" value="${esc(option.label)}" data-question-index="${index}" />
+                  <span class="ask-option-text">
+                    <span class="ask-option-label">${esc(option.label)}</span>
+                    ${option.description ? `<span class="ask-option-desc muted">${esc(option.description)}</span>` : ""}
+                  </span>
+                </label>`,
+              )
+              .join("")}</div>`
+          : `<div class="muted ask-no-options">未提供可选项，请在下方填写回答。</div>`;
+        return `<div class="ask-question-item" data-question-index="${index}">
+          ${q.header ? `<div class="ask-header">${esc(q.header)}</div>` : ""}
+          <div class="ask-question">${esc(q.question)}${q.multiSelect ? ' <span class="badge">多选</span>' : ""}</div>
+          ${optionsHtml}
+          <label class="ask-other-label">其他回答
+            <input type="text" class="ask-other-input" data-question-index="${index}" placeholder="输入自定义回答" />
+          </label>
+        </div>`;
+      })
+      .join("")}
+  </div>`;
+}
+
 export function approvalButtons(approval, now = Date.now()) {
   if (!approval) return [];
   const disabled = approval.status !== "pending" || isApprovalExpired(approval, now);
+  if (String(approval.tool ?? "").toLowerCase() === "askuserquestion") {
+    return [
+      { action: "submit-answers", label: "提交回答", kind: "primary", requiresLongPress: false, disabled },
+      { action: "reject", label: "拒绝", kind: "danger-outline", requiresLongPress: false, disabled },
+    ];
+  }
   if (approval.risk === "high") {
     return [
       {
@@ -308,6 +441,30 @@ export function approvalCardHtml(approval, now = Date.now()) {
   const high = approval.risk === "high";
   const expired = isApprovalExpired(approval, now);
   const actionable = approval.status === "pending" && !expired;
+  const ask = parseAskUserQuestion(approval);
+  const stateText = !actionable
+    ? `<div class="approval-state muted">${esc(expired && approval.status === "pending" ? "已过期" : approvalStatusLabel(approval.status))}</div>`
+    : "";
+  if (ask.isAsk) {
+    const rejectHtml = `<button type="button" class="btn danger-outline" data-action="reject" data-approval-id="${esc(approval.approvalId)}" data-revision="${esc(approval.revision)}"${actionable ? "" : " disabled"}>拒绝</button>`;
+    const actions = ask.valid
+      ? `<button type="button" class="btn primary" data-action="submit-answers" data-approval-id="${esc(approval.approvalId)}" data-revision="${esc(approval.revision)}"${actionable ? "" : " disabled"}>提交回答</button>${rejectHtml}`
+      : rejectHtml;
+    const body = ask.valid
+      ? mobileAskQuestionsHtml(approval.approvalId, ask.questions)
+      : `<div class="ask-degraded">问题内容无法解析，无法生成答案；可拒绝该请求让会话继续处理。</div>`;
+    return `<article class="approval-card ask-user-question risk-${esc(risk)}${expired ? " expired" : ""}" data-approval-id="${esc(approval.approvalId)}" data-revision="${esc(approval.revision)}" data-risk="${esc(approval.risk ?? "")}">
+      <div class="approval-head">
+        <span class="risk-badge ${esc(risk)}">${esc(approvalRiskLabel(approval.risk))}</span>
+        <span class="approval-tool">${esc(approval.tool ?? "工具")}</span>
+        <span class="muted approval-rev">rev ${esc(approval.revision ?? 1)}</span>
+      </div>
+      ${body}
+      <div class="approval-meta muted">剩余 <span data-expires-at="${esc(approval.expiresAt)}">${esc(formatCountdown(approval.expiresAt, now))}</span></div>
+      ${actionable ? `<div class="approval-actions">${actions}</div>` : ""}
+      ${stateText}
+    </article>`;
+  }
   const buttons = actionable ? approvalButtons(approval, now) : [];
   const actionsHtml = buttons
     .map((button) => {
@@ -317,9 +474,6 @@ export function approvalCardHtml(approval, now = Date.now()) {
       return `<button type="button" class="btn ${esc(button.kind)}" data-action="${esc(button.action)}" data-approval-id="${esc(approval.approvalId)}" data-revision="${esc(approval.revision)}"${button.disabled ? " disabled" : ""}>${esc(button.label)}</button>`;
     })
     .join("");
-  const stateText = !actionable
-    ? `<div class="approval-state muted">${esc(expired && approval.status === "pending" ? "已过期" : approvalStatusLabel(approval.status))}</div>`
-    : "";
   const highNote = high && actionable
     ? `<div class="approval-note danger">高危命令不可自动放行，需全屏查看并长按确认。</div>`
     : "";

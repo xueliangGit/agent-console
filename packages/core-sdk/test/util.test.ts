@@ -153,6 +153,9 @@ describe("derived helpers", () => {
     expect(canAlwaysAllowApproval(makeApproval({ risk: "low" }), 1)).toBe(true);
     expect(canAlwaysAllowApproval(makeApproval({ risk: "medium" }), 1)).toBe(true);
     expect(canAlwaysAllowApproval(makeApproval({ risk: "high" }), 1)).toBe(false);
+    expect(
+      canAlwaysAllowApproval(makeApproval({ tool: "AskUserQuestion", risk: "low" }), 1),
+    ).toBe(false);
   });
 
   it("stop and resume permissions use status and capabilities", () => {
@@ -187,6 +190,21 @@ describe("derived helpers", () => {
     expect(canSendToSession(makeSession({ status: "failed" }), "online")).toBe(false);
     expect(canSendToSession(makeSession({ blockedReason: "auth_required" }), "online")).toBe(false);
     expect(canSendToSession(makeSession({ blockedReason: "quota_exhausted" }), "online")).toBe(true);
+    expect(
+      canSendToSession(
+        makeSession({
+          status: "running",
+          extra: { source: "external-terminal", externalSessionId: "ext-1" },
+        }),
+        "online",
+      ),
+    ).toBe(false);
+    expect(
+      canSendToSession(
+        makeSession({ status: "idle", extra: { readOnly: true, source: "local-discovery" } }),
+        "online",
+      ),
+    ).toBe(false);
   });
 
   it("revoke allow rule and host online helpers", () => {

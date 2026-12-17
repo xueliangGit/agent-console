@@ -14,6 +14,7 @@ export function canDecideApproval(approval: Approval | null | undefined, now = D
 export function canAlwaysAllowApproval(approval: Approval | null | undefined, now = Date.now()): boolean {
   if (!approval) return false;
   if (approval.risk === "high") return false;
+  if (String(approval.tool ?? "").toLowerCase() === "askuserquestion") return false;
   return canDecideApproval(approval, now);
 }
 
@@ -37,6 +38,14 @@ export function canSendToSession(
   if (connection && connection !== "online") return false;
   if (session.archivedAt) return false;
   if (session.status === "done" || session.status === "failed") return false;
+  const extra = session.extra && typeof session.extra === "object" ? session.extra : {};
+  if (
+    extra.source === "external-terminal" ||
+    extra.readOnly === true ||
+    extra.source === "local-discovery"
+  ) {
+    return false;
+  }
   if (
     session.blockedReason &&
     ["auth_required", "login_expired", "subscription_expired"].includes(session.blockedReason)

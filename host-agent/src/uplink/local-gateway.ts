@@ -23,6 +23,7 @@ import type {
   LocalSession,
   LocalSessionScanOptions,
   LocalSessionScanResult,
+  LocalSessionStatusCounts,
 } from "../local-sessions/types.js";
 import { LOCAL_CLI_DISPLAY_NAMES } from "../local-sessions/types.js";
 
@@ -105,6 +106,36 @@ function buildExternalSyntheticSession(overlay: LocalExternalSessionOverlay): Lo
   };
 }
 
+function statusBucket(
+  status: LocalSession["status"],
+): Exclude<keyof LocalSessionStatusCounts, "total" | "stale" | "external"> {
+  if (
+    status === "running" ||
+    status === "waiting_approval" ||
+    status === "waiting_input" ||
+    status === "idle"
+  ) {
+    return status;
+  }
+  return "unknown";
+}
+
+function adjustStatusCounts(
+  counts: LocalSessionStatusCounts,
+  session: LocalSession,
+  delta: 1 | -1,
+): void {
+  if (session.origin === "external-terminal") {
+    counts.external = Math.max(0, counts.external + delta);
+  }
+  if (session.stale) {
+    counts.stale = Math.max(0, counts.stale + delta);
+  } else {
+    const bucket = statusBucket(session.status);
+    counts[bucket] = Math.max(0, counts[bucket] + delta);
+  }
+}
+
 function mergeExternalOverlays(
   result: LocalSessionScanResult,
   overlays: LocalExternalSessionOverlay[],
@@ -123,12 +154,18 @@ function mergeExternalOverlays(
   for (const overlay of relevant) {
     byKey.set(`${overlay.cli}\u0000${overlay.externalSessionId}`, overlay);
   }
+  const statusCounts = result.statusCounts ? { ...result.statusCounts } : undefined;
   const matched = new Set<LocalExternalSessionOverlay>();
   const sessions = result.sessions.map((session) => {
     const overlay = byKey.get(`${session.cli}\u0000${session.sessionId}`);
     if (!overlay) return session;
     matched.add(overlay);
-    return applyExternalOverlay(session, overlay);
+    const overlaid = applyExternalOverlay(session, overlay);
+    if (statusCounts) {
+      adjustStatusCounts(statusCounts, session, -1);
+      adjustStatusCounts(statusCounts, overlaid, 1);
+    }
+    return overlaid;
   });
 
   const offset = result.offset ?? 0;
@@ -136,12 +173,21 @@ function mergeExternalOverlays(
   if (offset === 0) {
     for (const overlay of relevant) {
       if (matched.has(overlay)) continue;
-      synthetic.push(buildExternalSyntheticSession(overlay));
+      const built = buildExternalSyntheticSession(overlay);
+      synthetic.push(built);
+      if (statusCounts) {
+        statusCounts.total += 1;
+        adjustStatusCounts(statusCounts, built, 1);
+      }
     }
   }
   if (synthetic.length === 0) {
     if (sessions.every((s, i) => s === result.sessions[i])) return result;
-    return { ...result, sessions };
+    return {
+      ...result,
+      sessions,
+      ...(statusCounts ? { statusCounts } : {}),
+    };
   }
 
   const mergedSessions = [...synthetic, ...sessions];
@@ -159,6 +205,7 @@ function mergeExternalOverlays(
     ...result,
     sessions: mergedSessions,
     counts,
+    ...(statusCounts ? { statusCounts } : {}),
     total,
     returned,
     hasMore,

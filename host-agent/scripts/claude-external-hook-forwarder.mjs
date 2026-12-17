@@ -388,18 +388,27 @@ function envTimeout(name, fallback) {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+function asUpdatedInput(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+function allowPermission(updatedInput) {
+  const input = asUpdatedInput(updatedInput);
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PermissionRequest",
+      decision: { behavior: "allow", ...(input ? { updatedInput: input } : {}) },
+    },
+  };
+}
+
 function normalizePermissionDecision(data) {
   const hso = data?.hookSpecificOutput;
   if (hso && typeof hso === "object" && !Array.isArray(hso)) {
     const decision = hso.decision;
     if (decision && typeof decision === "object" && !Array.isArray(decision)) {
       if (decision.behavior === "allow") {
-        return {
-          hookSpecificOutput: {
-            hookEventName: "PermissionRequest",
-            decision: { behavior: "allow" },
-          },
-        };
+        return allowPermission(decision.updatedInput ?? hso.updatedInput);
       }
       if (decision.behavior === "deny") {
         return {
@@ -419,12 +428,7 @@ function normalizePermissionDecision(data) {
   }
   const simple = data?.decision;
   if (simple === "allow" || simple?.behavior === "allow") {
-    return {
-      hookSpecificOutput: {
-        hookEventName: "PermissionRequest",
-        decision: { behavior: "allow" },
-      },
-    };
+    return allowPermission(simple?.updatedInput ?? data?.updatedInput);
   }
   if (simple === "deny" || simple?.behavior === "deny") {
     const message =
@@ -439,12 +443,7 @@ function normalizePermissionDecision(data) {
     };
   }
   if (data?.hookSpecificOutput?.permissionDecision === "allow") {
-    return {
-      hookSpecificOutput: {
-        hookEventName: "PermissionRequest",
-        decision: { behavior: "allow" },
-      },
-    };
+    return allowPermission(data?.hookSpecificOutput?.updatedInput);
   }
   if (data?.hookSpecificOutput?.permissionDecision === "deny") {
     const message =

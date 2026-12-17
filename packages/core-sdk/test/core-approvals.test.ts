@@ -91,6 +91,52 @@ describe("Core approval decisions", () => {
     expect(state.pending).toEqual({});
   });
 
+  it("forwards AskUserQuestion answers through approve args", async () => {
+    const askApproval = makeApproval({
+      tool: "AskUserQuestion",
+      command: "问答：选择环境",
+      questions: [
+        {
+          question: "选择环境？",
+          header: "部署",
+          options: [{ label: "测试", description: "" }],
+          multiSelect: false,
+        },
+      ],
+    });
+    const { core, ws } = await connectApproval({ approval: askApproval });
+    expect(core.canAlwaysAllow("a1")).toBe(false);
+    await expect(core.alwaysAllow("a1")).rejects.toMatchObject({ code: "invalid_command" });
+    const p = core.approve("a1", { answers: { "选择环境？": "测试" } });
+    const cmd = ws.lastCommand();
+    expect(cmd.action).toBe("approve");
+    expect(cmd.args).toEqual({
+      approvalId: "a1",
+      expectedRevision: 1,
+      answers: { "选择环境？": "测试" },
+    });
+    ws.receive(
+      ackEnvelope({
+        command: {
+          ...cmd,
+          status: "accepted",
+          result: {
+            approval: {
+              ...askApproval,
+              status: "approved",
+              revision: 2,
+              decidedOn: "approve",
+              answers: { "选择环境？": "测试" },
+            },
+          },
+        },
+      }),
+    );
+    await flushMicrotasks();
+    await p;
+    expect(core.getState().approvals.a1?.answers).toEqual({ "选择环境？": "测试" });
+  });
+
   it("creates a fresh idempotencyKey when an approval decision times out", async () => {
     vi.useFakeTimers();
     try {

@@ -2,15 +2,21 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
+  OVERVIEW_PAGE_SIZE,
   applyMessageEvent,
+  approvalAnswersText,
   approvalCanAlwaysAllow,
   approvalCardHtml,
   approvalResultLabel,
+  approvalSummaryText,
+  buildAskUserAnswers,
   buildEndedInfo,
+  buildOverviewEntries,
   canResumeSession,
   createThrottler,
   endedInfoText,
   filterLocalSessions,
+  filterOverviewEntries,
   finalizeOpenMessages,
   formatRelativeTime,
   localCliFilterOptionsHtml,
@@ -19,7 +25,16 @@ import {
   localSessionCounts,
   localStatusLabel,
   messageStateLabel,
+  overviewCliOptionsHtml,
+  overviewCounts,
+  overviewEntryCardHtml,
+  overviewSummaryHtml,
+  paginateOverviewEntries,
+  parseAskUserQuestion,
+  resolveAskAnswer,
   resumeBlockedReason,
+  sendBlockedReason,
+  sortOverviewEntries,
 } from "../public/ui-logic.js";
 
 function ev(seq, type, payload, ts = 1000 + seq) {
@@ -549,5 +564,436 @@ describe("debug-web throttler", () => {
     assert.equal(calls, 1);
     assert.equal(ft.pending.size, 1);
     assert.equal([...ft.pending.values()][0].cleared, true);
+  });
+});
+
+describe("debug-web AskUserQuestion rendering", () => {
+  const now = 2_000_000_000_000;
+  const askApproval = (over = {}) => ({
+    approvalId: "a_ask",
+    sessionId: "s_ask",
+    tool: "AskUserQuestion",
+    command: JSON.stringify({
+      questions: [{ question: "选择部署环境？", options: [{ label: "测试环境" }] }],
+    }),
+    risk: "low",
+    status: "pending",
+    revision: 1,
+    expiresAt: now + 60_000,
+    createdAt: now,
+    questions: [
+      {
+        question: "选择部署环境？",
+        header: "部署",
+        multiSelect: false,
+        options: [
+          { label: "测试环境", description: "staging" },
+          { label: "生产环境", description: "production" },
+        ],
+      },
+      {
+        question: "需要哪些检查？",
+        header: "检查",
+        multiSelect: true,
+        options: [{ label: "lint", description: "静态检查" }, { label: "test", description: "" }],
+      },
+    ],
+    ...over,
+  });
+
+  it("parses structured questions and renders option UI without raw JSON", () => {
+    const approval = askApproval();
+    const parsed = parseAskUserQuestion(approval);
+    assert.equal(parsed.isAsk, true);
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.questions.length, 2);
+    assert.equal(parsed.questions[1].multiSelect, true);
+
+    const html = approvalCardHtml(approval);
+    assert.match(html, /\[?部署\]?/);
+    assert.match(html, /选择部署环境？/);
+    assert.match(html, /测试环境/);
+    assert.match(html, /staging/);
+    assert.match(html, /type="radio"/);
+    assert.match(html, /type="checkbox"/);
+    assert.match(html, /多选/);
+    assert.match(html, /ask-other-input/);
+    assert.match(html, /data-action="submit-answers"/);
+    assert.match(html, /data-action="reject"/);
+    assert.doesNotMatch(html, /always_allow/);
+    assert.doesNotMatch(html, /"questions"/);
+    assert.equal(approvalCanAlwaysAllow(approval), false);
+  });
+
+  it("falls back to JSON command parsing and degrades malformed JSON safely", () => {
+    const legacy = parseAskUserQuestion({
+      tool: "AskUserQuestion",
+      command: JSON.stringify({
+        questions: [{ question: "旧格式问题", options: [{ label: "A" }] }],
+      }),
+    });
+    assert.equal(legacy.valid, true);
+    assert.equal(legacy.questions[0].question, "旧格式问题");
+    const legacyHtml = approvalCardHtml({
+      approvalId: "a_old",
+      sessionId: "s_old",
+      tool: "AskUserQuestion",
+      command: JSON.stringify({ questions: [{ question: "旧格式问题" }] }),
+      risk: "low",
+      status: "pending",
+      revision: 1,
+      expiresAt: now + 60_000,
+    });
+    assert.match(legacyHtml, /旧格式问题/);
+    assert.doesNotMatch(legacyHtml, /"questions"/);
+
+    const broken = askApproval({
+      approvalId: "a_broken",
+      questions: undefined,
+      command: '{"questions": [broken',
+    });
+    const brokenParsed = parseAskUserQuestion(broken);
+    assert.equal(brokenParsed.valid, false);
+    const brokenHtml = approvalCardHtml(broken);
+    assert.match(brokenHtml, /ask-degraded/);
+    assert.match(brokenHtml, /问题内容无法解析/);
+    assert.match(brokenHtml, /data-action="reject"/);
+    assert.doesNotMatch(brokenHtml, /submit-answers/);
+    assert.doesNotMatch(brokenHtml, /"questions"|\[broken/);
+    assert.doesNotMatch(brokenHtml, /always_allow/);
+  });
+
+  it("builds answers for single, multi-select and custom free text", () => {
+    const parsed = parseAskUserQuestion(askApproval());
+    const single = buildAskUserAnswers(parsed.questions, [
+      { selected: ["测试环境"], other: "" },
+      { selected: ["lint", "test"], other: "" },
+    ]);
+    assert.equal(single.ok, true);
+    assert.deepEqual(single.answers, {
+      "选择部署环境？": "测试环境",
+      "需要哪些检查？": "lint, test",
+    });
+
+    const other = resolveAskAnswer(
+      { question: "Q", options: [{ label: "A" }], multiSelect: true },
+      ["A"],
+      "自定义",
+    );
+    assert.equal(other, "A, 自定义");
+    const singleOther = resolveAskAnswer(
+      { question: "Q", options: [{ label: "A" }], multiSelect: false },
+      ["A"],
+      "自己填写",
+    );
+    assert.equal(singleOther, "自己填写");
+
+    const missing = buildAskUserAnswers(parsed.questions, [
+      { selected: [], other: "" },
+      { selected: ["lint"], other: "" },
+    ]);
+    assert.equal(missing.ok, false);
+    assert.deepEqual(missing.missing, [0]);
+  });
+
+  it("summarizes approval history with questions and answers instead of raw JSON", () => {
+    const approval = askApproval();
+    const summary = approvalSummaryText(approval);
+    assert.match(summary, /选择部署环境？/);
+    assert.match(summary, /测试环境/);
+    assert.match(summary, /多选/);
+    assert.doesNotMatch(summary, /"questions"/);
+    const answersText = approvalAnswersText({
+      ...approval,
+      status: "approved",
+      answers: { "选择部署环境？": "生产环境", "需要哪些检查？": "lint, 手工验收" },
+    });
+    assert.match(answersText, /选择部署环境？ → 生产环境/);
+    assert.match(answersText, /需要哪些检查？ → lint, 手工验收/);
+    assert.equal(
+      approvalSummaryText({ tool: "AskUserQuestion", command: "{bad", questions: undefined }),
+      "问题内容无法解析",
+    );
+  });
+});
+
+describe("debug-web send blocking reasons", () => {
+  it("blocks external terminal and read-only sessions with clear reasons", () => {
+    assert.equal(
+      sendBlockedReason({
+        status: "running",
+        extra: { source: "external-terminal" },
+        capabilities: {},
+      }),
+      "外部终端会话不在控制台托管，不能发消息，仅转发审批",
+    );
+    assert.equal(
+      sendBlockedReason({
+        status: "idle",
+        extra: { readOnly: true },
+        capabilities: {},
+      }),
+      "本机发现会话为只读，不能直接发送消息，请先导入/续聊",
+    );
+    assert.equal(
+      sendBlockedReason({ status: "idle", extra: { source: "local-discovery" }, capabilities: {} }),
+      "本机发现会话为只读，不能直接发送消息，请先导入/续聊",
+    );
+    assert.match(
+      sendBlockedReason({ status: "failed", nativeKey: "", capabilities: {} }),
+      /没有 nativeKey/,
+    );
+    assert.match(sendBlockedReason({ status: "done", capabilities: {} }), /已结束/);
+    assert.match(sendBlockedReason({ status: "idle", archivedAt: 1, capabilities: {} }), /已归档/);
+    assert.match(
+      sendBlockedReason({ status: "idle", blockedReason: "quota_exhausted", capabilities: {} }),
+      /会话受限/,
+    );
+    assert.equal(
+      sendBlockedReason({
+        status: "idle",
+        capabilities: { approval: "none", spawn: false, attachExisting: false },
+      }),
+      "该会话为只读记录，不能发送消息",
+    );
+    assert.equal(sendBlockedReason({ status: "idle", capabilities: {} }), "");
+  });
+});
+
+describe("debug-web overview aggregation", () => {
+  const now = 2_000_000_000_000;
+  const hostSessions = [
+    {
+      sessionId: "s_wait",
+      agent: "claude",
+      title: "等待审批任务",
+      projectPath: "/tmp/wait",
+      status: "waiting_approval",
+      updatedAt: now - 5000,
+      lastSeq: 12,
+      step: { kind: "approval", tool: "Bash", label: "rm -rf build" },
+    },
+    {
+      sessionId: "s_run",
+      agent: "codex",
+      title: "运行任务",
+      projectPath: "/tmp/run",
+      status: "running",
+      updatedAt: now - 1000,
+      lastSeq: 7,
+    },
+    {
+      sessionId: "s_ext_host",
+      agent: "claude",
+      title: "外部终端 host 重复",
+      projectPath: "/tmp/ext",
+      status: "running",
+      updatedAt: now - 2000,
+      extra: { source: "external-terminal" },
+    },
+  ];
+  const approvals = new Map([
+    [
+      "a_wait",
+      {
+        approvalId: "a_wait",
+        sessionId: "s_wait",
+        tool: "Bash",
+        command: "rm -rf build",
+        risk: "high",
+        status: "pending",
+        revision: 1,
+        expiresAt: now + 60_000,
+      },
+    ],
+  ]);
+  const localSessions = [
+    {
+      id: "claude:ext-1",
+      cli: "claude",
+      sessionId: "ext-1",
+      hostSessionId: "s_ext_host",
+      origin: "external-terminal",
+      title: "外部终端 · deploy",
+      projectPath: "/tmp/deploy",
+      status: "waiting_approval",
+      stale: false,
+      updatedAt: now - 3000,
+      pendingApprovals: [
+        {
+          approvalId: "a_local_ask",
+          sessionId: "s_ext_host",
+          tool: "AskUserQuestion",
+          command: "问答：选择环境",
+          risk: "low",
+          status: "pending",
+          revision: 1,
+          expiresAt: now + 60_000,
+          questions: [
+            {
+              question: "选择环境？",
+              options: [{ label: "测试" }, { label: "生产" }],
+              multiSelect: false,
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: "codex:stale-1",
+      cli: "codex",
+      sessionId: "stale-1",
+      title: "残留任务",
+      cwd: "/tmp/stale",
+      status: "idle",
+      stale: true,
+      updatedAt: now - 90_000,
+      pendingApprovals: [],
+    },
+  ];
+
+  it("merges host, local discovery and external sessions and dedupes host overlays", () => {
+    const entries = buildOverviewEntries({ hostSessions, approvals, localSessions });
+    assert.equal(entries.length, 4);
+    assert.equal(entries.some((e) => e.key === "host:s_ext_host"), false);
+    const external = entries.find((e) => e.key === "local:claude:ext-1");
+    assert.equal(external.kind, "external");
+    assert.equal(external.sourceLabel, "外部终端");
+    assert.equal(external.pendingApprovals.length, 1);
+    assert.equal(external.status, "waiting_approval");
+    const host = entries.find((e) => e.key === "host:s_wait");
+    assert.equal(host.pendingApprovals.length, 1);
+
+    const counts = overviewCounts(entries);
+    assert.equal(counts.total, 4);
+    assert.equal(counts.waiting_approval, 2);
+    assert.equal(counts.running, 1);
+    assert.equal(counts.stale, 1);
+    assert.equal(counts.external, 1);
+    assert.equal(counts.byCli.claude, 2);
+    assert.equal(counts.byCli.codex, 2);
+  });
+
+  it("sorts waiting approvals then running then recent activity and filters", () => {
+    const entries = buildOverviewEntries({ hostSessions, approvals, localSessions });
+    const sorted = sortOverviewEntries(entries);
+    assert.equal(sorted[0].status, "waiting_approval");
+    assert.equal(sorted[1].status, "waiting_approval");
+    assert.ok(sorted[0].updatedAt >= sorted[1].updatedAt);
+    assert.equal(sorted[2].status, "running");
+    assert.equal(sorted[3].status, "stale");
+
+    const waiting = filterOverviewEntries(entries, { status: "waiting_approval" });
+    assert.equal(waiting.length, 2);
+    const cli = filterOverviewEntries(entries, { cli: "codex" });
+    assert.equal(cli.length, 2);
+    const search = filterOverviewEntries(entries, { search: "/tmp/deploy" });
+    assert.equal(search.length, 1);
+    assert.equal(search[0].localId, "claude:ext-1");
+    const titleSearch = filterOverviewEntries(entries, { search: "残留" });
+    assert.equal(titleSearch.length, 1);
+  });
+
+  it("paginates overview entries in pages of 50 and renders summary/card details", () => {
+    assert.equal(OVERVIEW_PAGE_SIZE, 50);
+    const many = Array.from({ length: 120 }, (_, i) => ({
+      key: `host:s_${i}`,
+      kind: "host",
+      status: i % 3 === 0 ? "running" : "idle",
+      updatedAt: now - i,
+    }));
+    const first = paginateOverviewEntries(many, OVERVIEW_PAGE_SIZE);
+    assert.equal(first.items.length, 50);
+    assert.equal(first.hasMore, true);
+    const second = paginateOverviewEntries(many, 100);
+    assert.equal(second.items.length, 100);
+    assert.equal(second.hasMore, true);
+    const all = paginateOverviewEntries(many, 120);
+    assert.equal(all.hasMore, false);
+    assert.equal(all.remaining, 0);
+
+    const counts = overviewCounts(buildOverviewEntries({ hostSessions, approvals, localSessions }));
+    const summary = overviewSummaryHtml(counts);
+    assert.match(summary, /总会话数/);
+    assert.match(summary, /等待审批/);
+    assert.match(summary, /运行中/);
+    assert.match(summary, /失败\/异常/);
+    assert.match(summary, /残留/);
+    assert.match(summary, /highlight alert/);
+    assert.match(summary, /外部终端 1/);
+    const cliOptions = overviewCliOptionsHtml(counts, "claude");
+    assert.match(cliOptions, /Claude Code \(2\)/);
+    assert.match(cliOptions, /value="claude" selected/);
+
+    const entries = buildOverviewEntries({ hostSessions, approvals, localSessions });
+    const external = entries.find((e) => e.key === "local:claude:ext-1");
+    const card = overviewEntryCardHtml(external, now);
+    assert.match(card, /cli-icon cli-claude/);
+    assert.match(card, /Claude Code/);
+    assert.match(card, /外部终端/);
+    assert.match(card, /外部终端 · deploy/);
+    assert.match(card, /\/tmp\/deploy/);
+    assert.match(card, /待审批 1/);
+    assert.match(card, /data-action="submit-answers"/);
+    assert.match(card, /data-action="open-overview"/);
+    assert.match(card, /data-overview-kind="external"/);
+    assert.doesNotMatch(card, /"questions"/);
+
+    const host = entries.find((e) => e.key === "host:s_run");
+    const hostCard = overviewEntryCardHtml(host, now);
+    assert.match(hostCard, /Host 会话/);
+    assert.match(hostCard, /进入对话/);
+    assert.match(hostCard, /seq 7/);
+  });
+});
+
+describe("debug-web overview UI wiring", () => {
+  const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+
+  it("adds default overview tab and keeps session view entries", () => {
+    assert.match(html, /data-action="switch-view" data-view="overview">中控台/);
+    assert.match(html, /data-action="switch-view" data-view="session">单会话/);
+    assert.match(html, /id="overview-view"/);
+    assert.match(html, /id="overview-summary"/);
+    assert.match(html, /id="overview-status-filter"/);
+    assert.match(html, /id="overview-cli-filter"/);
+    assert.match(html, /id="overview-search"/);
+    assert.match(html, /id="overview-list"/);
+    assert.match(html, /id="overview-load-more"/);
+    assert.match(html, /data-action="refresh-overview"/);
+    assert.match(html, /<main class="layout hidden" id="session-view">/);
+    assert.match(html, /id="local-cli-filter"/);
+    assert.match(html, /id="new-session-form"/);
+    assert.match(app, /view: "overview"/);
+    assert.match(app, /switch-view/);
+    assert.match(app, /refresh-overview/);
+    assert.match(app, /load-more-overview/);
+    assert.match(app, /open-overview/);
+    assert.match(app, /overviewLocalStatusCounts/);
+    assert.match(app, /overview-search/);
+    assert.match(app, /overview-status-filter/);
+    assert.match(app, /overview-cli-filter/);
+    assert.match(app, /submit-answers/);
+    assert.match(app, /buildAskUserAnswers/);
+    assert.match(app, /parseAskUserQuestion/);
+    assert.match(app, /findApprovalById/);
+  });
+
+  it("disables send UI with reason and cleans approval history JSON", () => {
+    assert.match(app, /sendBlockedReason\(s\)/);
+    assert.match(app, /sendBlockedReason\(selectedSession\)/);
+    assert.match(app, /send-disabled-note/);
+    assert.match(app, /placeholder="\$\{[\s\S]*sendReason/);
+    assert.match(app, /approvalSummaryText\(a\)/);
+    assert.match(app, /approvalAnswersText\(a\)/);
+    assert.match(app, /approval-history-summary/);
+    assert.doesNotMatch(app, /a\.command\.slice\(0, 80\)/);
+    assert.match(css, /\.send-disabled-note/);
+    assert.match(css, /\.overview-card/);
+    assert.match(css, /\.summary-card\.highlight\.alert/);
+    assert.match(css, /\.ask-options/);
+    assert.match(css, /\.ask-degraded/);
   });
 });

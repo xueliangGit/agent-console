@@ -4,6 +4,8 @@ import {
   pendingApprovalsForSession,
   connectionInfo,
   approvalCardHtml,
+  parseAskUserQuestion,
+  buildAskUserAnswers,
   highRiskModalHtml,
   createLongPressMachine,
   sessionCardHtml,
@@ -1237,7 +1239,42 @@ function openHighRiskModal(approvalId) {
   setModal({ type: "high-risk", approvalId, revision: approval.revision });
 }
 
-async function handleApprovalAction(action, approvalId, uiRevision) {
+function collectMobileAskAnswers(card, approval) {
+  const parsed = parseAskUserQuestion(approval);
+  if (!parsed.isAsk || !parsed.valid) return { ok: false, answers: {}, missing: [] };
+  const stateByIndex = parsed.questions.map((_, index) => {
+    const selected = [...card.querySelectorAll(`.ask-option-input[data-question-index="${index}"]`)]
+      .filter((input) => input.checked)
+      .map((input) => input.value);
+    const otherInput = card.querySelector(`.ask-other-input[data-question-index="${index}"]`);
+    return { selected, other: otherInput?.value ?? "" };
+  });
+  return buildAskUserAnswers(parsed.questions, stateByIndex);
+}
+
+async function submitAskAnswers(approvalId, uiRevision, button) {
+  if (!core || !approvalId) return;
+  const state = core.getState();
+  const approval = state.approvals?.[approvalId];
+  if (!approval) {
+    showToast("审批不存在或已处理");
+    scheduleRender();
+    return;
+  }
+  const card = button?.closest?.(".approval-card") || null;
+  if (!card) return;
+  const collected = collectMobileAskAnswers(card, approval);
+  if (!collected.ok) {
+    showToast(collected.missing.length ? "请回答全部问题后再提交" : "问题内容无法解析，仅可拒绝该请求");
+    return;
+  }
+  await handleApprovalAction("approve", approvalId, uiRevision, {
+    answers: collected.answers,
+    successMessage: "已提交回答",
+  });
+}
+
+async function handleApprovalAction(action, approvalId, uiRevision, extra = {}) {
   if (!core) return;
   const state = core.getState();
   if (state.connection !== "online") {
@@ -1284,10 +1321,14 @@ async function handleApprovalAction(action, approvalId, uiRevision) {
   if (approvalBusy.has(key)) return;
   approvalBusy.add(key);
   try {
-    if (action === "approve") await core.approve(approvalId);
-    else if (action === "reject") await core.reject(approvalId);
+    if (action === "approve") {
+      await core.approve(approvalId, extra?.answers ? { answers: extra.answers } : undefined);
+    } else if (action === "reject") await core.reject(approvalId);
     else if (action === "always_allow") await core.alwaysAllow(approvalId);
-    showToast(action === "approve" ? "已批准" : action === "reject" ? "已拒绝" : "已允许并记住");
+    showToast(
+      extra?.successMessage ||
+        (action === "approve" ? "已批准" : action === "reject" ? "已拒绝" : "已允许并记住"),
+    );
   } catch (err) {
     showToast(err?.message || "审批操作失败");
   } finally {
@@ -1524,6 +1565,11 @@ function onDocumentClick(event) {
     if (action === "approve" || action === "reject" || action === "always_allow") {
       event.preventDefault();
       if (approvalId) void handleApprovalAction(action, approvalId, revision);
+      return;
+    }
+    if (action === "submit-answers") {
+      event.preventDefault();
+      if (approvalId) void submitAskAnswers(approvalId, revision, actionEl);
       return;
     }
     if (action === "open-high-risk") {

@@ -1,4 +1,5 @@
 import type {
+  AskUserQuestionItem,
   BlockedReason,
   Capabilities,
   DiffFile,
@@ -18,8 +19,16 @@ export interface ApprovalRequest {
   input?: unknown;
 }
 
+export interface ApprovalResult {
+  decision: ApprovalDecision;
+  approvalId: string;
+  questions?: AskUserQuestionItem[];
+  answers?: Record<string, string>;
+}
+
 export interface RuntimeServices {
   requestApproval(req: ApprovalRequest): Promise<ApprovalDecision>;
+  requestApprovalResult?(req: ApprovalRequest): Promise<ApprovalResult>;
 }
 
 export type RawSignal =

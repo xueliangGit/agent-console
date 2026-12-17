@@ -47,16 +47,197 @@ export function canResumeSession(session) {
   return Boolean(session) && resumeBlockedReason(session) === "";
 }
 
+export function sendBlockedReason(session) {
+  if (!session) return "未选择会话";
+  const extra =
+    session.extra && typeof session.extra === "object" ? session.extra : {};
+  if (extra.source === "external-terminal") {
+    return "外部终端会话不在控制台托管，不能发消息，仅转发审批";
+  }
+  if (
+    extra.readOnly === true ||
+    extra.source === "local-discovery" ||
+    extra.origin === "local-discovery" ||
+    extra.readOnly === "true"
+  ) {
+    return "本机发现会话为只读，不能直接发送消息，请先导入/续聊";
+  }
+  if (session.archivedAt) return "会话已归档，不能发送消息";
+  if (session.status === "failed") {
+    if (!String(session.nativeKey ?? "").trim()) {
+      return "该会话没有 nativeKey（启动即失败），不能发送消息，请修正后新建会话";
+    }
+    return "会话已失败，不能发送消息，请先恢复会话";
+  }
+  if (session.status === "done") return "会话已结束，不能发送消息，请先恢复会话后再继续";
+  if (session.blockedReason) {
+    return `会话受限（${session.blockedReason}），不能发送消息`;
+  }
+  const caps = session.capabilities;
+  if (caps && caps.approval === "none" && caps.spawn === false && caps.attachExisting === false) {
+    return "该会话为只读记录，不能发送消息";
+  }
+  return "";
+}
+
 export function approvalCanAlwaysAllow(approval) {
-  return approval?.risk !== "high";
+  return (
+    approval?.risk !== "high" &&
+    String(approval?.tool ?? "").toLowerCase() !== "askuserquestion"
+  );
+}
+
+export function normalizeAskQuestions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== "object") continue;
+    const question = typeof item.question === "string" ? item.question.trim() : "";
+    if (!question) continue;
+    const options = [];
+    if (Array.isArray(item.options)) {
+      for (const rawOption of item.options.slice(0, 50)) {
+        if (!rawOption || typeof rawOption !== "object") continue;
+        const label = typeof rawOption.label === "string" ? rawOption.label.trim() : "";
+        if (!label) continue;
+        options.push({
+          label,
+          description: typeof rawOption.description === "string" ? rawOption.description.trim() : "",
+        });
+      }
+    }
+    out.push({
+      question,
+      header: typeof item.header === "string" ? item.header.trim() : "",
+      options,
+      multiSelect: item.multiSelect === true,
+    });
+  }
+  return out;
+}
+
+export function parseAskUserQuestion(approval) {
+  const isAsk = String(approval?.tool ?? "").toLowerCase() === "askuserquestion";
+  if (!isAsk) return { isAsk: false, valid: false, questions: [] };
+  let raw = approval?.questions;
+  if (!Array.isArray(raw)) {
+    const command = typeof approval?.command === "string" ? approval.command.trim() : "";
+    if (command.startsWith("{") || command.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(command);
+        raw = Array.isArray(parsed?.questions)
+          ? parsed.questions
+          : Array.isArray(parsed)
+            ? parsed
+            : undefined;
+      } catch {
+        raw = undefined;
+      }
+    }
+  }
+  const questions = normalizeAskQuestions(raw);
+  return { isAsk: true, valid: questions.length > 0, questions };
+}
+
+export function resolveAskAnswer(question, selectedLabels, otherText) {
+  const multi = question?.multiSelect === true;
+  const validLabels = new Set((question?.options ?? []).map((o) => o.label));
+  const selected = [];
+  for (const label of Array.isArray(selectedLabels) ? selectedLabels : []) {
+    const value = String(label ?? "").trim();
+    if (!value) continue;
+    if (validLabels.size > 0 && !validLabels.has(value)) continue;
+    if (!selected.includes(value)) selected.push(value);
+  }
+  const other = String(otherText ?? "").trim();
+  if (other) {
+    if (multi && selected.length > 0) return [...selected, other].filter((v, i, arr) => arr.indexOf(v) === i).join(", ");
+    return other;
+  }
+  return selected.join(", ");
+}
+
+export function buildAskUserAnswers(questions, stateByIndex) {
+  const answers = {};
+  const missing = [];
+  const list = Array.isArray(questions) ? questions : [];
+  const readState = (index) => {
+    if (Array.isArray(stateByIndex)) return stateByIndex[index] ?? {};
+    if (!stateByIndex || typeof stateByIndex !== "object") return {};
+    return stateByIndex[index] ?? stateByIndex[String(index)] ?? {};
+  };
+  list.forEach((question, index) => {
+    const state = readState(index) ?? {};
+    const selected = state.selected ?? state.selectedLabels ?? [];
+    const other = state.other ?? state.otherText ?? "";
+    const answer = resolveAskAnswer(question, selected, other);
+    if (!answer) {
+      missing.push(index);
+      return;
+    }
+    answers[question.question] = answer;
+  });
+  return { ok: missing.length === 0 && list.length > 0, answers, missing };
+}
+
+function askQuestionsHtml(approvalId, questions) {
+  const esc = escapeHtml;
+  return `<div class="ask-questions">
+    ${questions
+      .map((q, index) => {
+        const inputType = q.multiSelect ? "checkbox" : "radio";
+        const optionsHtml = q.options.length
+          ? `<div class="ask-options">${q.options
+              .map(
+                (option) => `<label class="ask-option">
+                  <input type="${inputType}" class="ask-option-input" name="ask-${esc(approvalId)}-${index}" value="${esc(option.label)}" data-question-index="${index}" />
+                  <span class="ask-option-text">
+                    <span class="ask-option-label">${esc(option.label)}</span>
+                    ${option.description ? `<span class="ask-option-desc muted">${esc(option.description)}</span>` : ""}
+                  </span>
+                </label>`,
+              )
+              .join("")}</div>`
+          : `<div class="muted ask-no-options">未提供可选项，请在下方填写回答。</div>`;
+        return `<div class="ask-question-item" data-question-index="${index}">
+          ${q.header ? `<div class="ask-header">${esc(q.header)}</div>` : ""}
+          <div class="ask-question">${esc(q.question)}${q.multiSelect ? ' <span class="badge">多选</span>' : ""}</div>
+          ${optionsHtml}
+          <label class="ask-other-label">其他回答
+            <input type="text" class="ask-other-input" data-question-index="${index}" placeholder="输入自定义回答" />
+          </label>
+        </div>`;
+      })
+      .join("")}
+  </div>`;
 }
 
 export function approvalCardHtml(a) {
   const esc = escapeHtml;
   const sessionAttr = a.sessionId ? ` data-session-id="${esc(a.sessionId)}"` : "";
+  const ask = parseAskUserQuestion(a);
+  const rejectButton = `<button class="danger" data-action="reject" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}"${sessionAttr}>拒绝</button>`;
+  if (ask.isAsk) {
+    const actions = ask.valid
+      ? [
+          `<button class="primary" data-action="submit-answers" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}"${sessionAttr}>提交回答</button>`,
+          rejectButton,
+        ]
+      : [rejectButton];
+    const body = ask.valid
+      ? askQuestionsHtml(a.approvalId, ask.questions)
+      : `<div class="ask-degraded">问题内容无法解析，无法生成答案；可拒绝该请求让会话继续处理。</div>`;
+    return `<div class="approval-card ask-user-question ${a.risk === "high" ? "high" : ""}" data-approval-card="${esc(a.approvalId)}">
+      <div><strong>待审批</strong> · ${esc(a.tool)} · 风险 <span class="badge">${esc(a.risk)}</span> · rev ${esc(a.revision)} · ${esc(a.approvalId)}</div>
+      ${body}
+      <div class="muted">过期时间 ${esc(new Date(a.expiresAt).toLocaleTimeString())}</div>
+      <div class="actions">${actions.join("")}</div>
+      <div class="reject-reason-row"><input type="text" class="reject-reason-input" data-reject-reason="${esc(a.approvalId)}" placeholder="拒绝原因（可选）" /></div>
+    </div>`;
+  }
   const actions = [
     `<button class="primary" data-action="approve" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}"${sessionAttr}>批准</button>`,
-    `<button class="danger" data-action="reject" data-approval-id="${esc(a.approvalId)}" data-revision="${esc(a.revision)}"${sessionAttr}>拒绝</button>`,
+    rejectButton,
   ];
   if (approvalCanAlwaysAllow(a)) {
     actions.push(
@@ -85,6 +266,33 @@ export function approvalResultLabel(info) {
   if (info.status === "expired") return "已过期 / 等待超时";
   if (info.status === "pending") return "待审批";
   return String(info.status || "未知");
+}
+
+export function approvalSummaryText(approval) {
+  if (!approval) return "";
+  const ask = parseAskUserQuestion(approval);
+  if (ask.isAsk) {
+    if (!ask.valid) return "问题内容无法解析";
+    return ask.questions
+      .map((q) => {
+        const header = q.header ? `[${q.header}] ` : "";
+        const options = q.options.length
+          ? `（选项：${q.options.map((o) => o.label).join(" / ")}${q.multiSelect ? "，多选" : ""}）`
+          : "（自由回答）";
+        return `${header}${q.question}${options}`;
+      })
+      .join("；");
+  }
+  const command = String(approval.command ?? "");
+  return command.length > 80 ? `${command.slice(0, 80)}…` : command;
+}
+
+export function approvalAnswersText(approval) {
+  const answers = approval?.answers;
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) return "";
+  const entries = Object.entries(answers).filter(([, value]) => typeof value === "string" && value);
+  if (entries.length === 0) return "";
+  return entries.map(([question, answer]) => `${question} → ${answer}`).join("；");
 }
 
 function findOpenMessage(messages, messageId) {
@@ -435,4 +643,337 @@ export function localLoadMoreHtml(loaded, total, hasMore) {
   if (!hasMore) return "";
   const remaining = Math.max(0, Number(total || 0) - Number(loaded || 0));
   return `<button type="button" class="ghost local-load-more" data-action="load-more-local">加载更多${remaining > 0 ? `（剩余 ${remaining}）` : ""}</button>`;
+}
+
+export const OVERVIEW_PAGE_SIZE = 50;
+
+export const OVERVIEW_STATUS_LABELS = {
+  waiting_approval: "等待审批",
+  running: "运行中",
+  idle: "空闲",
+  failed: "失败",
+  unknown: "未知",
+  stale: "残留",
+};
+
+export function overviewStatusLabel(status) {
+  return OVERVIEW_STATUS_LABELS[status] ?? String(status || "未知");
+}
+
+export function normalizeOverviewStatus(status, pendingCount = 0, stale = false) {
+  if (pendingCount > 0) return "waiting_approval";
+  if (stale) return "stale";
+  switch (status) {
+    case "waiting_approval":
+      return "waiting_approval";
+    case "running":
+    case "starting":
+    case "waiting_input":
+      return "running";
+    case "idle":
+    case "done":
+      return "idle";
+    case "failed":
+      return "failed";
+    case "stale":
+      return "stale";
+    default:
+      return "unknown";
+  }
+}
+
+function overviewApprovalList(approvals) {
+  if (!approvals) return [];
+  if (Array.isArray(approvals)) return approvals.filter(Boolean);
+  if (approvals instanceof Map) return [...approvals.values()].filter(Boolean);
+  if (typeof approvals === "object") return Object.values(approvals).filter(Boolean);
+  return [];
+}
+
+function hostProgressText(session) {
+  const parts = [];
+  if (typeof session.lastSeq === "number" && session.lastSeq > 0) parts.push(`seq ${session.lastSeq}`);
+  const usage = session.usage;
+  if (usage && typeof usage === "object") {
+    const tokens =
+      typeof usage.totalTokens === "number" && usage.totalTokens > 0
+        ? usage.totalTokens
+        : (Number(usage.inputTokens) || 0) + (Number(usage.outputTokens) || 0);
+    if (tokens > 0) parts.push(`tokens ${tokens}`);
+  }
+  const step = session.step;
+  if (step && typeof step === "object") {
+    const label = step.label || step.tool || step.kind;
+    if (label) parts.push(`step ${label}`);
+  }
+  if (session.model) parts.push(session.model);
+  return parts.join(" · ");
+}
+
+export function buildOverviewEntries({ hostSessions = [], approvals = [], localSessions = [] } = {}) {
+  const approvalList = overviewApprovalList(approvals);
+  const locals = Array.isArray(localSessions) ? localSessions.filter(Boolean) : [];
+  const hosts = Array.isArray(hostSessions) ? hostSessions.filter(Boolean) : [];
+  const overlaidHostIds = new Set(
+    locals
+      .filter((s) => s.origin === "external-terminal" && s.hostSessionId)
+      .map((s) => String(s.hostSessionId)),
+  );
+
+  const entries = [];
+  for (const session of hosts) {
+    if (!session?.sessionId) continue;
+    const extra = session.extra && typeof session.extra === "object" ? session.extra : {};
+    const isExternal = extra.source === "external-terminal";
+    if (isExternal && overlaidHostIds.has(String(session.sessionId))) continue;
+    const pending = approvalList.filter(
+      (a) => a.status === "pending" && a.sessionId === session.sessionId,
+    );
+    const status = normalizeOverviewStatus(session.status, pending.length, false);
+    entries.push({
+      key: `host:${session.sessionId}`,
+      kind: "host",
+      source: isExternal ? "external-terminal" : "host",
+      sourceLabel: isExternal ? "外部终端" : "Host 会话",
+      sessionId: session.sessionId,
+      hostSessionId: session.sessionId,
+      localId: null,
+      cli: session.agent || "unknown",
+      title: session.title || session.sessionId,
+      cwd: session.projectPath || "",
+      status,
+      stale: false,
+      updatedAt: Number(session.updatedAt) || 0,
+      progressText: hostProgressText(session),
+      pendingApprovals: pending,
+      local: null,
+      raw: session,
+    });
+  }
+
+  for (const session of locals) {
+    const localId = session.id || `${session.cli || "cli"}:${session.sessionId || ""}`;
+    const hostSessionId = session.hostSessionId || null;
+    const approvalMap = new Map();
+    for (const item of Array.isArray(session.pendingApprovals) ? session.pendingApprovals : []) {
+      if (!item?.approvalId) continue;
+      if ((item.status ?? "pending") !== "pending") continue;
+      approvalMap.set(item.approvalId, {
+        ...item,
+        sessionId: item.sessionId || hostSessionId || localId,
+      });
+    }
+    if (hostSessionId) {
+      for (const item of approvalList) {
+        if (!item?.approvalId || item.sessionId !== hostSessionId || item.status !== "pending") continue;
+        approvalMap.set(item.approvalId, item);
+      }
+    }
+    const pending = [...approvalMap.values()];
+    const isExternal = session.origin === "external-terminal";
+    const status = normalizeOverviewStatus(
+      session.status,
+      pending.length,
+      session.stale === true,
+    );
+    entries.push({
+      key: `local:${localId}`,
+      kind: isExternal ? "external" : "local",
+      source: isExternal ? "external-terminal" : "local",
+      sourceLabel: isExternal ? "外部终端" : "本机发现",
+      sessionId: hostSessionId || session.sessionId || localId,
+      hostSessionId,
+      localId,
+      cli: session.cli || "unknown",
+      title: session.title || session.sessionId || "未命名会话",
+      cwd: session.projectPath || session.cwd || "",
+      status,
+      stale: session.stale === true,
+      updatedAt: Number(session.lastActivityAt ?? session.updatedAt ?? 0) || 0,
+      progressText: localSessionProgressText(session),
+      pendingApprovals: pending,
+      local: session,
+      raw: session,
+    });
+  }
+  return entries;
+}
+
+const OVERVIEW_STATUS_RANK = { waiting_approval: 0, running: 1 };
+
+export function sortOverviewEntries(entries) {
+  return [...(Array.isArray(entries) ? entries : [])].sort((a, b) => {
+    const rankA = OVERVIEW_STATUS_RANK[a?.status] ?? 2;
+    const rankB = OVERVIEW_STATUS_RANK[b?.status] ?? 2;
+    if (rankA !== rankB) return rankA - rankB;
+    const timeDiff = (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
+    if (timeDiff !== 0) return timeDiff;
+    return String(a?.key || "").localeCompare(String(b?.key || ""));
+  });
+}
+
+export function filterOverviewEntries(entries, filters = {}) {
+  const status = filters?.status && filters.status !== "all" ? filters.status : "";
+  const cli = filters?.cli && filters.cli !== "all" ? filters.cli : "";
+  const search = String(filters?.search ?? "").trim().toLowerCase();
+  return (Array.isArray(entries) ? entries : []).filter((entry) => {
+    if (!entry) return false;
+    if (status && entry.status !== status) return false;
+    if (cli && entry.cli !== cli) return false;
+    if (search) {
+      const hay = `${entry.title || ""}\n${entry.cwd || ""}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+}
+
+export function overviewCounts(entries) {
+  const counts = {
+    total: 0,
+    running: 0,
+    waiting_approval: 0,
+    idle: 0,
+    failed: 0,
+    unknown: 0,
+    stale: 0,
+    external: 0,
+    byCli: {},
+  };
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry) continue;
+    counts.total += 1;
+    const status = entry.status in counts && entry.status !== "total" ? entry.status : "unknown";
+    counts[status] = (counts[status] || 0) + 1;
+    if (entry.source === "external-terminal") counts.external += 1;
+    const cli = entry.cli || "unknown";
+    counts.byCli[cli] = (counts.byCli[cli] || 0) + 1;
+  }
+  return counts;
+}
+
+export function paginateOverviewEntries(entries, visibleCount = OVERVIEW_PAGE_SIZE) {
+  const list = Array.isArray(entries) ? entries : [];
+  const n = Math.floor(Number(visibleCount));
+  const visible = Number.isFinite(n) && n > 0 ? n : OVERVIEW_PAGE_SIZE;
+  const items = list.slice(0, visible);
+  const total = list.length;
+  const hasMore = total > items.length;
+  return { items, total, visible, hasMore, remaining: Math.max(0, total - items.length) };
+}
+
+export function overviewSummaryHtml(counts) {
+  const esc = escapeHtml;
+  const c = counts && typeof counts === "object" ? counts : {};
+  const num = (key) => {
+    const n = Number(c[key]);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const waiting = num("waiting_approval");
+  const failedAnomaly = num("failed") + num("unknown");
+  const cards = [
+    ["total", "总会话数", num("total"), ""],
+    ["waiting_approval", "等待审批", waiting, waiting > 0 ? "highlight alert" : ""],
+    ["running", "运行中", num("running"), ""],
+    ["idle", "空闲", num("idle"), ""],
+    ["failed_anomaly", "失败/异常", failedAnomaly, failedAnomaly > 0 ? "highlight failed" : ""],
+    ["stale", "残留", num("stale"), ""],
+  ];
+  const cardsHtml = cards
+    .map(
+      ([key, label, value, extra]) => `<div class="summary-card ${extra}" data-summary="${esc(key)}">
+        <div class="summary-label">${esc(label)}</div>
+        <div class="summary-value">${esc(value)}</div>
+      </div>`,
+    )
+    .join("");
+  const byCli = c.byCli && typeof c.byCli === "object" ? c.byCli : {};
+  const cliKeys = Object.keys(byCli).filter((key) => Number(byCli[key]) > 0);
+  cliKeys.sort((a, b) => {
+    const ia = LOCAL_CLI_ORDER.indexOf(a);
+    const ib = LOCAL_CLI_ORDER.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+  const chips = cliKeys.map(
+    (cli) => `<span class="chip">${esc(localCliMeta(cli).name)} ${esc(byCli[cli])}</span>`,
+  );
+  if (num("external") > 0) {
+    chips.push(`<span class="chip">外部终端 ${esc(num("external"))}</span>`);
+  }
+  const distribution = chips.length
+    ? `<div class="overview-cli-dist muted">CLI 分布：${chips.join("")}</div>`
+    : "";
+  return `<div class="overview-summary-cards">${cardsHtml}</div>${distribution}`;
+}
+
+export function overviewCliOptionsHtml(counts, selected = "all") {
+  const esc = escapeHtml;
+  const current = selected && selected !== "all" ? String(selected) : "all";
+  const byCli = counts?.byCli && typeof counts.byCli === "object" ? counts.byCli : {};
+  const keys = [...LOCAL_CLI_ORDER];
+  for (const key of Object.keys(byCli)) {
+    if (!keys.includes(key)) keys.push(key);
+  }
+  const options = [
+    `<option value="all"${current === "all" ? " selected" : ""}>全部 CLI${counts?.total ? ` (${esc(counts.total)})` : ""}</option>`,
+  ];
+  for (const cli of keys) {
+    const count = Number(byCli[cli]) || 0;
+    options.push(
+      `<option value="${esc(cli)}"${current === cli ? " selected" : ""}>${esc(localCliMeta(cli).name)} (${esc(count)})</option>`,
+    );
+  }
+  return options.join("");
+}
+
+export function overviewEntryCardHtml(entry, now = Date.now()) {
+  const esc = escapeHtml;
+  const e = entry || {};
+  const meta = localCliMeta(e.cli);
+  const status = e.status || "unknown";
+  const pending = (Array.isArray(e.pendingApprovals) ? e.pendingApprovals : []).filter(
+    (a) => a && a.status === "pending",
+  );
+  const approvalsHtml = pending
+    .map((a) =>
+      approvalCardHtml({
+        ...a,
+        sessionId: a.sessionId || e.hostSessionId || e.sessionId || "",
+      }),
+    )
+    .join("");
+  const progressText = e.progressText || "";
+  const relative = formatRelativeTime(e.updatedAt, now);
+  const actionLabel =
+    e.kind === "host" ? "进入对话" : e.kind === "external" ? "查看详情" : e.local?.resumable && !e.local?.importBlockedReason ? "导入/续聊" : "查看";
+  const attrs = `data-action="open-overview" data-entry-id="${esc(e.key || "")}" data-overview-kind="${esc(e.kind || "")}"${e.sessionId ? ` data-session-id="${esc(e.sessionId)}"` : ""}${e.localId ? ` data-local-id="${esc(e.localId)}"` : ""}${e.hostSessionId ? ` data-host-session-id="${esc(e.hostSessionId)}"` : ""}`;
+  return `<article class="overview-card status-${esc(status)}${status === "waiting_approval" ? " needs-approval" : ""}${e.stale ? " stale" : ""}" data-overview-key="${esc(e.key || "")}">
+    <div class="overview-card-main" role="button" tabindex="0" ${attrs}>
+      <div class="overview-card-head">
+        <div class="overview-card-id">
+          <span class="cli-icon cli-${esc(e.cli)}">${esc(meta.icon)}</span>
+          <span class="cli-name">${esc(meta.name)}</span>
+          <span class="badge overview-source source-${esc(e.source || "")}">${esc(e.sourceLabel || e.source || "")}</span>
+        </div>
+        <div class="overview-card-badges">
+          ${e.stale ? `<span class="badge local-stale">残留</span>` : ""}
+          <span class="badge status-${esc(status)} overview-status">${esc(overviewStatusLabel(status))}</span>
+          ${pending.length > 0 ? `<span class="badge approval-count">待审批 ${esc(pending.length)}</span>` : ""}
+        </div>
+      </div>
+      <div class="overview-title">${esc(e.title || "未命名会话")}</div>
+      ${e.cwd ? `<div class="sub muted overview-cwd" title="${esc(e.cwd)}">${esc(e.cwd)}</div>` : `<div class="sub muted">未记录项目路径</div>`}
+      <div class="overview-meta muted">
+        ${progressText ? `<span>进度：${esc(progressText)}</span>` : `<span>暂无进度计数</span>`}
+        <span>最后活动 ${esc(relative || "未知")}</span>
+      </div>
+    </div>
+    ${pending.length > 0 ? `<div class="overview-approvals"><div class="local-approval"><span class="alert-mark">!</span>待审批 ${esc(pending.length)} 项</div>${approvalsHtml}</div>` : ""}
+    <div class="overview-card-actions">
+      <button type="button" class="ghost" ${attrs}>${esc(actionLabel)}</button>
+    </div>
+  </article>`;
 }

@@ -10,6 +10,7 @@ import {
   approvalRiskLabel,
   approvalStatusLabel,
   blockedReasonLabel,
+  buildAskUserAnswers,
   buildHostList,
   capabilityEntries,
   capabilitySummary,
@@ -25,7 +26,9 @@ import {
   messageHtml,
   messageStatusLabel,
   isNearMessagesBottom,
+  parseAskUserQuestion,
   pendingApprovalsForSession,
+  resolveAskAnswer,
   sessionActions,
   sessionCardHtml,
   sessionNeedsUser,
@@ -641,4 +644,127 @@ test("sessionCardHtml shows priority, pending badge, capabilities and escapes fi
   assert.match(html, /渲染：近似输出/);
   assert.match(html, /&lt;title&gt;/);
   assert.doesNotMatch(html, /<title>/);
+});
+
+test("AskUserQuestion renders options, collects answers and degrades malformed input", () => {
+  const now = 2_000_000_000_000;
+  const approval = {
+    approvalId: "a_ask",
+    sessionId: "s1",
+    tool: "AskUserQuestion",
+    command: JSON.stringify({ questions: [{ question: "选择部署环境？" }] }),
+    risk: "low",
+    status: "pending",
+    revision: 1,
+    expiresAt: now + 60_000,
+    questions: [
+      {
+        question: "选择部署环境？",
+        header: "部署",
+        multiSelect: false,
+        options: [
+          { label: "测试环境", description: "staging" },
+          { label: "生产环境", description: "production" },
+        ],
+      },
+      {
+        question: "需要哪些检查？",
+        header: "检查",
+        multiSelect: true,
+        options: [{ label: "lint", description: "静态检查" }, { label: "test" }],
+      },
+    ],
+  };
+  const buttons = approvalButtons(approval, now);
+  assert.deepEqual(
+    buttons.map((b) => b.action),
+    ["submit-answers", "reject"],
+  );
+  const parsed = parseAskUserQuestion(approval);
+  assert.equal(parsed.valid, true);
+  assert.equal(parsed.questions.length, 2);
+  assert.equal(parsed.questions[1].multiSelect, true);
+
+  const html = approvalCardHtml(approval, now);
+  assert.match(html, /部署/);
+  assert.match(html, /选择部署环境？/);
+  assert.match(html, /测试环境/);
+  assert.match(html, /staging/);
+  assert.match(html, /type="radio"/);
+  assert.match(html, /type="checkbox"/);
+  assert.match(html, /多选/);
+  assert.match(html, /ask-other-input/);
+  assert.match(html, /data-action="submit-answers"/);
+  assert.match(html, /data-action="reject"/);
+  assert.doesNotMatch(html, /always_allow/);
+  assert.doesNotMatch(html, /"questions"/);
+
+  const answers = buildAskUserAnswers(parsed.questions, [
+    { selected: ["测试环境"], other: "" },
+    { selected: ["lint", "test"], other: "手工验收" },
+  ]);
+  assert.equal(answers.ok, true);
+  assert.deepEqual(answers.answers, {
+    "选择部署环境？": "测试环境",
+    "需要哪些检查？": "lint, test, 手工验收",
+  });
+  assert.equal(
+    resolveAskAnswer({ options: [{ label: "A" }], multiSelect: false }, ["A"], "自己写"),
+    "自己写",
+  );
+  const missing = buildAskUserAnswers(parsed.questions, [{ selected: [], other: "" }, {}]);
+  assert.equal(missing.ok, false);
+  assert.deepEqual(missing.missing, [0, 1]);
+
+  const legacy = parseAskUserQuestion({
+    tool: "AskUserQuestion",
+    command: JSON.stringify({ questions: [{ question: "旧格式" }] }),
+  });
+  assert.equal(legacy.valid, true);
+  const legacyHtml = approvalCardHtml(
+    {
+      approvalId: "a_legacy",
+      sessionId: "s1",
+      tool: "AskUserQuestion",
+      command: JSON.stringify({ questions: [{ question: "旧格式" }] }),
+      risk: "low",
+      status: "pending",
+      revision: 1,
+      expiresAt: now + 60_000,
+    },
+    now,
+  );
+  assert.match(legacyHtml, /旧格式/);
+  assert.doesNotMatch(legacyHtml, /"questions"/);
+
+  const broken = {
+    approvalId: "a_broken",
+    sessionId: "s1",
+    tool: "AskUserQuestion",
+    command: '{"questions": [bad',
+    risk: "low",
+    status: "pending",
+    revision: 1,
+    expiresAt: now + 60_000,
+  };
+  const brokenHtml = approvalCardHtml(broken, now);
+  assert.match(brokenHtml, /ask-degraded/);
+  assert.match(brokenHtml, /问题内容无法解析/);
+  assert.match(brokenHtml, /data-action="reject"/);
+  assert.doesNotMatch(brokenHtml, /submit-answers/);
+  assert.doesNotMatch(brokenHtml, /"questions"|\[bad/);
+});
+
+test("mobile app submits AskUserQuestion answers through core.approve", () => {
+  const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  assert.match(app, /parseAskUserQuestion/);
+  assert.match(app, /buildAskUserAnswers/);
+  assert.match(app, /collectMobileAskAnswers/);
+  assert.match(app, /submitAskAnswers/);
+  assert.match(app, /action === "submit-answers"/);
+  assert.match(app, /core\.approve\(approvalId, extra\?\.answers \? \{ answers: extra\.answers \} : undefined\)/);
+  assert.match(app, /请回答全部问题后再提交/);
+  assert.match(css, /\.ask-options/);
+  assert.match(css, /\.ask-degraded/);
 });

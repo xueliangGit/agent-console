@@ -1,3 +1,5 @@
+import type { AskUserQuestionItem } from "@agent-console/protocol";
+
 export interface LocalSessionApprovalInfo {
   approvalId: string;
   sessionId: string;
@@ -10,6 +12,8 @@ export interface LocalSessionApprovalInfo {
   createdAt: number;
   reason?: string;
   decidedOn?: string;
+  questions?: AskUserQuestionItem[];
+  answers?: Record<string, string>;
 }
 
 export interface LocalExternalSessionOverlay {
@@ -120,11 +124,23 @@ export interface LocalSessionScanError {
   message: string;
 }
 
+export interface LocalSessionStatusCounts {
+  total: number;
+  running: number;
+  waiting_approval: number;
+  waiting_input: number;
+  idle: number;
+  unknown: number;
+  stale: number;
+  external: number;
+}
+
 export interface LocalSessionScanResult {
   generatedAt: number;
   sessions: LocalSession[];
   errors: LocalSessionScanError[];
   counts: Record<string, number>;
+  statusCounts?: LocalSessionStatusCounts;
   partial: boolean;
   total: number;
   returned: number;

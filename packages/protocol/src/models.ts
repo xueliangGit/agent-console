@@ -163,6 +163,21 @@ export const ApprovalStatusSchema = z.enum([
 ]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 
+export const AskUserQuestionOptionSchema = z.object({
+  label: z.string().min(1),
+  description: z.string().default(""),
+  preview: z.string().optional(),
+});
+export type AskUserQuestionOption = z.infer<typeof AskUserQuestionOptionSchema>;
+
+export const AskUserQuestionItemSchema = z.object({
+  question: z.string().min(1),
+  header: z.string().default(""),
+  options: z.array(AskUserQuestionOptionSchema).default([]),
+  multiSelect: z.boolean().default(false),
+});
+export type AskUserQuestionItem = z.infer<typeof AskUserQuestionItemSchema>;
+
 export const ApprovalSchema = z.object({
   approvalId: z.string().min(1),
   sessionId: z.string().min(1),
@@ -176,6 +191,8 @@ export const ApprovalSchema = z.object({
   decidedOn: z.string().optional(),
   decidedBy: z.string().optional(),
   reason: z.string().optional(),
+  questions: z.array(AskUserQuestionItemSchema).optional(),
+  answers: z.record(z.string(), z.string()).optional(),
 });
 export type Approval = z.infer<typeof ApprovalSchema>;
 
@@ -423,6 +440,7 @@ export const CommandSchema = z.discriminatedUnion("action", [
     args: z.object({
       approvalId: z.string().min(1),
       expectedRevision: z.number().int().positive().optional(),
+      answers: z.record(z.string(), z.string()).optional(),
     }),
   }),
   z.object({

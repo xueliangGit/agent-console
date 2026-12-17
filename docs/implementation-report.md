@@ -8,11 +8,11 @@
 
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |
-| M0 | 协议 v1 模型、统一信封、bootstrap/resync、8 命令动作、审批/事件/错误码契约 | 已完成（19 契约测试） |
-| M1 | Host Agent：状态 reducer、SQLite 存储、CommandRunner/审批/放行规则、Claude（hooks + stream-json）与 PTY 适配器、本地网关、debug-web | 已完成（71 测试） |
+| M0 | 协议 v1 模型、统一信封、bootstrap/resync、8 命令动作、审批/事件/错误码契约 | 已完成（21 契约测试） |
+| M1 | Host Agent：状态 reducer、SQLite 存储、CommandRunner/审批/放行规则、Claude（hooks + stream-json）与 PTY 适配器、本地网关、debug-web | 已完成（110 测试） |
 | M2 | 云端网关：Host 注册/配对鉴权、多主机聚合、命令路由与 relay、事件环/resync、memory/Redis 状态、SQLite/PostgreSQL 持久化、静态托管 PWA/SDK | 已完成（48 测试） |
 | M3 | 移动端 PWA：连接/配对、主机/会话列表、流式聊天、审批卡片（高危长按）、停止/继续/新建、连接状态、适配器能力、PWA 安装、加密凭据 | 已完成（22 单测 + 静态托管冒烟） |
-| M4 | `packages/core-sdk`：seq 连续性、final 覆盖 delta、乐观更新、16ms 微批、命令幂等键与重试、重连/resync、离线缓存；本地 Host 托管移动端静态与 SDK | 已完成（100 测试） |
+| M4 | `packages/core-sdk`：seq 连续性、final 覆盖 delta、乐观更新、16ms 微批、命令幂等键与重试、重连/resync、离线缓存；本地 Host 托管移动端静态与 SDK | 已完成（101 测试） |
 
 其他交付：
 
@@ -29,7 +29,7 @@
 - `src/models.ts`：Host/Session/Event/Command/Approval/AllowRule/Capabilities/通知等 zod 模型；会话七状态迁移（starting/idle/running/waiting_approval/waiting_input/done/failed）与 Host online/offline；错误码全集；审批 TTL 默认 8 分钟、always_allow 24 小时、事件环 200 条等常量。
 - `src/messages.ts`：统一信封 `{v:1,type,id,ts,payload}`，支持 `hello/hello.ok/event/command/ack/ping/pong/error/snapshot`；版本不符返回 `protocol_mismatch` 不静默降级；补充 `message.final.payload.interrupted`（流式消息被 stop/退出中断的终态标记）；`snapshot` 消息用于 Host 向网关上报主机与审批快照（含 allowRules）；`BootstrapSnapshotSchema`/`ResyncResponseSchema`/`SnapshotPayloadSchema` 均包含 allowRules；错误码新增 `seq_gap`。
 - `src/identity.ts`：`sessionId`（`s_` + base32）、用户 `messageId`（`u_`）、projectId（git remote 归一化 sha256，失败回退路径）、路径归一化与标题生成。
-- 契约测试 19 个，覆盖模型默认值、状态迁移、全部 Event/Command/信封往返、非法输入拒绝、bootstrap/resync 与标识函数。
+- 契约测试 21 个，覆盖模型默认值、状态迁移、全部 Event/Command/信封往返、非法输入拒绝、bootstrap/resync 与标识函数、Approval questions/answers、AskUserQuestion 选项 schema 与 approve answers 命令。
 
 ### 2.2 Host Agent `host-agent`（`@agent-console/host-agent`）
 
@@ -41,7 +41,7 @@
 - `src/uplink/local-gateway.ts`：本地 HTTP `/api/health`、`/api/probes`、`/api/bootstrap`、`/api/resync`、`/sdk/core-sdk.js`、静态文件与 SPA 回退（防目录穿越）、`/ws` 客户端握手/命令/事件/session.update/心跳与静默断开；`/api/probes` 返回适配器 `{id,displayName,capabilities,probe,discovered}` 供移动端展示能力（不硬编码名称）；`sdkBundlePath` 可配置（默认 `packages/core-sdk/dist/browser/core-sdk.js`），未构建返回 404 文案。本地鉴权：使用 `AGENT_CONSOLE_LOCAL_TOKEN` 或每次启动随机生成 token；无论固定或随机，启动时都会把当前 token 写入 `<dataDir>/local-token`（mode 0600），固定值不自动轮换，随机值每次重启变化；HTML 页面注入同值 `<meta name="agent-console-local-token">`（属性值转义 `& " ' < >`），`/api/probes`、`/api/bootstrap`、`/api/resync`、`/ws` 校验 Bearer/`x-agent-console-token`/`?token=`，`/api/health` 与静态资源无需 token；所有请求校验 Host 头与 Origin：Host 头仅信任 `localhost`/`127.0.0.1`/`::1`/绑定地址（忽略 `0.0.0.0`/`::`）与 `AGENT_CONSOLE_ALLOWED_ORIGINS` 主机名（不再信任任意 IP），Origin 允许同源或 allowed origins，不满足 403；CORS 仅对可信 Origin 生效。
 - `src/uplink/cloud-link.ts`（M3 新增）：Host 主动出站链路：`POST /api/host/register`（带 `x-enroll-secret`）换取 hostToken，mode 0600 保存到 `cloud-credentials.json`；WSS `/ws` hello（role=host, token, lastSeq, resume）；Host 事件 200ms 合批发送、等待网关 ack、断线未确认事件回退重发；`handleAck` 解析 `accepted`/`deduped`/`invalid`，仅当 `ok` 且 `accepted + deduped + invalid >= batch.length` 时删除 outbox（`invalid > 0` 记录“网关拒绝了 N 个无效事件，已丢弃该批 outbox”日志，`ok` 但未覆盖整批记录日志并保留 outbox 等待重发），收到 `seq_gap` 时删除该批并按 `error.details.gaps` 的 `lastSeq` 调用本地 `replayEvents` 重放（网关已先广播该批已接受事件，重放按会话 seq 去重；本地环无法覆盖时保留降级日志），其他非 ok 保留 outbox 以便重连重发；快照节流上报（host + approvals + allowRules）；每 10 秒及 hello 后主动上传 `pairing.json` 当前 6 位配对码（配对码仅在文件缺失/过期/hostId 变化时按需重新生成，不自动定时轮换）；心跳 ping/pong（默认 20s ±5s jitter，3 个周期静默超时）、指数退避重连（1s→60s 带抖动）、401 时强制重新注册、`host_revoked` 设置 revoked 标志后停止重连/心跳/上报并进入 `auth_error`；收到 `hello.ok.replay` 时调用本地 `getEvents(sessionId, afterSeq)` 补发，若本地事件环无法覆盖网关缺口则记录含“无法覆盖网关缺口…降级”的日志并等待后续快照/resync。
 - `src/config.ts` / `main.ts`：单实例锁（host.lock.json 防重复启动；陈旧锁通过 rename 为唯一 claim 文件后校验内容/进程存活并原子恢复并发新锁，避免误删新锁；`linkSync` 恢复失败时记录日志并保留 claim 副本，仅安全的 `EEXIST && !claimedAlive` 才解除 claim，避免删除活跃锁副本；release 校验 pid/startedAt/hostId）、`pairing.json`（0600，5 分钟有效，按需生成不自动轮换）、hostId 持久化、适配器启动探测/日志；新增 `AGENT_CONSOLE_SDK_BUNDLE`、`AGENT_CONSOLE_LOCAL_TOKEN`、`AGENT_CONSOLE_ALLOWED_ORIGINS`、`AGENT_CONSOLE_CHANNEL`（stable|beta）、`AGENT_CONSOLE_HEARTBEAT_MS`、`AGENT_CONSOLE_DB`（默认 `<dataDir>/host.sqlite`）等配置；透传 `sdkBundlePath`；`dist/main.js` 可直接启动（支持 `pnpm build` 后由 systemd/LaunchAgent 以 Node 直接运行）。
-- 测试 71 个：reducer 7、CommandRunner/审批 17（含 initialPrompt/send_message 投递失败不落用户消息、allow 规则按审批会话作用域且字面匹配/不解释旧正则）、SessionStore 2、LocalGateway 9（含移动端静态壳/SDK/探针/SPA 回退/防穿越、本地 token 鉴权、Host/Origin 严格校验与 token 属性转义）、PTY 4（含转义/控制字符清理）、mock CLI 端到端 10（含 thinking 忽略、delayed init 不提前 idle、stop 去重与 interrupted 收尾）、单实例锁 6（含并发恢复与 link 失败保留 claim 副本）、cloud-link 1（ack 未完全确认保留 outbox / invalid 丢弃 / 全覆盖删除）、adapters-extended 15（覆盖 cbc/qodercli/agy/dsh/opencode/codex/gemini、流式 ID 对齐、参数与事件兼容、raw 诊断日志）。
+- 测试 110 个：reducer 7、CommandRunner/审批 18（含 initialPrompt/send_message 投递失败不落用户消息、外部终端/本机只读会话 send_message 清晰拒绝、allow 规则按审批会话作用域且字面匹配/不解释旧正则）、SessionStore 2、LocalGateway 11（含移动端静态壳/SDK/探针/SPA 回退/防穿越、本地 token 鉴权、Host/Origin 严格校验与 token 属性转义、外部会话 overlay 合并/分页/CLI 过滤与 statusCounts 汇总一致）、PTY 4（含转义/控制字符清理）、mock CLI 端到端 11（含 thinking 忽略、delayed init 不提前 idle、stop 去重与 interrupted 收尾、AskUserQuestion PreToolUse updatedInput 答案往返与拒绝）、单实例锁 6（含并发恢复与 link 失败保留 claim 副本）、cloud-link 1（ack 未完全确认保留 outbox / invalid 丢弃 / 全覆盖删除）、local-sessions 14（8 个 CLI 只读扫描、8 个 CLI 的 statusCounts 汇总与分页一致）、ask-user-question 4（归一化/摘要/答案校验、禁止 always_allow 与畸形降级）、adapters-extended 15（覆盖 cbc/qodercli/agy/dsh/opencode/codex/gemini、流式 ID 对齐、参数与事件兼容、raw 诊断日志）、external-hooks 17（发现文件/token 0600、鉴权与 Origin 校验、PermissionRequest/PreToolUse 登记聚合、AskUserQuestion updatedInput 输出、允许/拒绝/always_allow、TTL 过期回落、overlays 合并，外部 forwarder 不可达/超时无输出、端到端决定、Ask updatedInput、settings 安装/合并/幂等/卸载与保留已有字段/权限/无效 JSON 不改写）。
 
 ### 2.3 云端网关 `packages/gateway`（`@agent-console/gateway`）
 
@@ -69,11 +69,11 @@
   - 缓存：`cache` 适配器（restore/flush/clear，过滤乐观消息/审批），恢复后重连 resync 使用缓存游标；防抖保存、失败吞掉、释放定时器。
 - `src/url.ts` + `src/pair.ts`：`normalizeBaseUrl`（补协议、去 `/ws` 与尾斜杠）、`pairDevice`（POST `/api/pair`，可带旧令牌轮换，错误转换为 `CoreActionError`）。
 - 构建：`scripts/build.mjs` 用 esbuild 输出浏览器 IIFE `dist/browser/core-sdk.js`（全局 `CoreSDK`，target es2020/safari15，带 sourcemap），供网关与本地 Host 直接托管。
-- 测试 100 个（7 文件）：连接/鉴权 20（含 4003 `host revoked` 保留 token 与跳过 auth_required）、事件与批处理 23、动作/乐观更新 17、审批 12、重连/命令重试/心跳 9、缓存 5、工具函数 14。
+- 测试 101 个（7 文件）：连接/鉴权 20（含 4003 `host revoked` 保留 token 与跳过 auth_required）、事件与批处理 23、动作/乐观更新 17、审批 13（含 approve 透传 answers 与 AskUserQuestion 禁止 always_allow）、重连/命令重试/心跳 9、缓存 5、工具函数 14（含 Ask canAlwaysAllow=false、外部终端/只读 canSend=false）。
 
 ### 2.5 移动端 PWA `skins/mobile-web`
 
-- `public/ui-logic.js`：纯函数 UI 逻辑层，便于单元测试与复用：HTML 转义、状态/审批状态/风险/角色/步骤/消息状态中文标签、会话优先级与排序（等待审批/等待输入优先，失败其次，运行/空闲/完成/归档靠后，存在 pending 审批直接提升到最前）、审批排序（high→medium→low 再时间）、主机列表构建与合并、连接状态信息、审批按钮生成（高危仅批准长按 + 拒绝；低/中风险批准/拒绝/总是允许；过期/已处理禁用）、审批卡片与高危全屏弹窗 HTML（内层 `role="dialog" aria-modal="true"`）、长按状态机 `createLongPressMachine`（默认 1500ms，start/update/cancel 进度与完成回调）、允许规则状态与渲染 `allowRuleStatus`/`allowRulesHtml`（active 优先、显示 tool/commandPattern/到期倒计时或已撤销/已过期、仅 active 提供撤销按钮、支持会话作用域与全局 view）、流式消息跟底逻辑 `messageClassName`/`isNearMessagesBottom`/`createFollowBottomController`（新消息时仅在接近底部或用户未上滑时自动滚底，上滑查看历史保持位置）、能力标签与摘要（从 capabilities/probes 推导，固定映射中文说明）、会话动作可用性、消息渲染（流式光标、interrupted、optimistic、`data-status`）、时间/短路径、主机状态、会话卡片（优先级、待办/未读徽标、标签、阻塞/危险/缺口、能力 chips、时间与模型）。
+- `public/ui-logic.js`：纯函数 UI 逻辑层，便于单元测试与复用：HTML 转义、状态/审批状态/风险/角色/步骤/消息状态中文标签、AskUserQuestion `normalizeAskQuestions`/`parseAskUserQuestion`/`resolveAskAnswer`/`buildAskUserAnswers`/`mobileAskQuestionsHtml`（问题/选项/多选/其他自由文本/畸形 JSON 降级）、会话优先级与排序（等待审批/等待输入优先，失败其次，运行/空闲/完成/归档靠后，存在 pending 审批直接提升到最前）、审批排序（high→medium→low 再时间）、主机列表构建与合并、连接状态信息、审批按钮生成（高危仅批准长按 + 拒绝；低/中风险批准/拒绝/总是允许；过期/已处理禁用）、审批卡片与高危全屏弹窗 HTML（内层 `role="dialog" aria-modal="true"`）、长按状态机 `createLongPressMachine`（默认 1500ms，start/update/cancel 进度与完成回调）、允许规则状态与渲染 `allowRuleStatus`/`allowRulesHtml`（active 优先、显示 tool/commandPattern/到期倒计时或已撤销/已过期、仅 active 提供撤销按钮、支持会话作用域与全局 view）、流式消息跟底逻辑 `messageClassName`/`isNearMessagesBottom`/`createFollowBottomController`（新消息时仅在接近底部或用户未上滑时自动滚底，上滑查看历史保持位置）、能力标签与摘要（从 capabilities/probes 推导，固定映射中文说明）、会话动作可用性、消息渲染（流式光标、interrupted、optimistic、`data-status`）、时间/短路径、主机状态、会话卡片（优先级、待办/未读徽标、标签、阻塞/危险/缺口、能力 chips、时间与模型）。
 - `public/credential-store.js`：IndexedDB（`agent-console-mobile`）三 store（`keys`/`credentials`/`cache`）；WebCrypto AES-GCM 256 加密云端凭据，加密密钥为非导出 `CryptoKey` 存于 `keys`，随机 12 字节 IV；按归一化 baseUrl 存取/清除；`createCacheAdapter` 实现 core-sdk 缓存适配器；`localStorage` 仅保存非敏感设置（mode、cloudUrl、localUrl、clientName、clientId），不保存 token；`secureStorageAvailable()` 检测安全上下文与能力。
 - `public/app.js`：应用控制器：
   - 启动：加载设置、生成 clientId、预填云端/本机地址（本地/回环默认本机模式）、读取 HTML meta 中的本地 token、注册 `/sw.js`（安全上下文）、core-sdk 缺失时明确提示 `pnpm build`、自动恢复加密云端凭据或上次本地模式，否则展示连接页。
@@ -88,11 +88,15 @@
   - 全部动态文本经 `escapeHtml`/属性转义；事件统一委托；保留核心 d.ts 之外的浏览器兼容写法（无构建步骤，原生 ES module）。
 - `public/index.html`、`public/styles.css`：移动优先深色界面、安全区适配、固定 100dvh 布局（html/body/.app 锁高、`overscroll-behavior:none`、各区域 max-height 内部滚动、消息区唯一滚动容器）、主机横向滚动 tab、优先级边框、审批卡片与全屏红色高危 modal（高对比红底、命令块自动换行防横向溢出）、长按光环按钮（`touch-action:none`、pointer capture）、流式光标闪烁、消息气泡 pre-wrap 换行、输入框 16px 防缩放、桌面最大宽度 720px、Toast、modal 卡片。
 - PWA：`public/manifest.webmanifest`（standalone、竖屏、主题色、192/512 图标，512 maskable）、`public/icons/icon-192.png`/`icon-512.png`、`public/sw.js`（缓存外壳 `agent-console-shell-v1`，安装 skipWaiting、激活清理旧缓存 + clients.claim；不缓存 `/api/`、`/ws`、`/healthz`；`/sdk/` 网络优先回退缓存；导航网络优先回退 index；其余同源静态 cache-first）。
-- 测试 22 个（`test/ui-logic.test.mjs`，node:test）：转义、会话优先级/排序/待办优先、主机列表、连接信息、审批风险/过期/倒计时、按钮组合（高危/低中/过期/状态）、审批卡片与高危 modal HTML 转义与 aria-modal、长按状态机（进度、取消、完成、边界）、允许规则状态/倒计时/撤销按钮渲染、流式消息跟底控制器（接近底部跟随、上滑保持、恢复底部）、能力标签/摘要/chips、会话动作、短路径、消息/会话卡片渲染、审批状态标签、固定 100dvh 布局与全屏红色高危 CSS/HTML 静态检查、app.js 接线（本地 token/meta、setCredentials tokenExpiresAt、连接错误清理、撤销规则、滚动保持与跟底控制）。`pnpm --filter @agent-console/mobile-web test` 同时进行 `node --check` 语法检查。
+- 测试 24 个（`test/ui-logic.test.mjs`，node:test）：转义、会话优先级/排序/待办优先、主机列表、连接信息、审批风险/过期/倒计时、按钮组合（高危/低中/过期/状态）、审批卡片与高危 modal HTML 转义与 aria-modal、长按状态机（进度、取消、完成、边界）、允许规则状态/倒计时/撤销按钮渲染、流式消息跟底控制器（接近底部跟随、上滑保持、恢复底部）、能力标签/摘要/chips、会话动作、短路径、消息/会话卡片渲染、审批状态标签、固定 100dvh 布局与全屏红色高危 CSS/HTML 静态检查、AskUserQuestion 选项/多选/其他/畸形降级与 `core.approve` answers 提交接线、app.js 接线（本地 token/meta、setCredentials tokenExpiresAt、连接错误清理、撤销规则、滚动保持与跟底控制）。`pnpm --filter @agent-console/mobile-web test` 同时进行 `node --check` 语法检查。
 
 ### 2.6 调试台 `skins/debug-web`
 
-保持 M1 的调试台功能（流式 50ms 节流渲染、用户消息气泡、草稿/焦点保留、高危审批保护、规则撤销、resume messageId 不复用、interrupted 终态等），13 个 `ui-logic`/静态接线单测通过；作为 Host 默认静态目录，不影响移动端 PWA。新建会话项目路径默认留空并带 placeholder、校验必填并记住上次成功使用的本机路径；会话 `session.ended` 的 reason/exitCode/summary 在详情与消息流展示；failed 且无 `nativeKey` 的会话禁用 resume 并提示「该会话没有 nativeKey（启动即失败），请修正后新建会话」。
+保持 M1 的调试台功能（流式 50ms 节流渲染、用户消息气泡、草稿/焦点保留、高危审批保护、规则撤销、resume messageId 不复用、interrupted 终态等），34 个 `ui-logic`/静态接线单测通过；作为 Host 默认静态目录，不影响移动端 PWA。新建会话项目路径默认留空并带 placeholder、校验必填并记住上次成功使用的本机路径；会话 `session.ended` 的 reason/exitCode/summary 在详情与消息流展示；failed 且无 `nativeKey` 的会话禁用 resume 并提示「该会话没有 nativeKey（启动即失败），请修正后新建会话」。
+
+- **AskUserQuestion 全链路**：debug-web 与移动端均解析 `AskUserQuestion` 的 `questions`（`question`/`header`/`options[].label/description`/`multiSelect`），渲染真实选项 UI 而非原始 JSON，支持单选、多选（labels 以 `", "` 连接）与「其他」自由文本，畸形 JSON 安全降级；批准时提交 `answers: Record<questionText,string>`，不支持「总是允许」。Host 审批管理器保存 questions/answers、强制 low 风险并跳过 allow rule；Claude PreToolUse hook 输出 `{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"allow",updatedInput}}`，外部终端 PermissionRequest 输出 `{hookSpecificOutput:{hookEventName:"PermissionRequest",decision:{behavior:"allow",updatedInput}}}`，`updatedInput` 保留原 `questions` 并附带 `answers`，拒绝路径与超时回落保持不变。最近审批记录清洗 raw JSON 为可读问题/选项与答案并展示拒绝原因。
+- **默认中控台总览**：页面顶部 `中控台 | 单会话` 两个 Tab，默认进入中控台；汇总卡片展示总会话数、运行中、等待审批（高亮）、空闲、失败/异常、残留及 CLI/外部终端分布；合并 Host 会话、`/api/local-sessions` 本机发现（只读元数据）与外部终端 hook 会话并按待审批→运行中→最近活动排序；卡片展示 CLI 徽标、来源、标题、cwd、状态、进度、最后活动与待审批数量，支持直接审批与 AskUserQuestion 选项回答；点击 Host 条目进入会话、本机发现条目可导入/续聊、外部终端条目进入详情。支持状态/CLI/标题+cwd 搜索筛选、自动刷新不打断输入、手动刷新；本机会话千条规模使用服务端 `statusCounts` 保证汇总准确，每次按 50/100 分页加载更多。原有单会话视图与全部入口保留。
+- **外部终端只读发送态**：外部终端会话详情禁用并隐藏发送输入与蓝色「发送 send_message」按钮，显示明确原因「外部终端会话不在控制台托管，不能发消息，仅转发审批」；本机发现只读会话提示先导入/续聊；`send_message` 服务端同样返回清晰 `invalid_command` 错误，Host 会话可正常发送不受影响。
 
 ## 3. 部署与运维交付
 
@@ -105,7 +109,7 @@
 
 ```bash
 pnpm typecheck       # 全部 7 个 workspace 包通过（tsc --noEmit 或 node --check）
-pnpm test            # 290 用例全部通过（含桌面端 17 个 node:test；另有桌面 Rust 48 个单元测试）
+pnpm test            # 355 用例全部通过（含桌面端 17 个 node:test；另有桌面 Rust 48 个单元测试）
 pnpm build           # protocol / host-agent / gateway / core-sdk（含浏览器 IIFE）构建通过
 pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent 名称
 ```
@@ -114,12 +118,12 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 
 | 包 | 测试数 | 覆盖重点 |
 | --- | --- | --- |
-| `@agent-console/protocol` | 19 | 模型/状态迁移/信封闭环/标识/同步契约（含 allowRules 快照/resync 与 seq_gap 错误码） |
-| `@agent-console/host-agent` | 71 | reducer、CommandRunner 幂等持久化/并发/审批与用户消息落盘时机、allow 规则固定审批会话且命令字面匹配（不解释旧正则）、SessionStore 持久化与 200 环/allowRules、LocalGateway HTTP/WS/心跳/本地 token 与 Host/Origin 严格校验/token 转义/移动端静态与 SDK/probes/SPA/防穿越、PTY、mock CLI 端到端（hooks/审批/拒绝/always_allow/撤销/diff/stop/resume/interrupted/dangerMode）、单实例锁陈旧接管/并发恢复/link 失败保留 claim 副本、cloud-link ack/outbox 结算（含 invalid 与未完全确认）、新增 7 个 CLI 适配器 |
+| `@agent-console/protocol` | 21 | 模型/状态迁移/信封闭环/标识/同步契约（含 allowRules 快照/resync 与 seq_gap 错误码、Approval questions/answers、AskUserQuestion 选项 schema、approve answers） |
+| `@agent-console/host-agent` | 110 | reducer、CommandRunner 幂等持久化/并发/审批与用户消息落盘时机/外部终端与只读会话 send_message 拒绝、allow 规则固定审批会话且命令字面匹配（不解释旧正则）、SessionStore 持久化与 200 环/allowRules、LocalGateway HTTP/WS/心跳/本地 token 与 Host/Origin 严格校验/token 转义/移动端静态与 SDK/probes/SPA/防穿越/外部会话 overlay 与 statusCounts、PTY、mock CLI 端到端（hooks/审批/拒绝/always_allow/撤销/diff/stop/resume/interrupted/dangerMode/AskUserQuestion updatedInput 往返）、单实例锁陈旧接管/并发恢复/link 失败保留 claim 副本、cloud-link ack/outbox 结算（含 invalid 与未完全确认）、local-sessions 8 CLI 只读扫描与 statusCounts、ask-user-question 归一化/答案校验/禁止 always_allow/畸形降级、新增 7 个 CLI 适配器、外部 hooks Ask updatedInput 与 forwarder |
 | `@agent-console/gateway` | 48 | token/pairing 校验、MemoryStateStore 全能力（含 append 枚举）、SQLite 持久化与 PG schema 形状（含 allow_rules 与 listApprovals/listAllowRules 空主机过滤）、网关鉴权/配对/限流/撤销/管理员 host 吊销与跨实例 relay 客户端通知/空主机 resync 返空 delta 不泄露/WS/命令路由/审批/心跳/resync 与 replay/审批上限、HostCloudLink 出站注册-配对-bootstrap-命令-事件集成、断线重连与凭证恢复、缺口降级、seq_gap 重放补齐 |
-| `@agent-console/core-sdk` | 100 | 连接/鉴权与本地 token、4003 `host revoked` 保留 token 且跳过 auth_required、seq 连续性/乱序缓冲/resync 缺口与 lastSeq/serverLastSeq 分离、消息投影（final 覆盖/interrupted/乐观替换）、16ms 微批、乐观更新与回滚、审批乐观/冲突/过期、重连退避/心跳/hello 超时、超时后显式 retry 复用幂等键与 120s 指纹/默认新 key/过期清理、allowRules 权威替换与合并、缓存恢复/保存、URL/pair 工具 |
-| `@agent-console/mobile-web` | 22 | ui-logic 排序/优先级、审批按钮与风险、高危弹窗 HTML/aria-modal、长按状态机、允许规则展示与撤销、流式消息上滑跟底控制器、能力标签、消息/会话卡片转义渲染、固定布局与全屏红屏 CSS 静态检查、app.js 接线；`node --check` |
-| `@agent-console/debug-web` | 13 | 流式合并、历史保留、用户消息顺序、interrupted、审批按钮、节流器、ended 原因摘要、failed 无 nativeKey 禁 resume、项目路径空默认与 localStorage 记忆、失败原因渲染；`node --check` |
+| `@agent-console/core-sdk` | 101 | 连接/鉴权与本地 token、4003 `host revoked` 保留 token 且跳过 auth_required、seq 连续性/乱序缓冲/resync 缺口与 lastSeq/serverLastSeq 分离、消息投影（final 覆盖/interrupted/乐观替换）、16ms 微批、乐观更新与回滚、审批乐观/冲突/过期/Ask answers 透传与禁止 always_allow、外部终端/只读 canSend、重连退避/心跳/hello 超时、超时后显式 retry 复用幂等键与 120s 指纹/默认新 key/过期清理、allowRules 权威替换与合并、缓存恢复/保存、URL/pair 工具 |
+| `@agent-console/mobile-web` | 24 | ui-logic 排序/优先级、审批按钮与风险、高危弹窗 HTML/aria-modal、长按状态机、允许规则展示与撤销、AskUserQuestion 选项/多选/其他/畸形降级与 answers 提交、流式消息上滑跟底控制器、能力标签、消息/会话卡片转义渲染、固定布局与全屏红屏 CSS 静态检查、app.js 接线；`node --check` |
+| `@agent-console/debug-web` | 34 | 流式合并、历史保留、用户消息顺序、interrupted、审批按钮、节流器、ended 原因摘要、failed 无 nativeKey 禁 resume、项目路径空默认与 localStorage 记忆、失败原因渲染、AskUserQuestion 选项/多选/其他/畸形降级/审批历史清洗、外部终端只读发送禁用与原因、默认中控台总览聚合/排序/筛选/汇总/分页/卡片与 UI 接线；`node --check` |
 | `@agent-console/desktop` | 17 | 前端格式化/校验（网关 URL 格式、更新禁用文案）、Tauri 配置（macOS 11.0）、界面元素引用、资源校验（含 hooks 转发脚本）、三清单版本同步（`set-version.mjs`）与 release workflow 结构；`apps/desktop/src-tauri` 另有 48 个 Rust 单元测试（路径/配置读写校验与损坏备份、日志截取、健康/配对码、sidecar 进程组清理/hooks 校验与 Host PATH 前置内置 Node 目录、更新状态机与禁用文案、打开控制台 fallback 链、托盘宿主检测与关窗策略、内嵌控制台导航与自动显示） |
 
 额外真实进程冒烟（SQLite + memory 模式网关、Host + mock CLI、Host cloud-link、移动端静态目录 `skins/mobile-web/public`；以下为本地 token 鉴权改造前的记录，当前本地鉴权由 `host-agent/test/gateway.test.ts` 覆盖）：
@@ -128,7 +132,7 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 - 网关与本地 Host 的 `/`、`/sw.js`、`/manifest.webmanifest`、`/sdk/core-sdk.js` 均返回 200 且内容正确（SDK 82KB）；本地 `/api/probes` 返回 `claude, pty` 适配器（改造后需携带本地 token）。
 - Host 上报的 6 位配对码在网关 `/api/pair` 成功换取 Bearer token（TTL 7200s）；`/api/bootstrap` 返回 1 台 online 主机；坏 token 返回 401；调用 `/api/auth/revoke` 后原 token 立即 401。
 
-未在本环境执行的验证：浏览器/真机 UI 可视化与手势操作（移动端前两轮修复后待 Main 复测确认，重点为断网重连补齐、流式输出上滑保持、刷新后 allowRules 展示；第三轮定向复核为后端修复，浏览器终测同样待 Main 执行确认）、PWA 安装与 Service Worker 运行时；Redis/PostgreSQL/Docker 真实运行与多实例 relay 压测；真实 Claude Code CLI 真机链路（本环境未安装 `claude`）。
+未在本环境执行的验证：浏览器/真机 UI 可视化与手势操作（移动端前两轮修复后待 Main 复测确认，重点为断网重连补齐、流式输出上滑保持、刷新后 allowRules 展示、AskUserQuestion 选项交互与答案提交；第三轮定向复核为后端修复，浏览器终测同样待 Main 执行确认；debug-web 默认中控台总览、外部终端详情禁用发送态与历史审批清洗同样待 Main 浏览器复核）、PWA 安装与 Service Worker 运行时；Redis/PostgreSQL/Docker 真实运行与多实例 relay 压测；真实 Claude Code CLI 真机链路（本环境未安装 `claude`）。
 
 ## 5. 已知限制与未完成项
 
@@ -170,6 +174,6 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 - **资源随包分发（`scripts/prepare-host.mjs` + `verify-resources.mjs`）**：esbuild 打包 Host（external `node-pty`），复制 `host-agent/scripts/claude-hook-forwarder.mjs` 到 `resources/scripts/`（`claude.ts` 解析 `../../scripts/...` 必需）、node-pty 原生模块与 `node-addon-api`、debug-web/mobile-web 皮肤与 core-sdk 浏览器包，下载对应平台官方 Node 22.22.0 单二进制并进行 SHA256 校验（内置五平台官方值，支持 `AGENT_CONSOLE_NODE_SHA256`/`SHASUMS256.txt` 回退）；末尾强制校验 Node、Host 入口、hooks 脚本、node-pty `.node` 与皮肤/SDK 资源，`check:resources` 可独立执行。
 - **自动更新与 CI**：`plugins.updater` endpoint 指向 `https://github.com/xueliangGit/agent-console/releases/latest/download/latest.json`，pubkey 占位符待用户生成密钥后替换；release workflow 要求 tag 形如 `vX.Y.Z`，构建前用 `set-version.mjs` 同步 `tauri.conf.json`/`Cargo.toml`/`package.json` 版本（发版流程：改版本号→打 tag→push）；`ci.yml` 在 `pnpm build` 后执行 `prepare:host`/`check:resources` 再跑 Rust 测试；未配置签名时通过内联 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 关闭更新产物签名，不生成错误 cwd 的临时配置；`tauri-action@v0` 与 `actions/*@v4` 为浮动主版本（文档说明可 pin SHA），多 matrix 并行更新同一 Release/`latest.json` 的合并风险在 `docs/desktop-app.md` 说明；macOS runner 已随 GitHub 退役从 `macos-13`/`macos-14` 迁移为 `macos-15-intel`/`macos-15`。
 
-测试：Rust 48 个单元测试（`paths`/`config`/`logs`/`health`/`sidecar`/`update`/`browser`/`tray_host`，含进程组子进程清理、hooks 缺失、Host PATH 前置内置 Node 目录并去重保留既有追加目录、损坏配置备份、URL 校验、打开链路 fallback、托盘宿主判定与关窗策略）；桌面端 17 个 `node:test`（前端格式化/校验、Tauri 配置、资源校验、版本同步、workflow 结构与界面元素引用）与 `scripts/check.mjs` 检查；全仓 JS/TS 用例共 290 个全部通过。
+测试：Rust 48 个单元测试（`paths`/`config`/`logs`/`health`/`sidecar`/`update`/`browser`/`tray_host`，含进程组子进程清理、hooks 缺失、Host PATH 前置内置 Node 目录并去重保留既有追加目录、损坏配置备份、URL 校验、打开链路 fallback、托盘宿主判定与关窗策略）；桌面端 17 个 `node:test`（前端格式化/校验、Tauri 配置、资源校验、版本同步、workflow 结构与界面元素引用）与 `scripts/check.mjs` 检查；全仓 JS/TS 用例共 355 个全部通过。
 
 验证结果（本轮修复后重新打包）：Linux（Ubuntu 22.04 x64）本环境实测 `tauri build --bundles deb,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'` 成功，产物为 deb 66,950,874 字节（63.85 MiB，Installed-Size 206,469 KB ≈ 201.6 MiB）/ AppImage 138,258,936 字节（131.85 MiB）/ Rust 可执行文件 21,905,360 字节；`dpkg-deb -c` 核验包含 `resources/scripts/claude-hook-forwarder.mjs`、内置 Node 22.22.0、Host 入口、node-pty `pty.node`、皮肤与 SDK。安装 deb 后在 Xvfb 下冒烟：Host sidecar 启动、`/api/health` 与配对码正常；界面点击“打开控制台”经 fallback 由 `chromium --no-sandbox` 打开回环地址（URL 不含 token）；无托盘宿主的 `:1` 桌面关闭窗口最小化到任务栏并显示提示，不隐身；隔离 `:2` 带 systray 的桌面关闭窗口隐藏到托盘、托盘图标保持可见，托盘菜单可显示主窗口/退出并清理 Host；损坏配置备份并重写默认配置通过。未验证项：macOS/Windows 仅由 CI 配置构建，未在实机运行；自动更新签名密钥未配置，未实际执行远端下载/安装更新；真实 GNOME/KDE 桌面与开机自启未实测；详细步骤、大小与限制见 `docs/desktop-app.md`。
