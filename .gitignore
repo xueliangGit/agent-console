@@ -7,3 +7,7 @@ node_modules/
 *.sqlite-wal
 *.log
 .DS_Store
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/resources/
+apps/desktop/src-tauri/gen/
+apps/desktop/.cache/

@@ -1,0 +1,21 @@
+{
+  "name": "@agent-console/desktop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Agent Console 桌面应用（Tauri v2）",
+  "scripts": {
+    "typecheck": "node scripts/check.mjs",
+    "test": "node --test test/*.test.mjs",
+    "build": "node scripts/check.mjs",
+    "prepare:host": "node scripts/prepare-host.mjs",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "desktop:build": "node scripts/prepare-host.mjs && tauri build",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "esbuild": "^0.25.0"
+  }
+}

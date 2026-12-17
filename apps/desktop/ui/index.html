@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agent Console</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="logo">AC</div>
+          <div>
+            <h1>Agent Console</h1>
+            <p class="subtitle" id="gateway-summary">正在读取状态…</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="version" id="app-version">v-</span>
+          <button class="btn ghost" id="btn-quit" type="button">退出</button>
+        </div>
+      </header>
+
+      <div id="error-banner" class="banner error hidden" role="alert"></div>
+      <div id="toast" class="toast hidden" role="status"></div>
+
+      <main class="grid">
+        <section class="card status-card">
+          <div class="card-head">
+            <h2>Host Agent</h2>
+            <span class="pill" id="host-status-pill"><span class="dot"></span><span id="host-status-text">-</span></span>
+          </div>
+          <div class="kv-grid">
+            <div class="kv"><span class="k">本地地址</span><span class="v mono" id="host-local-url">-</span></div>
+            <div class="kv"><span class="k">Host ID</span><span class="v mono" id="host-id">-</span></div>
+            <div class="kv"><span class="k">主机名</span><span class="v" id="host-name">-</span></div>
+            <div class="kv"><span class="k">Host 版本</span><span class="v" id="host-agent-version">-</span></div>
+            <div class="kv"><span class="k">协议版本</span><span class="v" id="host-protocol-version">-</span></div>
+            <div class="kv"><span class="k">进程 PID / 运行时长</span><span class="v" id="host-pid">-</span></div>
+          </div>
+          <div class="actions">
+            <button class="btn primary" id="btn-open-console" type="button">打开控制台</button>
+            <button class="btn" id="btn-restart-host" type="button">重启 Host</button>
+          </div>
+          <div id="host-error" class="inline-error hidden"></div>
+        </section>
+
+        <section class="card pairing-card" id="pairing-card">
+          <div class="card-head">
+            <h2>配对码</h2>
+            <span class="hint">用于手机端 / 其他客户端配对</span>
+          </div>
+          <div class="pairing-code" id="pairing-code">------</div>
+          <div class="pairing-meta" id="pairing-remaining">等待生成</div>
+          <div class="actions">
+            <button class="btn" id="btn-copy-pairing" type="button">复制配对码</button>
+            <button class="btn ghost" id="btn-open-logs-dir" type="button">打开日志目录</button>
+          </div>
+        </section>
+
+        <section class="card config-card">
+          <div class="card-head">
+            <h2>运行设置</h2>
+            <span class="hint" id="config-save-hint"></span>
+          </div>
+          <form id="config-form" autocomplete="off">
+            <div class="form-grid">
+              <label class="field">
+                <span>运行模式</span>
+                <select id="field-mode" name="mode">
+                  <option value="local">本地模式（仅本机）</option>
+                  <option value="gateway">网关模式（接入云端）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>主机名（可选）</span>
+                <input id="field-host-name" name="hostName" type="text" maxlength="128" placeholder="默认使用系统主机名" />
+              </label>
+              <label class="field wide">
+                <span>网关地址</span>
+                <input id="field-gateway-url" name="gatewayUrl" type="url" placeholder="https://console.example.com" />
+              </label>
+              <label class="field wide">
+                <span>ENROLL_SECRET</span>
+                <input id="field-enroll-secret" name="enrollSecret" type="password" placeholder="与网关 GATEWAY_ENROLL_SECRET 一致" />
+              </label>
+              <label class="field">
+                <span>本地端口</span>
+                <input id="field-port" name="port" type="number" min="1" max="65535" step="1" />
+              </label>
+              <div class="field checkbox-field">
+                <label><input id="field-auto-start" type="checkbox" /> 开机自启（最小化到托盘）</label>
+                <label><input id="field-auto-update" type="checkbox" /> 自动检查更新</label>
+              </div>
+            </div>
+            <div class="actions">
+              <button class="btn primary" id="btn-save-config" type="submit">保存并应用</button>
+              <button class="btn" id="btn-reload-config" type="button">还原</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card update-card">
+          <div class="card-head">
+            <h2>自动更新</h2>
+            <span class="hint" id="update-auto-hint"></span>
+          </div>
+          <p class="update-text" id="update-status-text">-</p>
+          <div class="progress hidden" id="update-progress-wrap">
+            <div class="progress-bar" id="update-progress-bar"></div>
+          </div>
+          <p class="update-notes hidden" id="update-notes"></p>
+          <div class="actions">
+            <button class="btn" id="btn-check-update" type="button">检查更新</button>
+            <button class="btn primary hidden" id="btn-install-update" type="button">重启并安装更新</button>
+          </div>
+          <div class="meta-line">当前版本 v<span id="update-current-version">-</span> · 日志：<span class="mono" id="update-log-path">logs/update.log</span></div>
+        </section>
+
+        <section class="card logs-card">
+          <div class="card-head">
+            <h2>日志</h2>
+            <div class="logs-tools">
+              <select id="log-select">
+                <option value="host">host.log</option>
+                <option value="desktop">desktop.log</option>
+                <option value="update">update.log</option>
+              </select>
+              <button class="btn small" id="btn-refresh-log" type="button">刷新</button>
+            </div>
+          </div>
+          <pre class="log-view" id="log-view">点击刷新查看日志</pre>
+        </section>
+
+        <section class="card paths-card">
+          <div class="card-head">
+            <h2>数据目录</h2>
+            <span class="hint">首次启动自动生成</span>
+          </div>
+          <div class="path-box mono" id="data-dir">-</div>
+          <div class="meta-line">配置文件：<span class="mono" id="config-file">-</span></div>
+          <div class="meta-line">Host 数据：<span class="mono" id="host-data-dir">-</span></div>
+          <div class="actions">
+            <button class="btn" id="btn-open-data-dir" type="button">打开数据目录</button>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

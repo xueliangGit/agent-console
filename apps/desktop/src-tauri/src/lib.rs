@@ -1,0 +1,524 @@
+pub mod config;
+pub mod health;
+pub mod logs;
+pub mod paths;
+pub mod sidecar;
+pub mod update;
+
+use config::{host_config_changed, load_config, save_config as save_config_file, DesktopConfig};
+use health::{fetch_health, read_pairing_now, PairingInfo};
+use logs::{append_log, tail_lines};
+use paths::UserPaths;
+use sidecar::{resolve_resource_root, HostLaunchSpec, SidecarManager};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
+use tauri_plugin_opener::OpenerExt;
+use update::{start_update_scheduler, updater_enabled_for_runtime, UpdateController, UpdateState};
+
+pub struct AppState {
+    pub paths: UserPaths,
+    pub resource_root: PathBuf,
+    pub config: Mutex<DesktopConfig>,
+    pub sidecar: Arc<SidecarManager>,
+    pub updater: Arc<UpdateController>,
+    pub start_error: Mutex<Option<String>>,
+    pub quitting: AtomicBool,
+    pub cleaned: AtomicBool,
+    pub tray_ready: AtomicBool,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathsInfo {
+    pub root: String,
+    pub config_file: String,
+    pub host_data_dir: String,
+    pub logs_dir: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRuntimeState {
+    pub process_running: bool,
+    pub pid: Option<u32>,
+    pub healthy: bool,
+    pub status: String,
+    pub port: u16,
+    pub local_url: String,
+    pub host_id: Option<String>,
+    pub agent_version: Option<String>,
+    pub host_name: Option<String>,
+    pub protocol_version: Option<String>,
+    pub adapters: serde_json::Value,
+    pub pairing: Option<PairingInfo>,
+    pub last_error: Option<String>,
+    pub uptime_ms: Option<i64>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopState {
+    pub config: DesktopConfig,
+    pub paths: PathsInfo,
+    pub host: HostRuntimeState,
+    pub update: UpdateState,
+    pub app_version: String,
+    pub data_dir: String,
+    pub tray_ready: bool,
+}
+
+fn config_or_default(state: &AppState) -> DesktopConfig {
+    state
+        .config
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_else(|_| DesktopConfig::default())
+}
+
+fn set_start_error(state: &AppState, message: Option<String>) {
+    if let Ok(mut guard) = state.start_error.lock() {
+        *guard = message;
+    }
+}
+
+fn start_host(state: &AppState) {
+    let config = config_or_default(state);
+    match HostLaunchSpec::from_config(&config, &state.paths, &state.resource_root) {
+        Ok(spec) => match state.sidecar.start(&spec) {
+            Ok(pid) => {
+                append_log(&state.paths.desktop_log, &format!("Host Agent 已启动 pid={pid}"));
+                set_start_error(state, None);
+            }
+            Err(err) => {
+                append_log(&state.paths.desktop_log, &format!("启动 Host Agent 失败: {err}"));
+                set_start_error(state, Some(err));
+            }
+        },
+        Err(err) => {
+            append_log(&state.paths.desktop_log, &format!("准备 Host Agent 失败: {err}"));
+            set_start_error(state, Some(err));
+        }
+    }
+}
+
+fn restart_host_internal(state: &AppState) {
+    append_log(&state.paths.desktop_log, "重启 Host Agent");
+    state.sidecar.stop();
+    thread::sleep(Duration::from_millis(120));
+    start_host(state);
+}
+
+fn build_state(state: &AppState) -> DesktopState {
+    let config = config_or_default(state);
+    let pid = state.sidecar.pid();
+    let process_running = pid.is_some();
+    let uptime_ms = state.sidecar.uptime_ms();
+    let mut healthy = false;
+    let mut status = "stopped".to_string();
+    let mut health_error = None;
+    let mut host_id = None;
+    let mut agent_version = None;
+    let mut host_name = None;
+    let mut protocol_version = None;
+    let mut adapters = serde_json::Value::Null;
+    if process_running {
+        match fetch_health(config.port) {
+            Ok(info) => {
+                healthy = true;
+                status = "running".to_string();
+                host_id = info.host_id;
+                agent_version = info.agent_version;
+                host_name = info.name;
+                protocol_version = info.protocol_version;
+                adapters = info.adapters;
+            }
+            Err(err) => {
+                let recent = uptime_ms.map(|ms| ms < 8000).unwrap_or(false);
+                status = if recent { "starting" } else { "unhealthy" }.to_string();
+                health_error = Some(err);
+            }
+        }
+    }
+    let pairing = read_pairing_now(&state.paths.host_data_dir);
+    let start_error = state.start_error.lock().ok().and_then(|g| g.clone());
+    let last_error = if !process_running {
+        start_error
+    } else if status == "unhealthy" {
+        health_error
+    } else {
+        None
+    };
+    let local_url = format!("http://127.0.0.1:{}/", config.port);
+    let port = config.port;
+    DesktopState {
+        config,
+        paths: PathsInfo {
+            root: state.paths.root.to_string_lossy().to_string(),
+            config_file: state.paths.config_file.to_string_lossy().to_string(),
+            host_data_dir: state.paths.host_data_dir.to_string_lossy().to_string(),
+            logs_dir: state.paths.logs_dir.to_string_lossy().to_string(),
+        },
+        host: HostRuntimeState {
+            process_running,
+            pid,
+            healthy,
+            status,
+            port,
+            local_url,
+            host_id,
+            agent_version,
+            host_name,
+            protocol_version,
+            adapters,
+            pairing,
+            last_error,
+            uptime_ms,
+        },
+        update: state.updater.snapshot(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        data_dir: state.paths.root.to_string_lossy().to_string(),
+        tray_ready: state.tray_ready.load(Ordering::SeqCst),
+    }
+}
+
+fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app.autolaunch();
+    let result = if enabled { manager.enable() } else { manager.disable() };
+    result.map_err(|e| e.to_string())
+}
+
+fn open_console_internal(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<Arc<AppState>>();
+    let port = config_or_default(&state).port;
+    let url = format!("http://127.0.0.1:{port}/");
+    append_log(&state.paths.desktop_log, &format!("打开控制台 {url}"));
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("打开控制台失败: {e}"))
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn cleanup_and_exit(app: &AppHandle, state: &AppState) {
+    state.quitting.store(true, Ordering::SeqCst);
+    if !state.cleaned.swap(true, Ordering::SeqCst) {
+        append_log(&state.paths.desktop_log, "退出应用，停止 Host Agent");
+        state.sidecar.stop();
+    }
+    app.exit(0);
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "open-console", "打开控制台", true, None::<&str>)?;
+    let pairing_item = MenuItem::with_id(app, "show-pairing", "显示配对码", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[&open_item, &pairing_item, &update_item, &separator, &quit_item],
+    )?;
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
+    TrayIconBuilder::with_id("agent-console-tray")
+        .icon(icon)
+        .tooltip("Agent Console")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open-console" => {
+                let _ = open_console_internal(app);
+            }
+            "show-pairing" => {
+                show_main_window(app);
+                let _ = app.emit("show-pairing", ());
+            }
+            "check-update" => {
+                let state = app.state::<Arc<AppState>>();
+                state.updater.check_now(true);
+            }
+            "quit" => {
+                let state = app.state::<Arc<AppState>>();
+                cleanup_and_exit(app, state.inner());
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_desktop_state(state: State<'_, Arc<AppState>>) -> DesktopState {
+    build_state(state.inner())
+}
+
+#[tauri::command]
+fn save_config(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    config: DesktopConfig,
+) -> Result<DesktopState, String> {
+    let previous = config_or_default(state.inner());
+    let saved = save_config_file(&state.paths.config_file, &config)?;
+    if let Ok(mut guard) = state.config.lock() {
+        *guard = saved.clone();
+    }
+    append_log(
+        &state.paths.desktop_log,
+        &format!(
+            "保存配置 mode={} port={} autoStart={} autoUpdate={}",
+            saved.mode, saved.port, saved.auto_start, saved.auto_update
+        ),
+    );
+    if let Err(err) = apply_autostart(&app, saved.auto_start) {
+        append_log(&state.paths.desktop_log, &format!("应用开机自启设置失败: {err}"));
+    }
+    state.updater.set_enabled(saved.auto_update);
+    if host_config_changed(&previous, &saved) || !state.sidecar.is_running() {
+        restart_host_internal(state.inner());
+    }
+    Ok(build_state(state.inner()))
+}
+
+#[tauri::command]
+fn restart_host(state: State<'_, Arc<AppState>>) -> DesktopState {
+    restart_host_internal(state.inner());
+    build_state(state.inner())
+}
+
+#[tauri::command]
+fn open_console(app: AppHandle) -> Result<(), String> {
+    open_console_internal(&app)
+}
+
+#[tauri::command]
+fn open_data_dir(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let _ = state.paths.ensure();
+    app.opener()
+        .open_path(state.paths.root.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("打开数据目录失败: {e}"))
+}
+
+#[tauri::command]
+fn open_logs_dir(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let _ = state.paths.ensure();
+    app.opener()
+        .open_path(state.paths.logs_dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("打开日志目录失败: {e}"))
+}
+
+#[tauri::command]
+fn read_log(state: State<'_, Arc<AppState>>, log: String, lines: Option<usize>) -> Result<String, String> {
+    let path = state
+        .paths
+        .log_for(&log)
+        .ok_or_else(|| format!("未知日志类型: {log}"))?;
+    let limit = lines.unwrap_or(200).clamp(1, 2000);
+    Ok(tail_lines(path, limit, 256 * 1024))
+}
+
+#[tauri::command]
+fn check_update(state: State<'_, Arc<AppState>>) {
+    state.updater.check_now(true);
+}
+
+#[tauri::command]
+fn install_update(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let snapshot = state.updater.snapshot();
+    if !snapshot.can_install() {
+        return Err("没有已下载的更新".to_string());
+    }
+    state.quitting.store(true, Ordering::SeqCst);
+    if !state.cleaned.swap(true, Ordering::SeqCst) {
+        append_log(&state.paths.desktop_log, "安装更新前停止 Host Agent");
+        state.sidecar.stop();
+    }
+    let result = state.updater.install_pending();
+    if let Err(err) = result {
+        state.cleaned.store(false, Ordering::SeqCst);
+        state.quitting.store(false, Ordering::SeqCst);
+        start_host(state.inner());
+        return Err(err);
+    }
+    #[cfg(windows)]
+    {
+        app.exit(0);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    cleanup_and_exit(&app, state.inner());
+}
+
+pub fn run() {
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            get_desktop_state,
+            save_config,
+            restart_host,
+            open_console,
+            open_data_dir,
+            open_logs_dir,
+            read_log,
+            check_update,
+            install_update,
+            quit_app
+        ])
+        .setup(|app| {
+            let app_handle = app.handle().clone();
+            let paths = UserPaths::resolve();
+            paths
+                .ensure()
+                .map_err(|e| format!("创建数据目录失败: {e}"))?;
+            let config = match load_config(&paths.config_file) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    append_log(&paths.desktop_log, &format!("读取配置失败，使用默认配置: {err}"));
+                    DesktopConfig::default()
+                }
+            };
+            if !paths.config_file.exists() {
+                if let Err(err) = save_config_file(&paths.config_file, &config) {
+                    append_log(&paths.desktop_log, &format!("写入默认配置失败: {err}"));
+                }
+            }
+            let resource_dir = app
+                .path()
+                .resource_dir()
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let dev_resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let resource_root = resolve_resource_root(&resource_dir, &dev_resources);
+            append_log(
+                &paths.desktop_log,
+                &format!(
+                    "启动 Agent Console 桌面应用 version={} dataDir={} resources={}",
+                    env!("CARGO_PKG_VERSION"),
+                    paths.root.display(),
+                    resource_root.display()
+                ),
+            );
+            let updater_enabled = updater_enabled_for_runtime(&app_handle);
+            let update_state = UpdateState::new(env!("CARGO_PKG_VERSION"), config.auto_update, updater_enabled);
+            let updater = Arc::new(UpdateController::new(
+                app_handle.clone(),
+                paths.update_log.clone(),
+                update_state,
+            ));
+            let sidecar = Arc::new(SidecarManager::new(paths.host_log.clone()));
+            let state = Arc::new(AppState {
+                paths,
+                resource_root,
+                config: Mutex::new(config.clone()),
+                sidecar,
+                updater,
+                start_error: Mutex::new(None),
+                quitting: AtomicBool::new(false),
+                cleaned: AtomicBool::new(false),
+                tray_ready: AtomicBool::new(false),
+            });
+            app.manage(state.clone());
+            start_host(&state);
+            if config.auto_start {
+                if let Err(err) = apply_autostart(&app_handle, true) {
+                    append_log(&state.paths.desktop_log, &format!("应用开机自启设置失败: {err}"));
+                }
+            }
+            match setup_tray(&app_handle) {
+                Ok(()) => state.tray_ready.store(true, Ordering::SeqCst),
+                Err(err) => {
+                    append_log(&state.paths.desktop_log, &format!("创建托盘失败（将不常驻托盘）: {err}"));
+                }
+            }
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let close_handle = app_handle.clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        let st = close_handle.state::<Arc<AppState>>();
+                        if !st.quitting.load(Ordering::SeqCst) && st.tray_ready.load(Ordering::SeqCst) {
+                            api.prevent_close();
+                            if let Some(w) = close_handle.get_webview_window("main") {
+                                let _ = w.hide();
+                            }
+                        }
+                    }
+                });
+            }
+            let hidden = std::env::args().any(|arg| arg == "--hidden");
+            let tray_ready = state.tray_ready.load(Ordering::SeqCst);
+            if !hidden || !tray_ready {
+                show_main_window(&app_handle);
+            }
+            start_update_scheduler(state.updater.clone());
+            #[cfg(unix)]
+            {
+                let term = Arc::new(AtomicBool::new(false));
+                let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, term.clone());
+                let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, term.clone());
+                let handle = app_handle.clone();
+                thread::spawn(move || {
+                    while !term.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    let st = handle.state::<Arc<AppState>>();
+                    st.quitting.store(true, Ordering::SeqCst);
+                    if !st.cleaned.swap(true, Ordering::SeqCst) {
+                        append_log(&st.paths.desktop_log, "收到退出信号，停止 Host Agent");
+                        st.sidecar.stop();
+                    }
+                    handle.exit(0);
+                });
+            }
+            Ok(())
+        });
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("初始化 Agent Console 桌面应用失败");
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                if !state.cleaned.swap(true, Ordering::SeqCst) {
+                    state.quitting.store(true, Ordering::SeqCst);
+                    append_log(&state.paths.desktop_log, "应用退出，停止 Host Agent");
+                    state.sidecar.stop();
+                }
+            }
+        }
+        _ => {}
+    });
+}

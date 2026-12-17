@@ -44,6 +44,7 @@
 | 移动端 PWA | `skins/mobile-web` (private) | 手机端界面、流式聊天、审批卡片（高危长按确认）、主机/会话列表需用户优先、离线 shell、安装 manifest；与网关共用 core-sdk | 由网关/本地 Host 托管 |
 | Host Agent | `host-agent` (`@agent-console/host-agent`) | 本地会话执行、SQLite 状态、审批与放行规则、适配器（结构化 CLI / PTY 兜底）、本地网关、云端出站链路 | `8787`（默认仅 `127.0.0.1`） |
 | 调试台 | `skins/debug-web` | 本机调试页面（默认 Host 静态目录） | 由 Host 托管 |
+| 桌面 APP | `apps/desktop` (`@agent-console/desktop`) | Tauri v2 图形外壳与守护管理器：内置 Node 22 运行 Host Agent、配对码/网关模式/自启/托盘/自动更新 | 托管 Host 的 `8787` |
 | 反向代理 | 仓库 `deploy/Caddyfile` / `deploy/nginx.conf` | TLS、HTTP→HTTPS、WebSocket Upgrade、访问日志 | `80` / `443` |
 | 状态/持久化 | Redis 7、PostgreSQL 16（可选，Docker Compose 默认启用） | 生产/多网关共享状态与持久化；单机也可用 memory + SQLite | 不对外暴露 |
 
@@ -144,6 +145,17 @@ pnpm host
 ```
 
 本机访问 `http://127.0.0.1:8787/`，移动端 PWA 选择「本机」模式填写 `http://127.0.0.1:8787`。本地网关会校验本地 token：启动时使用 `AGENT_CONSOLE_LOCAL_TOKEN`，未设置时每次进程启动随机生成（重启后变化）；无论固定还是随机，启动时都会把当前 token 写入 `<dataDir>/local-token`（mode `0600`），固定值不自动轮换，随机值每次重启变化。页面 HTML 会注入同值的 `<meta name="agent-console-local-token" content="...">`（属性值已转义），客户端从 meta 读取后通过 `Authorization: Bearer`、`x-agent-console-token` 或 WebSocket `?token=` 携带；`/api/health` 与静态资源本身无需 token。所有请求（含 `/api/health`）都会校验 Host 头与 Origin：Host 头仅信任 `localhost`、`127.0.0.1`、`::1`、绑定地址（忽略 `0.0.0.0`/`::`）与 `AGENT_CONSOLE_ALLOWED_ORIGINS` 中的主机名；Origin 允许同源或配置的 allowed origins。移动端页面已自动读取 meta 中的 token，debug-web 亦同。Host 网关只应绑定 `127.0.0.1`；如需手机在可信内网或 HTTPS 反向代理后访问，必须把外部域名/来源加入 `AGENT_CONSOLE_ALLOWED_ORIGINS`（否则 Host/Origin 校验返回 403），并限制来源，**不要把 8787 暴露到公网**；重启后随机 token 变化，需要刷新页面/重新读取 `local-token` 或固定 `AGENT_CONSOLE_LOCAL_TOKEN`。
+
+### 2.4 桌面 APP（本机个人电脑推荐）
+
+面向个人电脑/桌面用户的推荐方式：从 [GitHub Releases](https://github.com/xueliangGit/agent-console/releases/latest) 下载对应平台安装包（`.deb`/`.AppImage`、NSIS/MSI、dmg/app），或按 [`docs/desktop-app.md`](desktop-app.md) 从源码构建。桌面版是 Tauri v2 图形外壳，已随包内置 Node 22、Host Agent 与 node-pty，无需手动执行 `pnpm host` 或配置 systemd/LaunchAgent：
+
+- 自动启动并守护本机 Host（默认 `127.0.0.1:8787`），界面显示运行状态、配对码与倒计时、日志与版本；可一键打开控制台、重启 Host、退出（退出时停止 Host 并释放锁）。
+- 在「运行设置」中切换本地/网关模式并填写网关地址与 `ENROLL_SECRET`（与云端网关 `GATEWAY_ENROLL_SECRET` 一致），保存后自动重启 Host 并连接云端。
+- 支持托盘（打开控制台/显示配对码/检查更新/退出）、关闭最小化到托盘、开机自启与自动更新；未配置签名公钥或未签名的安装包会禁用自动更新，macOS Gatekeeper/Windows SmartScreen 需手动允许。
+- 数据默认保存在用户配置目录（Linux `~/.config/agent-console`、macOS `~/Library/Application Support/agent-console`、Windows `%APPDATA%/agent-console`），Host 数据在 `host-data/`，日志在 `logs/`。
+
+服务器或无图形界面环境仍使用下方的裸机/systemd 方式；桌面版与 CLI/systemd Host 二选一即可，不要同时启动两个 Host 占用同一数据目录/端口。
 
 ## 3. 域名与 TLS
 

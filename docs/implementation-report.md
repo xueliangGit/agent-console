@@ -151,3 +151,18 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 3. 添加云端 `/api/probes` 聚合或在新会话协议中携带适配器能力，使云端新建会话展示更精确的能力摘要。
 4. 实现 Web Push（VAPID 订阅、事件触发策略、锁屏敏感信息控制）与移动端通知权限流程。
 5. 按需实现附件上传、模型切换、归档/搜索，以及真实 Claude Code CLI 真机回归与专用适配器扩展（保持内核不含具体 Agent 名）。
+
+## 7. 桌面 APP（Tauri v2，替代 Electron）
+
+范围：`apps/desktop`（Tauri v2 Rust 壳 + 静态轻量状态页 + 内置 Node 22 sidecar），`.github/workflows/ci.yml`、`.github/workflows/release-desktop.yml`，`docs/desktop-app.md` 与 README/部署文档入口。原 Electron 依赖与配置已清除。
+
+实现要点：
+
+- **Rust 壳（`apps/desktop/src-tauri`）**：`sidecar.rs` 使用内置 `resources/node/bin/node` 运行 `resources/host-agent/dist/main.js`，注入 Host 配置环境变量、重定向日志、退出/重启/安装前停止并释放 `host.lock.json`；`config.rs` 提供 `desktop-config.json` 原子读写/校验（网关模式校验 URL 与 `ENROLL_SECRET`，Unix 0600）；`health.rs` 读取 `/api/health` 与 `pairing.json` 计算配对码倒计时；`update.rs` 实现更新状态机、延迟+定时检查、后台下载进度与待安装流程（debug 或占位公钥时禁用）；`lib.rs` 注册单实例/自启/opener/updater 插件、托盘（打开控制台/显示配对码/检查更新/退出）、关窗最小化托盘（托盘不可用时降级退出）、SIGTERM/SIGINT 与退出事件清理。
+- **界面（`apps/desktop/ui`）**：显示 Host 状态/地址/版本/PID/运行时长、配对码与剩余时间、复制与打开控制台/日志、本地/网关模式与网关地址+ENROLL_SECRET 设置、自动更新状态/进度/手动检查/重启安装、日志查看、数据目录与退出；全部动态文本使用 `textContent`。
+- **资源随包分发（`scripts/prepare-host.mjs`）**：esbuild 打包 Host（external `node-pty`），复制 node-pty 原生模块与 `node-addon-api`、debug-web/mobile-web 皮肤与 core-sdk 浏览器包，下载对应平台官方 Node 22.22.0 单二进制（缓存于 `.cache/`，支持平台/架构/版本/本地路径环境变量覆盖）。
+- **自动更新与 CI**：`plugins.updater` endpoint 指向 `https://github.com/xueliangGit/agent-console/releases/latest/download/latest.json`，pubkey 占位符待用户生成密钥后替换；workflow 支持 `v*` tag 与 `workflow_dispatch`，矩阵覆盖 macOS x64/arm64（dmg/app）、Windows x64（NSIS/MSI）、Linux x64（deb/AppImage），通过 `tauri-action` 发布 Release；配置 `TAURI_SIGNING_PRIVATE_KEY` 时生成 `.sig` 与 `latest.json`，未配置时自动降级为无更新产物签名构建。
+
+测试：Rust 31 个单元测试（`paths`/`config`/`logs`/`health`/`sidecar`/`update`，含 `/bin/sh` 子进程启停生命周期）；前端 10 个 `node:test` 测试与 `scripts/check.mjs` 配置/界面元素引用检查；原有 vitest 251 用例保持通过（总计 261 个 JS/TS 用例）。
+
+验证结果：Linux（Ubuntu 22.04 x64）本环境实测 `tauri build --bundles deb,appimage` 成功，产物为 deb 66,940,694 字节（63.84 MiB）/ AppImage 138,246,648 字节（131.84 MiB）/ Rust 可执行文件 21,892,808 字节；安装 deb 后在 Xvfb 下冒烟通过：窗口 `Agent Console`（1040x780）正常渲染并显示在线状态与配对码/倒计时，内置 Node 22.22.0 启动 Host sidecar，`/api/health` 返回 `ok:true`（`protocolVersion:1`），`pairing.json` 配对码可读，退出（SIGTERM）后桌面与 Host 进程均退出、`host.lock.json` 已删除、日志记录 `Host Agent 已停止 code=Some(0)`。未验证项：macOS/Windows 仅由 CI 配置构建，未在实机运行；自动更新签名密钥未配置，未实际执行远端下载/安装更新；真实桌面环境托盘交互与开机自启未实测；详细步骤、大小与限制见 `docs/desktop-app.md`。
