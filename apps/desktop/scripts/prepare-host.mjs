@@ -254,15 +254,7 @@ async function provisionNodeRuntime() {
     const url = `https://nodejs.org/dist/v${NODE_VERSION}/${info.file}`;
     await ensureVerifiedArchive(archive, url, info.file, expectedSha256);
     mkdirSync(extractDir, { recursive: true });
-    if (targetPlatform === "win32" && process.platform === "win32") {
-      execFileSync(
-        "powershell",
-        ["-NoProfile", "-Command", `Expand-Archive -Force -Path '${archive}' -DestinationPath '${extractDir}'`],
-        { stdio: "inherit" },
-      );
-    } else {
-      execFileSync("tar", ["-xf", archive, "-C", extractDir], { stdio: "inherit" });
-    }
+    execFileSync("tar", ["-xf", archive, "-C", extractDir], { stdio: "inherit" });
   } else if (existsSync(archive)) {
     const actual = sha256File(archive);
     if (actual !== expectedSha256) {
