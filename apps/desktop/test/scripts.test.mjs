@@ -92,6 +92,43 @@ test("verifyResources 校验必需资源并拒绝缺失 hooks 转发脚本", () 
   rmSync(root, { recursive: true, force: true });
 });
 
+test("verifyResources 支持 node-pty prebuilds 并校验 macOS spawn-helper", () => {
+  const root = tempDir("prebuilds");
+  const resources = path.join(root, "resources");
+  const files = [
+    "host-agent/dist/main.js",
+    "host-agent/package.json",
+    "scripts/claude-hook-forwarder.mjs",
+    "packages/core-sdk/dist/browser/core-sdk.js",
+    "skins/debug-web/public/index.html",
+    "skins/mobile-web/public/index.html",
+    "host-agent/node_modules/node-pty/prebuilds/darwin-arm64/pty.node",
+    "host-agent/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper",
+  ];
+  for (const rel of files) {
+    const full = path.join(resources, rel);
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, "// fixture\n");
+  }
+  const nodeBin = path.join(resources, "node", "bin", "node");
+  mkdirSync(path.dirname(nodeBin), { recursive: true });
+  writeFileSync(nodeBin, "#!/bin/sh\n");
+  if (process.platform !== "win32") chmodSync(nodeBin, 0o755);
+
+  const helper = path.join(resources, "host-agent", "node_modules", "node-pty", "prebuilds", "darwin-arm64", "spawn-helper");
+  if (process.platform !== "win32") chmodSync(helper, 0o755);
+
+  assert.doesNotThrow(() => verifyResources(resources, "darwin", "arm64"));
+
+  if (process.platform !== "win32") {
+    chmodSync(helper, 0o644);
+    assert.throws(() => verifyResources(resources, "darwin", "arm64"), /spawn-helper/);
+  }
+  rmSync(helper);
+  assert.throws(() => verifyResources(resources, "darwin", "arm64"), /spawn-helper/);
+  rmSync(root, { recursive: true, force: true });
+});
+
 test("桌面清单版本一致且 hooks 源脚本存在", () => {
   const versions = readManifestVersions(appDir);
   assert.equal(new Set(Object.values(versions)).size, 1);

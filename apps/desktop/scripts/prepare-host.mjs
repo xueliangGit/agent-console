@@ -103,14 +103,23 @@ if (existsSync(addonApiSource)) {
   mkdirSync(path.dirname(addonApiDest), { recursive: true });
   cpSync(realpathSync(addonApiSource), addonApiDest, { recursive: true, dereference: true });
 }
-const releaseDir = path.join(nodePtyDest, "build", "Release");
-const hasNative = existsSync(releaseDir) && readdirSync(releaseDir).some((name) => name.endsWith(".node"));
-if (!hasNative) {
+const nativeDirs = [
+  path.join(nodePtyDest, "build", "Release"),
+  path.join(nodePtyDest, "prebuilds", `${targetPlatform}-${targetArch}`),
+];
+const nativeDir = nativeDirs.find(
+  (dir) => existsSync(dir) && readdirSync(dir).some((name) => name.endsWith(".node")),
+);
+if (!nativeDir) {
   console.error(
-    `[prepare-host] 未找到 node-pty 原生构建产物 (${releaseDir})，请先在当前平台执行 pnpm install 或手动重建 node-pty`,
+    `[prepare-host] 未找到 node-pty 原生构建产物 (${nativeDirs.join(" 或 ")})，请先在当前平台执行 pnpm install 或手动重建 node-pty`,
   );
   process.exit(1);
 }
+for (const helper of nativeDirs.map((dir) => path.join(dir, "spawn-helper"))) {
+  if (existsSync(helper)) chmodSync(helper, 0o755);
+}
+console.log(`[prepare-host] node-pty 原生模块: ${path.relative(nodePtyDest, nativeDir)}`);
 
 function nodeArchiveInfo(platform, arch) {
   const base = `node-v${NODE_VERSION}-${platform}-${arch}`;
@@ -271,7 +280,7 @@ async function provisionNodeRuntime() {
 }
 
 await provisionNodeRuntime();
-verifyResources(resourcesDir, targetPlatform);
+verifyResources(resourcesDir, targetPlatform, targetArch);
 console.log(`[prepare-host] 完成: ${resourcesDir}`);
 console.log("[prepare-host] 资源清单:");
 for (const entry of readdirSync(resourcesDir)) {

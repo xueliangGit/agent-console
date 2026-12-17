@@ -112,7 +112,7 @@ pnpm --filter @agent-console/desktop set-version v0.2.0 # 手动同步三个版�
 仓库提供两个 GitHub Actions 工作流：
 
 - **持续集成**（`.github/workflows/ci.yml`）：`push` 到 `master`/`main` 或提交 PR 时在 `ubuntu-latest` 上执行：安装 pnpm 12.18.0、Node 22、Rust stable 与 Linux WebKit/GTK 依赖 → `pnpm install --frozen-lockfile` → `pnpm typecheck` → `pnpm test`（含桌面端 15 个 `node:test` 与其余 251 个用例，共 266 个）→ `pnpm build` → `pnpm check:kernel` → `pnpm --filter @agent-console/desktop prepare:host` → `check:resources` → `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（桌面 Rust 42 个测试）。Rust 构建缓存使用 `rust-cache`。macOS/Windows 的跨平台 CI 可按需在矩阵中追加 `macos-latest`/`windows-latest`（需对应的系统依赖与 node-pty 原生构建环境）。
-- **桌面发版**（`.github/workflows/release-desktop.yml`）：推送 `v*` tag，或 `workflow_dispatch` 手动填写**必填** tag（必须形如 `v0.2.0`）→ 先解析并校验 tag，再执行 `set-version.mjs` 把 `vX.Y.Z` 的版本同步写入 `tauri.conf.json`、`Cargo.toml`、`package.json` → 矩阵在 `macos-13`（x64）、`macos-14`（arm64）、`windows-latest`（x64）、`ubuntu-latest`（x64）上安装依赖、`pnpm build`、`prepare:host`、`check:resources`，再由 `tauri-apps/tauri-action@v0` 构建安装包（mac dmg/app、win NSIS/MSI、Linux deb/AppImage），创建/更新 GitHub Release 并上传全部安装包，同时生成 `latest.json` 与 `.sig`（需配置签名密钥，见下）→ 客户端定时检查该 `latest.json` 发现新版本后后台下载并提示重启安装，实现自动更新。
+- **桌面发版**（`.github/workflows/release-desktop.yml`）：推送 `v*` tag，或 `workflow_dispatch` 手动填写**必填** tag（必须形如 `v0.2.0`）→ 先解析并校验 tag，再执行 `set-version.mjs` 把 `vX.Y.Z` 的版本同步写入 `tauri.conf.json`、`Cargo.toml`、`package.json` → 矩阵在 `macos-15-intel`（x64）、`macos-15`（arm64）、`windows-latest`（x64）、`ubuntu-latest`（x64）上安装依赖、`pnpm build`、`prepare:host`、`check:resources`，再由 `tauri-apps/tauri-action@v0` 构建安装包（mac dmg/app、win NSIS/MSI、Linux deb/AppImage），创建/更新 GitHub Release 并上传全部安装包，同时生成 `latest.json` 与 `.sig`（需配置签名密钥，见下）→ 客户端定时检查该 `latest.json` 发现新版本后后台下载并提示重启安装，实现自动更新。
 
 发版流程约定：**改版本号 → 打 `vX.Y.Z` tag → push**（或手动 dispatch 填 tag）。workflow 会以 tag 为准覆盖三个清单版本，保证安装包版本号与 `latest.json` 一致，避免客户端因本地版本号未更新而无法识别新版本。
 
@@ -122,7 +122,7 @@ pnpm --filter @agent-console/desktop set-version v0.2.0 # 手动同步三个版�
 - 未配置 `TAURI_SIGNING_PRIVATE_KEY` secret 时工作流通过 `GITHUB_ENV` 生成内联参数 `--config '{"bundle":{"createUpdaterArtifacts":false}}'`（不再在工作区生成临时配置文件），仍可发安装包，但不会产生 `latest.json`/`.sig`，客户端自动更新不会生效。
 - 首次发版后检查 Release 附件与 `latest.json` 的 `platforms` 字段是否覆盖各平台。`latest.json` 由并行的 matrix 任务各自通过 `tauri-action` 更新同一 Release，存在并发写入/互相覆盖导致 `platforms` 缺失的风险；若出现缺失，可改为先统一收集产物再单 job 生成/上传 `latest.json`。
 - 流程文件当前使用 `actions/checkout@v4`、`pnpm/action-setup@v4`、`actions/setup-node@v4`、`dtolnay/rust-toolchain@stable`、`tauri-apps/tauri-action@v0` 等浮动主版本标签；如需最高供应链可复现性，可改为固定 commit SHA。
-- `macos-13` runner 已进入 GitHub Actions 退役计划，若无法调度需改为可用的 x64 runner（如 `macos-15-intel` 或按官方迁移指引调整）。
+- `macos-13`/`macos-14` runner 已于 2025/2026 年陆续退役，工作流已改用 `macos-15-intel`（x64）与 `macos-15`（arm64）；后续若再次退役按 GitHub 官方迁移指引调整。
 
 ### 生成并配置更新签名密钥
 
@@ -183,6 +183,6 @@ deb 的 `Depends` 自动生成 `libayatana-appindicator3-1, libwebkit2gtk-4.1-0,
 - **Linux 系统托盘限制**：桌面环境需提供 StatusNotifier/AppIndicator（SNI watcher）或传统 XEmbed 托盘宿主（`_NET_SYSTEM_TRAY_S{screen}` selection owner）。应用会探测这两者：存在宿主时关窗隐藏到托盘并确保托盘图标可见；不存在时（例如 XFCE 默认 panel 未添加 “Status Tray” 插件、精简窗口管理器或无 X11/DBus 会话）关窗改为最小化到任务栏，并在界面显示横幅提示，不会把窗口隐藏到无法找回，可通过页面“退出”按钮或任务栏关闭。若 tray 创建本身失败也会按无宿主处理。发现不了托盘图标时，请检查是否安装了 appindicator 扩展/Status Tray 插件，或将系统托盘加入桌面面板后重启应用。
 - **Host 安全边界不变**：桌面版仅托管本机 Host（默认 `127.0.0.1:8787`）；网关模式仍需填写与云端一致的网关地址与 `ENROLL_SECRET`。ENROLL_SECRET 存放在用户配置目录的 `desktop-config.json`（Unix 0600），请勿分享该文件。
 - **安装位置与用户数据**：默认按当前用户安装（Windows NSIS `currentUser`），数据与日志位于第 1 节所列用户目录；卸载不会自动清除数据目录，需要时手动删除。
-- **CI 未在本地执行**：工作流依赖 GitHub Actions 多平台环境与 `tauri-apps/tauri-action`，本沙箱无 Docker/GitHub 远端运行条件，需在推送 tag 后由实际流水线验证；`tauri-action@v0`、`actions/*@v4` 等为浮动主版本标签（可改为固定 SHA），`macos-13` runner 已有退役风险需关注；多 matrix 并行更新同一 Release 的 `latest.json` 存在覆盖风险，首次发版请检查 Release 附件与 `latest.json` 的 `platforms` 字段是否齐全。
+- **CI 未在本地执行**：工作流依赖 GitHub Actions 多平台环境与 `tauri-apps/tauri-action`，本沙箱无 Docker/GitHub 远端运行条件，需在推送 tag 后由实际流水线验证；`tauri-action@v0`、`actions/*@v4` 等为浮动主版本标签（可改为固定 SHA）；多 matrix 并行更新同一 Release 的 `latest.json` 存在覆盖风险，发版后请检查 Release 附件与 `latest.json` 的 `platforms` 字段是否齐全。
 - **打开控制台的浏览器限制**：依赖系统打开器（`xdg-open`/`gio open`/`open`/`cmd start` 等）或 PATH 中常见浏览器（chromium/chromium-browser/google-chrome/google-chrome-stable/chrome/microsoft-edge/firefox/firefox-esr/brave-browser/vivaldi/opera/epiphany/falkon）；若都不可用会提示用户手动复制地址打开。当前不读取用户自定义浏览器配置；以 root 运行时 Chromium 类会自动加 `--no-sandbox` 仅用于绕过容器/云桌面沙箱限制，普通桌面用户不建议以 root 运行。
 - **配置与自启错误反馈**：保存配置覆盖写入失败时 Windows 会先备份旧文件（`.bak.<pid>`）并在失败时回滚，Unix 使用同目录临时文件 rename 原子替换并清理残留；损坏配置会备份为 `.corrupt.<ms>` 后重写默认配置。开机自启失败会在界面显示中文警告并写 `desktop.log`，但不会阻止应用启动。
