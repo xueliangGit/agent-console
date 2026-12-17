@@ -2,7 +2,7 @@
 
 ## 桌面 APP 下载与安装（Tauri v2）
 
-桌面版位于 `apps/desktop`，使用 **Tauri v2**（Rust 壳 + 系统 WebView）+ Node 22 sidecar，随包内置 Host Agent、Claude hooks 转发脚本与 node-pty，无需本机安装 Node/pnpm；支持托盘（Linux 检测真实托盘宿主，无宿主时关窗最小化到任务栏而不隐身）、关闭最小化、开机自启、本地/网关模式切换、打开控制台浏览器 fallback 与自动更新。
+桌面版位于 `apps/desktop`，使用 **Tauri v2**（Rust 壳 + 系统 WebView）+ Node 22 sidecar，随包内置 Host Agent、Claude hooks 转发脚本与 node-pty，无需本机安装 Node/pnpm；支持托盘（Linux 检测真实托盘宿主，无宿主时关窗最小化到任务栏而不隐身）、关闭最小化、开机自启、本地/网关模式切换、打开控制台浏览器 fallback 与自动更新。面向最终用户的安装、首次启动、配对与手机 PWA 操作步骤见 [`docs/user-guide.md`](docs/user-guide.md)。
 
 - 下载：进入 [GitHub Releases](https://github.com/xueliangGit/agent-console/releases/latest) 选择对应平台安装包（Linux `.deb`/`.AppImage`、Windows NSIS/MSI、macOS dmg/app）。
 - Linux 安装示例：`sudo apt install ./Agent\ Console_*_amd64.deb`，或给 AppImage 加执行权限后直接运行：`chmod +x Agent\ Console_*_amd64.AppImage && ./Agent\ Console_*_amd64.AppImage`。
@@ -49,6 +49,7 @@ agent-console/
 │   ├── protocol.md              # 协议 v1 契约 + 网关/本地接口补充
 │   ├── adapters.md              # AgentAdapter 接口、Claude/PTY 适配器说明
 │   ├── deployment.md            # 部署与运维指南（单机/域名 TLS/Host 自启动/手机 PWA/扩容）
+│   ├── user-guide.md            # 最终用户使用指南（桌面 APP/手机 PWA/最简部署/FAQ）
 │   ├── desktop-app.md           # 桌面 APP（Tauri v2）：结构、构建、CI 发版、更新签名、限制
 │   └── implementation-report.md # 实现报告（架构要点、M0-M4 完成情况、测试与限制）
 ├── apps/
@@ -162,7 +163,7 @@ curl -s -X POST http://127.0.0.1:8787/api/resync \
 
 - 一键部署模板：`docker-compose.yml` + `packages/gateway/Dockerfile` + `deploy/Caddyfile`（自动 TLS/WS）/`deploy/nginx.conf`。
 - 配置模板：`.env.example`（网关、Compose、Host Agent 环境变量全部带注释）。
-- 完整步骤：域名/TLS、2C4G 单机（Compose 或裸机 Node + systemd）、Host Agent 在 macOS LaunchAgent / Linux systemd --user / Windows WSL2 的自启动、配对流程、手机 HTTPS + PWA 安装、安全边界（仅出站、无开放端口、密钥存储、本地 token 鉴权与 `<dataDir>/local-token`、断开开关、管理员 host 吊销接口 `GATEWAY_ADMIN_TOKEN` 即时通知、跨实例 relay 广播与直接改库收敛）、2–3 台 4C8G 扩容、备份/日志/监控、升级回滚与故障排查，见 [`docs/deployment.md`](docs/deployment.md)。
+- 完整步骤：域名/TLS、2C4G 单机（Compose 或裸机 Node + systemd）、Host Agent 在 macOS LaunchAgent / Linux systemd --user / Windows WSL2 的自启动、配对流程、手机 HTTPS + PWA 安装、安全边界（仅出站、无开放端口、密钥存储、本地 token 鉴权与 `<dataDir>/local-token`、断开开关、管理员 host 吊销接口 `GATEWAY_ADMIN_TOKEN` 即时通知、跨实例 relay 广播与直接改库收敛）、2–3 台 4C8G 扩容、备份/日志/监控、升级回滚与故障排查，见 [`docs/deployment.md`](docs/deployment.md)；最终用户操作与常见问题见 [`docs/user-guide.md`](docs/user-guide.md)。
 
 ## 真机验证步骤（安装 Claude Code CLI 后）
 
