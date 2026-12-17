@@ -11,6 +11,7 @@ let sessionId = null;
 let resumeId = null;
 let approvalMode = null;
 let sandbox = false;
+let skipTrust = false;
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "-p" || a === "--prompt") prompt = argv[++i];
@@ -19,6 +20,13 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "-r" || a === "--resume") resumeId = argv[++i];
   else if (a === "--approval-mode") approvalMode = argv[++i];
   else if (a === "--sandbox") sandbox = true;
+  else if (a === "--skip-trust") skipTrust = true;
+}
+if (!skipTrust && process.env.GEMINI_CLI_TRUST_WORKSPACE !== "true") {
+  process.stderr.write(
+    "Gemini CLI is not running in a trusted directory. To proceed, either use --skip-trust, set GEMINI_CLI_TRUST_WORKSPACE=true, or trust this directory in interactive mode\n",
+  );
+  process.exit(1);
 }
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");

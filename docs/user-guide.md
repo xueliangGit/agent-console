@@ -177,16 +177,16 @@ pnpm host
 
   | 适配器 | CLI | 环境变量覆盖 | 说明与限制 |
   | --- | --- | --- | --- |
-  | `cbc` | CodeBuddy Code `cbc` / `codebuddy` / `codebuddy-code`（实测 2.191.3） | `CBC_BIN` | 与 Claude 同构的 stream-json + hooks（`--settings`）审批/diff/usage；`CBC_DANGEROUS_MODE=1` 跳过权限；hooks 兼容性未真机验证 |
-  | `qodercli` | Qoder CLI（实测 1.1.103） | `QODERCLI_BIN` | 与 Claude 同构的 stream-json + hooks 审批/diff/usage；`QODERCLI_DANGEROUS_MODE=1`；hooks 兼容性未真机验证 |
-  | `agy` | Agy（实测 1.5.28） | `AGY_BIN` | stream-json 结构化消息；无 hooks/审批桥（`approval:none`），默认可能等待 CLI 自身权限确认；`AGY_DANGEROUS_MODE=1` 跳过权限 |
-  | `dsh` | DeepSeek Harness（实测 0.2.1-rc.2 / 桌面 0.3.0-rc.1） | `DSH_BIN` | 每轮调用 `dsh headless --json`（NDJSON），支持会话复用/stop/resume；无 Host 审批/工具 diff |
-  | `opencode` | OpenCode（实测 1.16.2） | `OPENCODE_BIN` | 每轮 `opencode run --format json`，支持 `--model`/恢复；`OPENCODE_DANGEROUS_MODE=1` 跳过权限；无 Host 审批 |
-  | `codex` | Codex CLI（实测 0.145.0） | `CODEX_BIN` | 每轮 `codex exec --json` JSONL，支持 `exec resume`/用量；默认 `-a never -s workspace-write`（`CODEX_SANDBOX` 可调），`CODEX_DANGEROUS_MODE=1` 走 bypass；无 Host 审批/diff |
-  | `gemini` | Gemini CLI（实测 0.73.0） | `GEMINI_BIN` | 每轮 `gemini -p ... -o stream-json`，支持用量/恢复；权限由 `GEMINI_APPROVAL_MODE`、`GEMINI_DANGEROUS_MODE=1`（yolo）与 `GEMINI_SANDBOX` 控制；无 Host 审批 |
+  | `cbc` | CodeBuddy Code `cbc` / `codebuddy` / `codebuddy-code`（实测 2.191.3） | `CBC_BIN` | 与 Claude 同构的 stream-json + hooks（`--settings`）审批/diff/usage，thinking 块忽略、流式与 final 共用 messageId；`CBC_DANGEROUS_MODE=1` 跳过权限；hooks 兼容性未真机验证 |
+  | `qodercli` | Qoder CLI（实测 1.1.103） | `QODERCLI_BIN` | 与 Claude 同构的 stream-json + hooks 审批/diff/usage，已追加 `--include-partial-messages` 以获得流式输出；`QODERCLI_DANGEROUS_MODE=1`；hooks/参数兼容性未完整真机验证 |
+  | `agy` | Agy（实测 1.5.28） | `AGY_BIN` | stream-json 结构化消息（`-p=` 传参，兼容顶层 `event` 与嵌套 `result` 字段）；无 hooks/审批桥（`approval:none`），默认可能等待 CLI 自身权限确认；`AGY_DANGEROUS_MODE=1` 跳过权限。账号不支持 Antigravity 时会报 `Eligibility check failed: Your current account is not eligible for Antigravity`（账号侧限制） |
+  | `dsh` | DeepSeek Harness（实测 0.2.1-rc.2 / 桌面 0.3.0-rc.1） | `DSH_BIN` | 每轮调用 `dsh headless --json`（NDJSON），新会话省略 `--session-id`、仅续轮/resume 传入并从 `session/session_id` 解析；支持 stop/resume；无 Host 审批/工具 diff |
+  | `opencode` | OpenCode（实测 1.16.2） | `OPENCODE_BIN` | 每轮 `opencode run --format json`，支持 `--model`/恢复；`OPENCODE_DANGEROUS_MODE=1` 跳过权限；无 Host 审批。用户本机因 `~/.config/opencode/opencode.jsonc` schema 不兼容未验证，事件字段仍仅 mock 覆盖 |
+  | `codex` | Codex CLI（实测 0.145.0） | `CODEX_BIN` | 每轮 `codex exec --json` JSONL，无 stdin 输入时关闭 stdin 避免阻塞读取；支持 `exec resume`/用量；默认 `-a never -s workspace-write`（`CODEX_SANDBOX` 可调），`CODEX_DANGEROUS_MODE=1` 走 bypass；无 Host 审批/diff |
+  | `gemini` | Gemini CLI（实测 0.73.0） | `GEMINI_BIN` | 每轮 `gemini -p ... -o stream-json --skip-trust`（非交互免未信任目录报错），支持用量/恢复；权限由 `GEMINI_APPROVAL_MODE`、`GEMINI_DANGEROUS_MODE=1`（yolo）与 `GEMINI_SANDBOX` 控制；无 Host 审批。账号不符合套餐时会报 `IneligibleTierError`（账号侧限制） |
 
 - 探测时优先读取上述 `<TOOL>_BIN`；未设置时自动查找 PATH 以及 `~/Library/pnpm`、`~/.npm-global/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.local/share/pnpm`（桌面 APP 已把这些目录加入 Host 子进程 PATH）。如果你的 CLI 安装在其他位置，在启动 Host/桌面配置环境变量中设置 `<TOOL>_BIN` 为绝对路径即可。
-- `cbc`、`qodercli` 的 hooks/审批复用 Claude Code 设置格式，但真实 CLI 兼容性尚未真机验证；`agy`、`dsh`、`opencode`、`codex`、`gemini` 不提供 Host 审批记录/放行规则，不会伪造审批事件，工具是否执行取决于各 CLI 自身权限模式或上述环境变量。真实 CLI 的流式事件字段仍需在已登录的机器上复核。
+- `cbc`、`qodercli` 的 hooks/审批复用 Claude Code 设置格式，但真实 CLI 兼容性尚未完全真机验证；`agy`、`dsh`、`opencode`、`codex`、`gemini` 不提供 Host 审批记录/放行规则，不会伪造审批事件，工具是否执行取决于各 CLI 自身权限模式或上述环境变量。真实 CLI 的流式事件字段仍需在已登录的机器上复核；`claude`/`claude-compat` 的 thinking 块会被忽略，不再进入消息正文，`system/init` 只在无进行中轮次时触发 idle，流式 delta 与 final 使用同一 messageId、stop 不重复收尾；PTY 输出会清理 ANSI 转义与控制字符并避免半行/转义导致的状态抖动；各适配器子进程 stderr/stdout 原始诊断（`raw`）会写入 Host 日志（桌面 APP 为 `host.log`），不进入协议事件流。
 - 若都未安装：Host 仍可使用 **PTY 兜底**适配器（`pty`），但能力有限——不创建正式审批记录、不支持放行规则/审批命令/diff，仅根据输出文本推断状态。
 
 ---
@@ -264,6 +264,10 @@ pnpm host
 | 没有安装 `claude` / 适配器不可用 | 用户本人安装 Claude Code CLI 并完成登录，确认 `claude --version` 正常后重启 Host；也可使用已支持的 `cbc`/`qodercli`/`agy`/`dsh`/`opencode`/`codex`/`gemini`（用 `<TOOL>_BIN` 指定路径），临时可用 PTY 兜底适配器。 |
 | 桌面 APP 探测不到 pnpm/npm 全局安装的 CLI | 桌面 sidecar 已追加 `~/Library/pnpm`、`~/.npm-global/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 到 PATH；仍探测不到时在宿主环境中设置 `CBC_BIN`/`QODERCLI_BIN`/`AGY_BIN`/`DSH_BIN`/`OPENCODE_BIN`/`CODEX_BIN`/`GEMINI_BIN` 为绝对路径并重启 Host。 |
 | 新增适配器没有审批卡片 / 工具直接执行 | `agy`、`dsh`、`opencode`、`codex`、`gemini` 未接入 Host 审批桥（`approval:none`），由各 CLI 自身权限策略或环境变量控制；`cbc`/`qodercli` 通过 Claude 兼容 hooks 触发审批（兼容性未真机验证）。 |
+| `agy` 报 `Eligibility check failed: Your current account is not eligible for Antigravity` / `gemini` 报 `IneligibleTierError` | 均为账号侧资格/套餐限制，不是适配器参数或 Host 问题；请按 CLI 提示更换/升级有资格的账号或迁移后重试，或改用其他已安装登录的 CLI。 |
+| `gemini` 报未信任目录 `Gemini CLI is not running in a trusted directory...` | 适配器已默认追加 `--skip-trust`；若使用旧版或自定义命令，仍需确保传入 `--skip-trust` 或在环境设置 `GEMINI_CLI_TRUST_WORKSPACE=true`。 |
+| `dsh` 报 `session "..." does not exist; omit --session-id to start a new Session` | 新会话不应传 `--session-id`；适配器已改为新会话省略、仅续轮/resume 传入并从 `session/session_id` 事件解析会话 ID。若仍出现，检查是否混用旧版本 Host。 |
+| `opencode` 无法启动或报配置 schema 错误 | 用户本机 `~/.config/opencode/opencode.jsonc` 与该版本 opencode 不兼容时 opencode 无法启动；请按 opencode 官方文档修复配置文件后再试（该适配器目前仅在 mock 上验证事件解析）。 |
 | macOS 提示应用已损坏或无法验证开发者 | 未签名包属预期：右键应用选「打开」或到「系统设置 → 隐私与安全性」允许；仍不行时确认下载的是对应架构并重新挂载 dmg。 |
 | Windows 提示 SmartScreen 已阻止 | 点「更多信息 → 仍要运行」；只从官方 Releases 下载。 |
 | Linux 关窗后找不到应用 / 没有托盘图标 | 说明系统未检测到托盘宿主，此时关窗已最小化到任务栏并显示横幅；可点击任务栏恢复，或为面板启用 Status Tray 插件后重启应用；也可用页面「退出」彻底退出。 |

@@ -70,6 +70,9 @@ class ClaudeCompatRuntime implements AdapterSession {
   private turn = 0;
   private assistantMessagesThisTurn = 0;
   private currentMessageId = "";
+  private streamedText = "";
+  private finalEmittedThisTurn = false;
+  private turnActive = false;
   private readonly generation = randomUUID().slice(0, 8);
   private toolInputs = new Map<string, ToolInputRecord>();
   private stderrTail: string[] = [];
@@ -178,8 +181,30 @@ class ClaudeCompatRuntime implements AdapterSession {
     }
   }
 
+  private nextMessageId(): string {
+    const base = this.messageIdForTurn(this.turn || 1);
+    return this.assistantMessagesThisTurn === 0 ? base : `${base}_${this.assistantMessagesThisTurn + 1}`;
+  }
+
+  private emitTextDelta(text: string): void {
+    if (!text) return;
+    if (!this.currentMessageId) this.currentMessageId = this.nextMessageId();
+    this.streamedText += text;
+    this.sink({ kind: "message.delta", messageId: this.currentMessageId, delta: text });
+  }
+
+  private emitAssistantText(text: string): void {
+    if (!this.currentMessageId) this.currentMessageId = this.nextMessageId();
+    this.sink({ kind: "message.final", messageId: this.currentMessageId, content: text, role: "assistant" });
+    this.assistantMessagesThisTurn += 1;
+    this.finalEmittedThisTurn = true;
+    this.currentMessageId = "";
+    this.streamedText = "";
+  }
+
   private handleMessage(msg: Record<string, any>): void {
-    const type = msg.type;
+    const type =
+      typeof msg.type === "string" ? msg.type : typeof msg.event === "string" ? msg.event : "";
     if (type === "system" && msg.subtype === "init") {
       const sid = typeof msg.session_id === "string" ? msg.session_id : undefined;
       if (sid) this.nativeSessionId = sid;
@@ -190,31 +215,31 @@ class ClaudeCompatRuntime implements AdapterSession {
         model,
         ...(this.dangerMode ? { dangerMode: true, capabilities: { approval: "none" } } : {}),
       });
-      this.sink({ kind: "status", status: "idle", step: null });
+      if (!this.turnActive) this.sink({ kind: "status", status: "idle", step: null });
       return;
     }
     if (type === "stream_event") {
       const ev = msg.event;
       if (ev?.type === "content_block_delta" && ev?.delta?.type === "text_delta") {
-        if (!this.currentMessageId) {
-          this.currentMessageId = this.messageIdForTurn(this.turn || 1);
-        }
-        this.sink({ kind: "message.delta", messageId: this.currentMessageId, delta: String(ev.delta.text ?? "") });
+        this.emitTextDelta(String(ev.delta.text ?? ""));
       }
       return;
     }
+    if (type === "content_block_delta") {
+      if (msg.delta?.type === "text_delta") this.emitTextDelta(String(msg.delta.text ?? ""));
+      return;
+    }
     if (type === "assistant") {
-      const content = msg.message?.content;
-      if (!Array.isArray(content)) return;
-      let messageId = this.currentMessageId;
-      this.assistantMessagesThisTurn += 1;
-      if (!messageId) messageId = this.messageIdForTurn(this.turn || 1);
-      else if (this.assistantMessagesThisTurn > 1) {
-        messageId = `${this.currentMessageId}_${this.assistantMessagesThisTurn}`;
+      const content = msg.message?.content ?? msg.content;
+      if (typeof content === "string") {
+        this.emitAssistantText(content);
+        return;
       }
+      if (!Array.isArray(content)) return;
+      const textParts: string[] = [];
       for (const block of content) {
         if (block?.type === "text" && typeof block.text === "string") {
-          this.sink({ kind: "message.final", messageId, content: block.text, role: "assistant" });
+          textParts.push(block.text);
         } else if (block?.type === "tool_use") {
           const toolCallId = String(block.id ?? `toolu_${randomUUID()}`);
           const tool = String(block.name ?? "unknown");
@@ -227,10 +252,9 @@ class ClaudeCompatRuntime implements AdapterSession {
                 ? input.file_path
                 : undefined;
           this.sink({ kind: "tool.requested", toolCallId, tool, command, input });
-        } else if (block?.type === "thinking" && typeof block.thinking === "string") {
-          this.sink({ kind: "message.delta", messageId: `${messageId}_thinking`, delta: block.thinking });
         }
       }
+      if (textParts.length > 0) this.emitAssistantText(textParts.join(""));
       return;
     }
     if (type === "user") {
@@ -269,18 +293,61 @@ class ClaudeCompatRuntime implements AdapterSession {
       return;
     }
     if (type === "result") {
+      const resultPayload =
+        msg.result && typeof msg.result === "object" ? (msg.result as Record<string, any>) : undefined;
+      const resultSid =
+        typeof msg.session_id === "string"
+          ? msg.session_id
+          : typeof resultPayload?.session_id === "string"
+            ? resultPayload.session_id
+            : undefined;
+      if (resultSid && resultSid !== this.nativeSessionId) {
+        this.nativeSessionId = resultSid;
+        this.sink({ kind: "meta", nativeKey: `${this.adapter.config.nativePrefix}:${resultSid}` });
+      }
       if (this.adapter.capabilities.tokenUsage) {
-        const usageRaw = msg.usage ?? {};
+        const usageRaw = msg.usage ?? resultPayload?.usage ?? {};
         const inputTokens = Number(usageRaw.input_tokens ?? 0);
         const outputTokens = Number(usageRaw.output_tokens ?? 0);
+        const cost = typeof msg.total_cost_usd === "number" ? msg.total_cost_usd : resultPayload?.total_cost_usd;
         const usage: Usage = {
           inputTokens,
           outputTokens,
           totalTokens: inputTokens + outputTokens,
-          ...(typeof msg.total_cost_usd === "number" ? { estimatedCostUsd: msg.total_cost_usd } : {}),
+          ...(typeof cost === "number" ? { estimatedCostUsd: cost } : {}),
         };
         this.sink({ kind: "usage", usage });
       }
+      const isError =
+        msg.is_error === true ||
+        resultPayload?.is_error === true ||
+        (typeof msg.subtype === "string" && msg.subtype.startsWith("error")) ||
+        (typeof resultPayload?.subtype === "string" && resultPayload.subtype.startsWith("error"));
+      const resultText =
+        typeof msg.result === "string"
+          ? msg.result
+          : typeof resultPayload?.result === "string"
+            ? resultPayload.result
+            : typeof resultPayload?.text === "string"
+              ? resultPayload.text
+              : typeof msg.response === "string"
+                ? msg.response
+                : undefined;
+      if (!this.finalEmittedThisTurn && this.currentMessageId && this.streamedText) {
+        this.sink({
+          kind: "message.final",
+          messageId: this.currentMessageId,
+          content: this.streamedText,
+          role: "assistant",
+          ...(isError ? { interrupted: true } : {}),
+        });
+        this.finalEmittedThisTurn = true;
+        this.currentMessageId = "";
+        this.streamedText = "";
+      } else if (!this.finalEmittedThisTurn && !isError && resultText) {
+        this.emitAssistantText(resultText);
+      }
+      this.turnActive = false;
       this.sink({ kind: "status", status: "idle", step: null });
       return;
     }
@@ -301,6 +368,9 @@ class ClaudeCompatRuntime implements AdapterSession {
     this.turn += 1;
     this.assistantMessagesThisTurn = 0;
     this.currentMessageId = this.messageIdForTurn(this.turn);
+    this.streamedText = "";
+    this.finalEmittedThisTurn = false;
+    this.turnActive = true;
     this.sink({ kind: "status", status: "running", step: { kind: "thinking" } });
     const payload = {
       type: "user",

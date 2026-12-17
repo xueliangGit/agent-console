@@ -41,6 +41,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function main() {
   const sid = resumeId || `mock-thread-${Date.now().toString(36)}`;
   send({ type: "thread.started", thread_id: sid });
+  if (!process.stdin.isTTY) {
+    process.stderr.write("Reading additional input from stdin...\n");
+    for await (const _ of process.stdin) {
+      // drain stdin until EOF like codex exec does
+    }
+  }
 
   if (prompt === "!exit 1") {
     process.stderr.write("mock codex failure\n");

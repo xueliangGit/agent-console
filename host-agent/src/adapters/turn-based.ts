@@ -256,13 +256,14 @@ class TurnRuntime implements AdapterSession {
     }
 
     const args = [...this.binary.prefixArgs, ...invocation.args];
+    const hasStdin = invocation.stdin !== undefined;
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(this.binary.command, args, {
         cwd: this.projectPath,
         env: { ...process.env, ...(invocation.env ?? {}) },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+        stdio: hasStdin ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
+      }) as ChildProcessWithoutNullStreams;
     } catch (err) {
       this.busy = false;
       this.alive = false;
@@ -284,7 +285,7 @@ class TurnRuntime implements AdapterSession {
       this.adapter.releaseRuntime(this.sessionId, this);
     });
     child.on("close", (code, signal) => this.onClose(child, code, signal));
-    child.stdin.on("error", () => {
+    child.stdin?.on("error", () => {
       // ignore broken pipe; close handler reports state
     });
 
@@ -297,8 +298,10 @@ class TurnRuntime implements AdapterSession {
       this.sink({ kind: "raw", text: line });
     });
 
-    if (invocation.stdin !== undefined) child.stdin.write(invocation.stdin);
-    child.stdin.end();
+    if (hasStdin && child.stdin) {
+      child.stdin.write(invocation.stdin);
+      child.stdin.end();
+    }
   }
 
   private onStdoutLine(line: string): void {

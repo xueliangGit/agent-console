@@ -43,7 +43,7 @@ afterEach(async () => {
   while (dirs.length) cleanupDir(dirs.pop()!);
 });
 
-function setup() {
+function setup(opts?: { logRaw?: (sessionId: string, text: string) => void }) {
   for (const [key, value] of Object.entries(MOCKS)) setEnv(key, value);
   for (const key of [
     "CBC_DANGEROUS_MODE",
@@ -56,11 +56,14 @@ function setup() {
     "GEMINI_SANDBOX",
     "CODEX_SANDBOX",
     "MOCK_CLI_PREFIX",
+    "MOCK_DELAY_INIT_MS",
+    "MOCK_EVENT_FIELD",
+    "MOCK_ENFORCE_PROMPT_FLAG",
   ]) {
     setEnv(key, undefined);
   }
   const registry = createDefaultRegistry();
-  const { core, dir } = createCore({ registry });
+  const { core, dir } = createCore({ registry, logRaw: opts?.logRaw });
   dirs.push(dir);
   cores.push(core);
   return { core, registry };
@@ -305,6 +308,8 @@ describe("extended agent adapters", () => {
     const { sessionId } = await newSession(core, "qodercli", "lifecycle");
     await sendAndWaitFinal(core, sessionId, "hello no-tool", "已完成：hello no-tool");
     expect(core.store.getSession(sessionId)!.nativeKey).toMatch(/^qodercli:mock-qodercli-/);
+    const events = core.store.getEvents(sessionId, 0).events;
+    expect(events.some((e) => e.type === "message.delta")).toBe(true);
 
     await core.handleCommand(
       makeCommand({ action: "send_message", args: { text: "run tool" } }, sessionId),
@@ -329,6 +334,8 @@ describe("extended agent adapters", () => {
   it("agy streams messages and tools without hook approval and supports stop/resume", async () => {
     const { core } = setup();
     setEnv("MOCK_CLI_PREFIX", "agy");
+    setEnv("MOCK_EVENT_FIELD", "1");
+    setEnv("MOCK_ENFORCE_PROMPT_FLAG", "1");
     const { sessionId } = await newSession(core, "agy", "lifecycle");
     await sendAndWaitFinal(core, sessionId, "hello no-tool", "已完成：hello no-tool");
     expect(core.store.getSession(sessionId)!.nativeKey).toMatch(/^agy:mock-agy-/);
@@ -350,10 +357,10 @@ describe("extended agent adapters", () => {
   it("dsh headless streams NDJSON, tools and supports stop/resume", async () => {
     const { core } = setup();
     const { sessionId } = await newSession(core, "dsh", "lifecycle");
-    const session = core.store.getSession(sessionId)!;
-    expect(session.nativeKey).toMatch(/^dsh:/);
+    expect(core.store.getSession(sessionId)!.nativeKey).toBeUndefined();
 
     await sendAndWaitFinal(core, sessionId, "hello no-tool", "已完成：hello no-tool");
+    expect(core.store.getSession(sessionId)!.nativeKey).toMatch(/^dsh:dsh-/);
     const ack = await core.handleCommand(
       makeCommand({ action: "send_message", args: { text: "run tool" } }, sessionId),
     );
@@ -455,6 +462,71 @@ describe("extended agent adapters", () => {
       expect(ended && ended.type === "session.ended" && ended.payload.reason).toBe("exit");
     }
   }, 25_000);
+
+  it("claude-compat keeps streamed message id aligned and drops thinking blocks", async () => {
+    const { core } = setup();
+    for (const agent of ["cbc", "qodercli"]) {
+      setEnv("MOCK_CLI_PREFIX", agent);
+      const { sessionId } = await newSession(core, agent, `think-${agent}`);
+      await sendAndWaitFinal(core, sessionId, "hello no-tool", "已完成：hello no-tool");
+      const proj = core.store.getProjection(sessionId)!;
+      const assistantMsgs = Object.values(proj.messages).filter(
+        (m) => m.role === "assistant" && m.messageId.startsWith(`m_${sessionId}_`),
+      );
+      expect(assistantMsgs).toHaveLength(1);
+      expect(assistantMsgs[0].messageId).toMatch(new RegExp(`^m_${sessionId}_[a-z0-9]{8}_1$`));
+      expect(assistantMsgs[0].final).toBe(true);
+      expect(allMessageContent(core, sessionId)).not.toContain("SECRET_THOUGHT");
+      expect(allMessageContent(core, sessionId)).not.toContain("收到:");
+      await core.handleCommand(makeCommand({ action: "stop", args: {} }, sessionId));
+      await waitFor(() => core.store.getSession(sessionId)?.status === "done", {
+        timeout: 8000,
+        label: `${agent} stopped after think`,
+      });
+      const after = core.store.getProjection(sessionId)!;
+      const assistantAfter = Object.values(after.messages).filter(
+        (m) => m.role === "assistant" && m.messageId.startsWith(`m_${sessionId}_`),
+      );
+      expect(assistantAfter).toHaveLength(1);
+      expect(assistantAfter[0].interrupted).toBe(false);
+      expect(allMessageContent(core, sessionId)).not.toContain("SECRET_THOUGHT");
+    }
+  }, 25_000);
+
+  it("claude-compat does not mark a turn idle when delayed init arrives mid-turn", async () => {
+    const { core } = setup();
+    setEnv("MOCK_CLI_PREFIX", "cbc");
+    setEnv("MOCK_DELAY_INIT_MS", "100");
+    const projectDir = tempDir("ext-compat-delay-");
+    dirs.push(projectDir);
+    const prompt = `no-tool ${"x".repeat(200)}`;
+    const ack = await core.handleCommand(
+      makeCommand({ action: "new_session", args: { agent: "cbc", projectPath: projectDir, initialPrompt: prompt } }),
+    );
+    expect(ack.status).toBe("accepted");
+    const sessionId = (ack.result as { sessionId: string }).sessionId;
+    await waitFor(() => allMessageContent(core, sessionId).includes("已完成：no-tool"), {
+      timeout: 8000,
+      label: "delayed init final",
+    });
+    const events = core.store.getEvents(sessionId, 0).events;
+    const finalIdx = events.findIndex(
+      (e) => e.type === "message.final" && e.payload.role === "assistant" && e.payload.content.includes("已完成：no-tool"),
+    );
+    const earlyIdle = events.findIndex(
+      (e, idx) => idx < finalIdx && e.type === "session.status" && e.payload.status === "idle",
+    );
+    expect(finalIdx).toBeGreaterThanOrEqual(0);
+    expect(earlyIdle).toBe(-1);
+  }, 20_000);
+
+  it("writes raw adapter diagnostics through host log sink", async () => {
+    const raws: Array<[string, string]> = [];
+    const { core } = setup({ logRaw: (sid, text) => raws.push([sid, text]) });
+    const { sessionId } = await newSession(core, "cbc", "raw");
+    core.handleSignal(sessionId, { kind: "raw", text: "diagnostic line\nsecond" });
+    expect(raws.some(([sid, text]) => sid === sessionId && text.includes("diagnostic line second"))).toBe(true);
+  }, 15_000);
 
   it("marks sessions failed when turn-based CLIs exit non-zero", async () => {
     const { core } = setup();

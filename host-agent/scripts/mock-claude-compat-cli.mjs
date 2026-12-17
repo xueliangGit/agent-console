@@ -22,6 +22,24 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--model") model = argv[++i];
 }
 
+if (process.env.MOCK_ENFORCE_PROMPT_FLAG === "1") {
+  const pFlag = argv.find((a) => a === "-p" || a.startsWith("-p="));
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] !== "-p") continue;
+    const next = argv[i + 1];
+    if (!next || next.startsWith("-")) {
+      process.stderr.write(
+        `Error: -p took "${next ?? ""}" as its prompt. Attach the prompt to the flag (-p='your prompt') and move --output-format elsewhere\n`,
+      );
+      process.exit(1);
+    }
+  }
+  if (!pFlag) {
+    process.stderr.write("Error: missing -p prompt flag\n");
+    process.exit(1);
+  }
+}
+
 function readHookCommand() {
   if (!settingsPath) return null;
   try {
@@ -62,20 +80,45 @@ function askHook(hookCommand, sessionId, toolName, toolInput) {
 
 const hookCommand = readHookCommand();
 const sessionId = resumeId || `mock-${process.env.MOCK_CLI_PREFIX || "compat"}-${Date.now().toString(36)}`;
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+const rawSend = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+const eventStyle = process.env.MOCK_EVENT_FIELD === "1";
+const send = (obj) => {
+  if (!eventStyle) {
+    rawSend(obj);
+    return;
+  }
+  if (obj.type === "result") {
+    const { type, ...rest } = obj;
+    rawSend({ event: "result", result: rest });
+    return;
+  }
+  if (obj.type === "stream_event") {
+    const ev = obj.event;
+    if (ev?.type === "content_block_delta") {
+      rawSend({ event: "content_block_delta", session_id: obj.session_id, delta: ev.delta });
+    }
+    return;
+  }
+  const { type, ...rest } = obj;
+  rawSend({ event: type, ...rest });
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const partial = argv.includes("--include-partial-messages");
 
 let aborted = false;
 let turn = 0;
 
-send({
+const initMessage = {
   type: "system",
   subtype: "init",
   session_id: sessionId,
   model,
   tools: ["Bash", "Write", "Read"],
   cwd: process.cwd(),
-});
+};
+const initDelay = Number(process.env.MOCK_DELAY_INIT_MS || 0);
+if (initDelay > 0) setTimeout(() => send(initMessage), initDelay);
+else send(initMessage);
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("close", () => process.exit(0));
@@ -135,21 +178,23 @@ async function handleTurn(text) {
     return;
   }
 
-  const intro = `收到: ${text}`;
-  const chunks = [];
-  for (let i = 0; i < intro.length; i += 6) chunks.push(intro.slice(i, i + 6));
-  for (const chunk of chunks) {
-    if (aborted) break;
-    send({
-      type: "stream_event",
-      event: {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "text_delta", text: chunk },
-      },
-      session_id: sessionId,
-    });
-    await sleep(5);
+  if (partial) {
+    const intro = `收到: ${text}`;
+    const chunks = [];
+    for (let i = 0; i < intro.length; i += 6) chunks.push(intro.slice(i, i + 6));
+    for (const chunk of chunks) {
+      if (aborted) break;
+      send({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: chunk },
+        },
+        session_id: sessionId,
+      });
+      await sleep(5);
+    }
   }
   if (aborted) {
     aborted = false;
@@ -207,6 +252,11 @@ async function handleTurn(text) {
     }
   }
 
+  send({
+    type: "assistant",
+    session_id: sessionId,
+    message: { id: messageId, role: "assistant", content: [{ type: "thinking", thinking: "SECRET_THOUGHT" }] },
+  });
   send({
     type: "assistant",
     session_id: sessionId,

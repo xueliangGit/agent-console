@@ -111,7 +111,7 @@ export function createGeminiAdapter(): TurnAgentAdapter {
     dangerEnvVar: "GEMINI_DANGEROUS_MODE",
     generateSessionIdOnSpawn: true,
     buildInvocation: (ctx) => {
-      const args = ["-p", ctx.text, "-o", "stream-json"];
+      const args = ["-p", ctx.text, "-o", "stream-json", "--skip-trust"];
       if (ctx.isResume && ctx.nativeSessionId) {
         args.push("--resume", ctx.nativeSessionId);
       } else if (ctx.nativeSessionId) {

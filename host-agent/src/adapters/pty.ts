@@ -34,17 +34,25 @@ const PTY_CAPABILITIES: Capabilities = CapabilitiesSchema.parse({
   subagents: false,
 });
 
-const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+const ANSI_RE =
+  /\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]|\u001b\][\s\S]*?(?:\u0007|\u001b\\)|\u001b[P^_X][\s\S]*?(?:\u001b\\|\u0007)|\u001b[()][0-9A-Za-z]|\u001b[\x20-\x7e]/g;
 
 export function stripAnsi(input: string): string {
   return input.replace(ANSI_RE, "");
+}
+
+function sanitizePtyText(input: string): string {
+  return stripAnsi(input)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
 }
 
 export function analyzePtyLine(line: string): {
   status: "waiting_approval" | "waiting_input" | "idle" | "running";
   detail?: string;
 } {
-  const text = line.trim();
+  const text = sanitizePtyText(line).trim();
   if (!text) return { status: "running" };
   if (/(\(y\/n\)|\[y\/N\]|\(yes\/no\)|allow tool .*\?|approve\?)/i.test(text)) {
     return { status: "waiting_approval", detail: text.slice(-200) };
@@ -66,17 +74,20 @@ export class PtySignalAnalyzer {
   constructor(sessionId: string, private readonly messageId = `pty_${sessionId}`) {}
 
   feed(chunk: string, sink: SignalSink): void {
-    const clean = stripAnsi(chunk);
+    const clean = sanitizePtyText(chunk);
     if (!clean) return;
     sink({ kind: "raw", text: clean });
     sink({ kind: "message.delta", messageId: this.messageId, delta: clean });
 
-    const parts = (this.lineBuf + clean).split(/\r?\n/);
+    const parts = (this.lineBuf + clean).split("\n");
     this.lineBuf = parts.pop() ?? "";
     for (const part of parts) {
       if (part.trim()) this.classify(part, sink);
     }
-    if (this.lineBuf.trim()) this.classify(this.lineBuf, sink);
+    if (this.lineBuf.trim()) {
+      const pending = analyzePtyLine(this.lineBuf);
+      if (pending.status !== "running") this.classify(this.lineBuf, sink);
+    }
   }
 
   private classify(line: string, sink: SignalSink): void {

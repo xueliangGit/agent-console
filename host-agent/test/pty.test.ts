@@ -41,6 +41,28 @@ describe("PTY analyzer", () => {
     expect(statuses).toHaveLength(1);
     expect(statuses[0].kind === "status" && statuses[0].status).toBe("running");
   });
+
+  it("strips extra escape sequences and control characters from terminal output", () => {
+    expect(stripAnsi("x\u001b=ready\u001b]0;title\u0007")).toBe("xready");
+    expect(stripAnsi("\u001b[32mok\u001b[0m\u001b[?2004h")).toBe("ok");
+    expect(analyzePtyLine("Password:\u001b=").status).toBe("waiting_input");
+    expect(analyzePtyLine("compiling\u0007 sources...").status).toBe("running");
+    const signals: RawSignal[] = [];
+    const analyzer = new PtySignalAnalyzer("s_ptyclean");
+    analyzer.feed("clean\u001b=\u0007 text\r\n", (s) => signals.push(s));
+    for (const s of signals) {
+      if (s.kind === "raw") {
+        expect(s.text).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+        expect(s.text).not.toContain("\u001b");
+      }
+      if (s.kind === "message.delta") {
+        expect(s.delta).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+        expect(s.delta).not.toContain("\u001b");
+      }
+    }
+    const delta = signals.find((s) => s.kind === "message.delta");
+    expect(delta && delta.kind === "message.delta" && delta.delta).toContain("clean text\n");
+  });
 });
 
 describe("PTY adapter fallback (mock plain CLI)", () => {

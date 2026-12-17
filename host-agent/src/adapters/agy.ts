@@ -23,7 +23,7 @@ export function createAgyAdapter(): ClaudeCompatAdapter {
     envVar: "AGY_BIN",
     binNames: ["agy"],
     capabilities: AGY_CAPABILITIES,
-    baseArgs: ["-p", "--output-format", "stream-json", "--input-format", "stream-json"],
+    baseArgs: ["--output-format", "stream-json", "--input-format", "stream-json", "-p="],
     supportsHooks: false,
     acceptsModel: false,
     dangerEnvVar: "AGY_DANGEROUS_MODE",

@@ -18,6 +18,7 @@ export interface HostCoreOptions {
   resolveProject?: ConstructorParameters<typeof CommandRunner>[4]["resolveProject"];
   approvalTtlMs?: number;
   alwaysAllowTtlMs?: number;
+  logRaw?: (sessionId: string, text: string) => void;
 }
 
 export class HostCore {
@@ -176,6 +177,17 @@ export class HostCore {
         break;
       }
       case "raw": {
+        const line = signal.text.replace(/[\r\n]+/g, " ").trim();
+        if (!line) break;
+        const truncated = line.length > 1000 ? `${line.slice(0, 1000)}...` : line;
+        const logger =
+          this.options.logRaw ??
+          ((sid: string, text: string) => console.error(`[host-agent] raw[${sid}] ${text}`));
+        try {
+          logger(sessionId, truncated);
+        } catch {
+          // ignore logging failures
+        }
         break;
       }
     }

@@ -81,11 +81,11 @@ export function createDshAdapter(): TurnAgentAdapter {
     envVar: "DSH_BIN",
     binNames: ["dsh"],
     capabilities: DSH_CAPABILITIES,
-    generateSessionIdOnSpawn: true,
-    buildInvocation: (ctx) => ({
-      args: ["headless", "--json", "--session-id", ctx.nativeSessionId ?? ctx.sessionId],
-      stdin: ctx.text,
-    }),
+    buildInvocation: (ctx) => {
+      const args = ["headless", "--json"];
+      if (ctx.isResume && ctx.nativeSessionId) args.push("--session-id", ctx.nativeSessionId);
+      return { args, stdin: ctx.text };
+    },
     handleEvent: handleDshEvent,
   });
 }

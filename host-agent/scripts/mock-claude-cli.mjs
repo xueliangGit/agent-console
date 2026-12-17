@@ -79,14 +79,17 @@ function runStreamJson() {
   let aborted = false;
   let turn = 0;
 
-  send({
+  const initMessage = {
     type: "system",
     subtype: "init",
     session_id: sessionId,
     model,
     tools: ["Bash", "Write", "Read"],
     cwd: process.cwd(),
-  });
+  };
+  const initDelay = Number(process.env.MOCK_DELAY_INIT_MS || 0);
+  if (initDelay > 0) setTimeout(() => send(initMessage), initDelay);
+  else send(initMessage);
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("close", () => process.exit(0));
@@ -248,6 +251,15 @@ function runStreamJson() {
       }
     }
 
+    send({
+      type: "assistant",
+      session_id: sessionId,
+      message: {
+        id: messageId,
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "SECRET_THOUGHT" }],
+      },
+    });
     send({
       type: "assistant",
       session_id: sessionId,

@@ -374,6 +374,66 @@ describe("Claude Code adapter with mock CLI (hooks + stream-json)", () => {
     });
   }, 15_000);
 
+  it("ignores thinking blocks and does not duplicate the assistant reply after stop", async () => {
+    const { core } = setup();
+    const { sessionId } = await newClaudeSession(core, "thinking");
+    await core.handleCommand(
+      makeCommand({ action: "send_message", args: { text: "hello no-tool" } }, sessionId),
+    );
+    await waitFor(() => allMessageContent(core, sessionId).includes("已完成：hello no-tool"), {
+      timeout: 8000,
+      label: "thinking turn final",
+    });
+    await waitFor(() => core.store.getSession(sessionId)?.status === "idle", { label: "thinking idle" });
+    const proj = core.store.getProjection(sessionId)!;
+    const assistantMsgs = Object.values(proj.messages).filter(
+      (m) => m.role === "assistant" && m.messageId.startsWith(`m_${sessionId}_`),
+    );
+    expect(assistantMsgs).toHaveLength(1);
+    expect(assistantMsgs[0].messageId).toMatch(new RegExp(`^m_${sessionId}_[a-z0-9]{8}_1$`));
+    expect(allMessageContent(core, sessionId)).not.toContain("SECRET_THOUGHT");
+    await core.handleCommand(makeCommand({ action: "stop", args: {} }, sessionId));
+    await waitFor(() => core.store.getSession(sessionId)?.status === "done", {
+      timeout: 8000,
+      label: "thinking session stopped",
+    });
+    const after = Object.values(core.store.getProjection(sessionId)!.messages).filter(
+      (m) => m.role === "assistant" && m.messageId.startsWith(`m_${sessionId}_`),
+    );
+    expect(after).toHaveLength(1);
+    expect(after[0].interrupted).toBe(false);
+    expect(allMessageContent(core, sessionId)).not.toContain("SECRET_THOUGHT");
+  }, 20_000);
+
+  it("does not mark a turn idle when delayed init arrives mid-turn", async () => {
+    const { core } = setup();
+    setEnv("MOCK_DELAY_INIT_MS", "100");
+    const projectDir = tempDir("claude-delay-init-");
+    dirs.push(projectDir);
+    const prompt = `no-tool ${"x".repeat(200)}`;
+    const ack = await core.handleCommand(
+      makeCommand({
+        action: "new_session",
+        args: { agent: "claude", projectPath: projectDir, initialPrompt: prompt },
+      }),
+    );
+    expect(ack.status).toBe("accepted");
+    const sessionId = (ack.result as { sessionId: string }).sessionId;
+    await waitFor(() => allMessageContent(core, sessionId).includes("已完成：no-tool"), {
+      timeout: 8000,
+      label: "claude delayed init final",
+    });
+    const events = core.store.getEvents(sessionId, 0).events;
+    const finalIdx = events.findIndex(
+      (e) => e.type === "message.final" && e.payload.role === "assistant" && e.payload.content.includes("已完成：no-tool"),
+    );
+    const earlyIdle = events.findIndex(
+      (e, idx) => idx < finalIdx && e.type === "session.status" && e.payload.status === "idle",
+    );
+    expect(finalIdx).toBeGreaterThanOrEqual(0);
+    expect(earlyIdle).toBe(-1);
+  }, 20_000);
+
   it("marks dangerMode and approval none when CLAUDE_DANGEROUS_MODE=1", async () => {
     setEnv("CLAUDE_BIN", mockCliPath());
     setEnv("CLAUDE_DANGEROUS_MODE", "1");

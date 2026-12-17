@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
 const argv = process.argv.slice(2);
 
 if (argv.includes("--version") || argv.includes("-v")) {
@@ -10,6 +13,19 @@ let sessionId = null;
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--session-id") sessionId = argv[++i];
 }
+const stateFile = path.join(process.cwd(), ".mock-dsh-session");
+if (sessionId) {
+  let existing = null;
+  try {
+    existing = existsSync(stateFile) ? readFileSync(stateFile, "utf8").trim() : null;
+  } catch {
+    existing = null;
+  }
+  if (!existing || existing !== sessionId) {
+    process.stderr.write(`dsh: session "${sessionId}" does not exist; omit --session-id to start a new Session\n`);
+    process.exit(1);
+  }
+}
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -18,7 +34,11 @@ async function main() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const text = Buffer.concat(chunks).toString("utf8").trim();
-  const sid = sessionId || `dsh-${Date.now().toString(36)}`;
+  let sid = sessionId;
+  if (!sid) {
+    sid = `dsh-${Date.now().toString(36)}`;
+    writeFileSync(stateFile, sid);
+  }
 
   send({ type: "session", session_id: sid });
 

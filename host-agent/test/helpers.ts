@@ -37,6 +37,7 @@ export function createCore(opts?: {
   alwaysAllowTtlMs?: number;
   maxConcurrentSessions?: number;
   hostId?: string;
+  logRaw?: (sessionId: string, text: string) => void;
 }): { core: HostCore; dir: string; db: HostDatabase } {
   const dir = opts?.dir ?? tempDir();
   const db = new HostDatabase(path.join(dir, "test.sqlite"));
@@ -55,6 +56,7 @@ export function createCore(opts?: {
     approvalTtlMs: opts?.approvalTtlMs,
     alwaysAllowTtlMs: opts?.alwaysAllowTtlMs,
     maxConcurrentSessions: opts?.maxConcurrentSessions,
+    logRaw: opts?.logRaw,
   });
   return { core, dir, db };
 }
