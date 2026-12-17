@@ -189,6 +189,11 @@ describe("debug-web page defaults and failure UX wiring", () => {
     assert.match(app, /loadMoreLocalSessions/);
     assert.match(app, /\blimit\b/);
     assert.match(app, /\boffset\b/);
+    assert.match(app, /params\.set\("cli"/);
+    assert.match(app, /localSessionsFilter/);
+    assert.match(app, /selectLocalCliFilter/);
+    assert.match(app, /正在加载/);
+    assert.match(app, /可继续加载/);
     assert.doesNotMatch(app, /discover=/);
   });
 

@@ -8,6 +8,7 @@ import {
   filterLocalSessions,
   finalizeOpenMessages,
   localCliFilterOptionsHtml,
+  localCliMeta,
   localLoadMoreHtml,
   localSessionCardHtml,
   localSessionCounts,
@@ -38,6 +39,8 @@ const state = {
   localSessions: [],
   localSessionErrors: [],
   localCliFilter: "all",
+  localSessionsFilter: "all",
+  localSessionsRequestSeq: 0,
   localSessionsLoadedAt: null,
   localSessionsLoading: false,
   localSessionsLoadingMore: false,
@@ -425,15 +428,44 @@ function updateAdapterHint() {
     : `不可用: ${p.reason ?? "未知原因"}（PTY 兜底请选 pty）`;
 }
 
-function applyLocalSessionsPayload(data) {
-  const sessions = Array.isArray(data.sessions) ? data.sessions : [];
-  state.localSessions = sessions;
-  state.localSessionErrors = Array.isArray(data.errors) ? data.errors : [];
-  state.localSessionsLoadedAt = data.generatedAt ?? Date.now();
-  state.localSessionsCounts = data.counts && typeof data.counts === "object" ? data.counts : null;
-  state.localSessionsTotal =
-    typeof data.total === "number" ? data.total : (data.counts?.total ?? sessions.length);
-  state.localSessionsHasMore = Boolean(data.hasMore ?? data.truncated ?? sessions.length < state.localSessionsTotal);
+function mergeLocalSessionsCounts(data, filter) {
+  const incoming = data?.counts && typeof data.counts === "object" ? data.counts : null;
+  if (!incoming) return;
+  if (!filter || filter === "all") {
+    state.localSessionsCounts = { ...incoming };
+    return;
+  }
+  const base = state.localSessionsCounts && typeof state.localSessionsCounts === "object"
+    ? { ...state.localSessionsCounts }
+    : {};
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === "total" || typeof value !== "number" || !Number.isFinite(value)) continue;
+    base[key] = value;
+  }
+  let total = 0;
+  for (const [key, value] of Object.entries(base)) {
+    if (key === "total" || typeof value !== "number" || !Number.isFinite(value)) continue;
+    total += value;
+  }
+  base.total = total;
+  state.localSessionsCounts = base;
+}
+
+function localSessionsParams(filter, limit, offset, forceRefresh) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (filter && filter !== "all") params.set("cli", filter);
+  if (forceRefresh) params.set("refresh", "1");
+  return params;
+}
+
+function currentFilterTotal(data, filter, sessions) {
+  const incoming = data?.counts && typeof data.counts === "object" ? data.counts : null;
+  if (typeof data?.total === "number") return data.total;
+  if (filter && filter !== "all") {
+    if (incoming && typeof incoming[filter] === "number") return incoming[filter];
+    return sessions.length;
+  }
+  return incoming && typeof incoming.total === "number" ? incoming.total : sessions.length;
 }
 
 async function fetchLocalSessions(params) {
@@ -446,48 +478,76 @@ async function fetchLocalSessions(params) {
 }
 
 async function refreshLocalSessions(forceRefresh = false) {
-  if (state.localSessionsLoading || state.localSessionsLoadingMore) return;
+  const filter = state.localCliFilter || "all";
+  const seq = ++state.localSessionsRequestSeq;
+  const sameFilter = state.localSessionsFilter === filter;
+  const limit = Math.max(
+    LOCAL_SESSIONS_PAGE_SIZE,
+    sameFilter ? state.localSessions.length || LOCAL_SESSIONS_PAGE_SIZE : LOCAL_SESSIONS_PAGE_SIZE,
+  );
   state.localSessionsLoading = true;
   try {
-    const limit = Math.max(LOCAL_SESSIONS_PAGE_SIZE, state.localSessions.length || LOCAL_SESSIONS_PAGE_SIZE);
-    const params = new URLSearchParams({ limit: String(limit), offset: "0" });
-    if (forceRefresh) params.set("refresh", "1");
-    const data = await fetchLocalSessions(params);
-    applyLocalSessionsPayload(data);
+    const data = await fetchLocalSessions(localSessionsParams(filter, limit, 0, forceRefresh));
+    if (seq !== state.localSessionsRequestSeq) return;
+    state.localSessionsLoading = false;
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    state.localSessions = sessions;
+    state.localSessionsFilter = filter;
+    state.localSessionErrors = Array.isArray(data.errors) ? data.errors : [];
+    state.localSessionsLoadedAt = data.generatedAt ?? Date.now();
+    state.localSessionsTotal = Math.max(0, currentFilterTotal(data, filter, sessions));
+    state.localSessionsHasMore = Boolean(
+      data.hasMore ?? data.truncated ?? state.localSessions.length < state.localSessionsTotal,
+    );
+    mergeLocalSessionsCounts(data, filter);
     renderLocalSessions();
     renderAdapters();
   } catch (err) {
+    if (seq !== state.localSessionsRequestSeq) return;
+    state.localSessionsLoading = false;
     state.localSessionErrors = [{ cli: "local-sessions", message: err.message || String(err) }];
+    if (!sameFilter) {
+      state.localSessions = [];
+      state.localSessionsFilter = filter;
+      state.localSessionsTotal = 0;
+      state.localSessionsHasMore = false;
+    }
     renderLocalSessions();
     if (forceRefresh) showNotice(`刷新本机会话失败: ${err.message}`, true);
   } finally {
-    state.localSessionsLoading = false;
+    if (seq === state.localSessionsRequestSeq) state.localSessionsLoading = false;
   }
 }
 
 async function loadMoreLocalSessions() {
-  if (state.localSessionsLoading || state.localSessionsLoadingMore || !state.localSessionsHasMore) return;
+  const filter = state.localCliFilter || "all";
+  if (
+    state.localSessionsLoading ||
+    state.localSessionsLoadingMore ||
+    !state.localSessionsHasMore ||
+    state.localSessionsFilter !== filter
+  ) {
+    return;
+  }
+  const seq = state.localSessionsRequestSeq;
   state.localSessionsLoadingMore = true;
   try {
     const offset = state.localSessions.length;
-    const params = new URLSearchParams({
-      limit: String(LOCAL_SESSIONS_PAGE_SIZE),
-      offset: String(offset),
-      refresh: "1",
-    });
-    const data = await fetchLocalSessions(params);
+    const data = await fetchLocalSessions(
+      localSessionsParams(filter, LOCAL_SESSIONS_PAGE_SIZE, offset, true),
+    );
+    if (seq !== state.localSessionsRequestSeq) return;
     const incoming = Array.isArray(data.sessions) ? data.sessions : [];
     const seen = new Set(state.localSessions.map((s) => s.id));
     const appended = incoming.filter((s) => s?.id && !seen.has(s.id));
     state.localSessions = [...state.localSessions, ...appended];
     state.localSessionErrors = Array.isArray(data.errors) ? data.errors : [];
     state.localSessionsLoadedAt = data.generatedAt ?? Date.now();
-    state.localSessionsCounts = data.counts && typeof data.counts === "object" ? data.counts : state.localSessionsCounts;
-    state.localSessionsTotal =
-      typeof data.total === "number" ? data.total : (data.counts?.total ?? state.localSessions.length);
+    state.localSessionsTotal = Math.max(0, currentFilterTotal(data, filter, state.localSessions));
     state.localSessionsHasMore = Boolean(
       data.hasMore ?? data.truncated ?? state.localSessions.length < state.localSessionsTotal,
     );
+    mergeLocalSessionsCounts(data, filter);
     renderLocalSessions();
     renderAdapters();
   } catch (err) {
@@ -503,35 +563,66 @@ function localCountsForDisplay() {
   return { ...base, ...state.localSessionsCounts };
 }
 
+function localFilterLabel(filter) {
+  return !filter || filter === "all" ? "全部 CLI" : localCliMeta(filter).name;
+}
+
+function selectLocalCliFilter(nextFilter) {
+  const filter = nextFilter || "all";
+  if (filter === state.localCliFilter && filter === state.localSessionsFilter && !state.localSessionsLoading) {
+    renderLocalSessions();
+    return;
+  }
+  state.localCliFilter = filter;
+  state.localSessions = [];
+  state.localSessionsTotal = 0;
+  state.localSessionsHasMore = false;
+  state.localSessionsLoading = true;
+  renderLocalSessions();
+  void refreshLocalSessions(false);
+}
+
 function renderLocalSessions() {
   const listEl = $("local-session-list");
   const filterEl = $("local-cli-filter");
   const summaryEl = $("local-sessions-summary");
   if (!listEl) return;
   const counts = localCountsForDisplay();
+  const filter = state.localCliFilter || "all";
+  const label = localFilterLabel(filter);
   if (filterEl) {
-    filterEl.innerHTML = localCliFilterOptionsHtml(state.localCliFilter, counts);
-    if (filterEl.value !== state.localCliFilter) filterEl.value = state.localCliFilter;
+    filterEl.innerHTML = localCliFilterOptionsHtml(filter, counts);
+    if (filterEl.value !== filter) filterEl.value = filter;
   }
-  const filtered = filterLocalSessions(state.localSessions, state.localCliFilter);
+  const moreEl = $("local-load-more");
+  if (state.localSessionsLoading && !state.localSessions.length) {
+    if (summaryEl) summaryEl.textContent = `正在加载 ${label} 本机会话…`;
+    if (moreEl) moreEl.innerHTML = "";
+    listEl.innerHTML = `<div class="muted">正在加载 ${esc(label)} 本机会话…</div>`;
+    return;
+  }
+  const filtered = filterLocalSessions(state.localSessions, filter);
   const errorsText = state.localSessionErrors.length
     ? ` · 部分探测降级: ${state.localSessionErrors.map((e) => `${e.cli}: ${e.message}`).join("; ")}`
     : "";
   const loadedText = state.localSessionsLoadedAt
     ? ` · 扫描于 ${new Date(state.localSessionsLoadedAt).toLocaleTimeString()}`
     : "";
-  const total = state.localSessionsTotal || counts.total || state.localSessions.length;
+  const total = Number.isFinite(state.localSessionsTotal) ? state.localSessionsTotal : filtered.length;
   const loaded = state.localSessions.length;
+  const remaining = Math.max(0, total - loaded);
   const moreText = state.localSessionsHasMore ? "（可继续加载）" : "";
+  const scopeText = filter === "all" ? "" : `当前筛选 ${label}：`;
   if (summaryEl) {
-    summaryEl.textContent = `共 ${total} 个，已加载 ${loaded} 个，显示 ${filtered.length} 个${moreText}${loadedText}${errorsText}`;
+    summaryEl.textContent = `${scopeText}共 ${total} 个，已加载 ${loaded} 个，显示 ${filtered.length} 个${moreText}${loadedText}${errorsText}`;
   }
-  const moreEl = $("local-load-more");
   if (moreEl) {
     moreEl.innerHTML = localLoadMoreHtml(loaded, total, state.localSessionsHasMore);
   }
   if (!filtered.length) {
-    listEl.innerHTML = `<div class="muted">未发现本机会话</div>`;
+    const scope = filter === "all" ? "本机" : `${label} `;
+    const moreHint = remaining > 0 ? `，还有 ${remaining} 个可继续加载` : "";
+    listEl.innerHTML = `<div class="muted">未发现${scope}会话${moreHint}</div>`;
     return;
   }
   const now = Date.now();
@@ -810,8 +901,7 @@ document.addEventListener("click", async (ev) => {
         await loadMoreLocalSessions();
         break;
       case "filter-local":
-        state.localCliFilter = target.dataset.cli || "all";
-        renderLocalSessions();
+        selectLocalCliFilter(target.dataset.cli || "all");
         $("local-sessions-panel")?.scrollIntoView({ block: "nearest" });
         break;
       case "import-local": {
@@ -920,8 +1010,7 @@ document.addEventListener("input", (ev) => {
 
 document.addEventListener("change", (ev) => {
   if (ev.target?.id === "local-cli-filter") {
-    state.localCliFilter = ev.target.value || "all";
-    renderLocalSessions();
+    selectLocalCliFilter(ev.target.value || "all");
   }
 });
 

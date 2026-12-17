@@ -15,6 +15,7 @@ import {
   safeReadJson,
   safeStat,
   sanitizeTitle,
+  stripInjectedBlocks,
   walkFiles,
 } from "./util.js";
 
@@ -36,18 +37,25 @@ function workspacePath(value: unknown): string | undefined {
   return undefined;
 }
 
+function cleanQoderUserText(raw: string): string {
+  let text = stripInjectedBlocks(raw, ["local-command-caveat", "system-reminder", "command-caveat"]);
+  text = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  text = text.replace(/^Caveat:\s*/i, "").trim();
+  return text;
+}
+
 function firstUserText(records: Record<string, unknown>[]): string {
   for (const record of records) {
     const type = typeof record.type === "string" ? record.type : "";
     const message = (record.message ?? {}) as Record<string, unknown>;
     const role = typeof message.role === "string" ? message.role : typeof record.role === "string" ? record.role : "";
     if (type === "last-prompt") {
-      const prompt = extractText(record.prompt ?? record.content ?? record.display ?? record.text);
-      if (prompt.trim()) return prompt;
+      const prompt = cleanQoderUserText(extractText(record.prompt ?? record.content ?? record.display ?? record.text));
+      if (prompt) return prompt;
     }
     if (type !== "user" && role !== "user") continue;
-    const text = extractText(message.content ?? record.content);
-    if (text.trim()) return text;
+    const text = cleanQoderUserText(extractText(message.content ?? record.content));
+    if (text) return text;
   }
   return "";
 }
@@ -80,25 +88,114 @@ function firstPositiveInt(...values: unknown[]): number | undefined {
   return undefined;
 }
 
-function looksLikeQoderCliCommand(command: string): boolean {
-  if (!command) return false;
-  if (/\.app\/Contents\/MacOS\//i.test(command) && !/qodercli/i.test(command)) return false;
-  if (/qodercli/i.test(command)) return true;
-  return /(?:^|[\s/])qoder(?:$|[\s/])/i.test(command);
+function tokenizeCommand(command: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  const flush = () => {
+    if (current) {
+      tokens.push(current);
+      current = "";
+    }
+  };
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        current += command[++i];
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      current += command[++i];
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return tokens;
 }
 
-function processMatchesSession(
-  proc: ProcessEntry,
-  sessionIds: string[],
-  cwd: string | undefined,
-  statePid: number | undefined,
-): boolean {
-  if (!looksLikeQoderCliCommand(proc.command)) return false;
-  if (statePid && proc.pid === statePid) return true;
-  for (const id of sessionIds) {
-    if (id && proc.command.includes(id)) return true;
+function executableBase(token: string): string {
+  const normalized = token.replace(/\\/g, "/");
+  const slash = normalized.lastIndexOf("/");
+  return (slash >= 0 ? normalized.slice(slash + 1) : normalized).toLowerCase();
+}
+
+function isQoderExecutable(token: string): boolean {
+  const base = executableBase(token);
+  if (base !== "qodercli" && base !== "qoder") return false;
+  const normalized = token.replace(/\\/g, "/");
+  if (/\.app\/Contents\/MacOS\//i.test(normalized) && base !== "qodercli") return false;
+  return true;
+}
+
+const SCRIPT_INTERPRETERS = new Set(["node", "nodejs", "bun", "deno"]);
+const INTERPRETER_OPTIONS_WITH_VALUE = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "--conditions",
+  "--input-type",
+]);
+
+function isQoderCliProcess(proc: ProcessEntry): boolean {
+  const argv = tokenizeCommand(proc.command);
+  if (argv.length === 0) return false;
+  if (isQoderExecutable(argv[0])) return true;
+  if (!SCRIPT_INTERPRETERS.has(executableBase(argv[0]))) return false;
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--") {
+      const script = argv[i + 1];
+      return Boolean(script && isQoderExecutable(script));
+    }
+    if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") return false;
+    if (arg.startsWith("-")) {
+      if (INTERPRETER_OPTIONS_WITH_VALUE.has(arg)) i += 1;
+      continue;
+    }
+    return isQoderExecutable(arg);
   }
-  return Boolean(cwd && proc.command.includes(cwd));
+  return false;
+}
+
+function processMatchesSession(proc: ProcessEntry, sessionIds: string[], cwd: string | undefined): boolean {
+  if (!isQoderCliProcess(proc)) return false;
+  const argv = tokenizeCommand(proc.command);
+  const values = new Set<string>();
+  for (const token of argv.slice(1)) {
+    values.add(token);
+    const eq = token.indexOf("=");
+    if (eq > 0) values.add(token.slice(eq + 1));
+  }
+  for (const id of sessionIds) {
+    if (id && values.has(id)) return true;
+  }
+  if (cwd) {
+    const normalizedCwd = cwd.replace(/\/+$/, "") || cwd;
+    for (const value of values) {
+      const normalized = value.replace(/\/+$/, "") || value;
+      if (normalized === normalizedCwd) return true;
+    }
+  }
+  return false;
 }
 
 async function findStateFile(dir: string, sessionId: string): Promise<string | undefined> {
@@ -179,7 +276,7 @@ export async function scanQodercliSessions(ctx: ScanContext): Promise<LocalSessi
       if (statePid && ctx.pidAlive(statePid)) {
         const processes = await getProcesses();
         const self = processes.find((proc) => proc.pid === statePid);
-        if (!self || looksLikeQoderCliCommand(self.command)) {
+        if (!self || isQoderCliProcess(self)) {
           running = true;
           status = "running";
           statusSource = "state-pid";
@@ -188,7 +285,7 @@ export async function scanQodercliSessions(ctx: ScanContext): Promise<LocalSessi
       }
       if (!running) {
         const processes = await getProcesses();
-        const matched = processes.find((proc) => processMatchesSession(proc, sessionIds, cwd, statePid));
+        const matched = processes.find((proc) => processMatchesSession(proc, sessionIds, cwd));
         if (matched) {
           running = true;
           status = "running";
