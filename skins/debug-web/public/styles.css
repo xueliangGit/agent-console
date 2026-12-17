@@ -81,7 +81,12 @@ textarea:disabled { opacity: 0.5; cursor: not-allowed; }
 .approval-card.high { border-color: var(--red); background: #2a1517; }
 .approval-card .cmd { font-family: ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; background: var(--bg); padding: 6px; border-radius: 4px; margin: 6px 0; }
 .approval-card .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.banner { padding: 8px 10px; border-radius: 6px; background: #2d1416; border: 1px solid var(--red); color: #ffb3ad; margin-bottom: 10px; }
+.banner { padding: 8px 10px; border-radius: 6px; background: #2d1416; border: 1px solid var(--red); color: #ffb3ad; margin-bottom: 10px; white-space: pre-wrap; word-break: break-word; }
+.banner.ended { background: var(--panel); border-color: var(--border); color: var(--muted); }
+.banner .banner-detail { margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.ended-notice { margin-top: 8px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); font-size: 12px; }
+.ended-notice.failed { border-color: var(--red); background: #2d1416; color: #ffb3ad; }
+.ended-notice pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .diff-row { font-size: 12px; font-family: ui-monospace, monospace; }
 .send-box { display: flex; flex-direction: column; gap: 8px; }
 .send-box .row { display: flex; gap: 8px; justify-content: flex-end; }

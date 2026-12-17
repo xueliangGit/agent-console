@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   applyMessageEvent,
   approvalCanAlwaysAllow,
   approvalCardHtml,
+  buildEndedInfo,
+  canResumeSession,
   createThrottler,
+  endedInfoText,
   finalizeOpenMessages,
   messageStateLabel,
+  resumeBlockedReason,
 } from "../public/ui-logic.js";
 
 function ev(seq, type, payload, ts = 1000 + seq) {
@@ -93,6 +98,75 @@ describe("debug-web message store", () => {
     assert.equal(user.final, true);
     assert.equal(user.interrupted, false);
     assert.equal(messageStateLabel(user), "final");
+  });
+});
+
+describe("debug-web session ended and resume state", () => {
+  it("captures ended failure summary and reason details", () => {
+    const ended = buildEndedInfo(ev(1, "session.ended", { reason: "error", summary: "spawn ENOENT" }));
+    assert.equal(ended.failed, true);
+    assert.equal(ended.summary, "spawn ENOENT");
+    assert.equal(endedInfoText(ended), "error");
+
+    const exited = buildEndedInfo(ev(2, "session.ended", { reason: "exit", exitCode: 2, summary: "boom" }));
+    assert.equal(exited.failed, true);
+    assert.equal(endedInfoText(exited), "exit / exit 2");
+
+    const stopped = buildEndedInfo(ev(3, "session.ended", { reason: "stopped" }));
+    assert.equal(stopped.failed, false);
+  });
+
+  it("blocks resume for failed sessions without nativeKey and explains why", () => {
+    const failedNoKey = {
+      status: "failed",
+      capabilities: { resume: true, attachExisting: false },
+    };
+    assert.equal(
+      resumeBlockedReason(failedNoKey),
+      "该会话没有 nativeKey（启动即失败），请修正后新建会话",
+    );
+    assert.equal(canResumeSession(failedNoKey), false);
+
+    const failedWithKey = {
+      status: "failed",
+      nativeKey: "claude:abc",
+      capabilities: { resume: true, attachExisting: false },
+    };
+    assert.equal(resumeBlockedReason(failedWithKey), "");
+    assert.equal(canResumeSession(failedWithKey), true);
+
+    const noResumeCap = {
+      status: "done",
+      nativeKey: "claude:abc",
+      capabilities: { resume: false, attachExisting: false },
+    };
+    assert.equal(canResumeSession(noResumeCap), false);
+
+    const running = {
+      status: "running",
+      nativeKey: "claude:abc",
+      capabilities: { resume: true },
+    };
+    assert.equal(canResumeSession(running), false);
+  });
+});
+
+describe("debug-web page defaults and failure UX wiring", () => {
+  const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+
+  it("leaves project path empty with placeholder and remembers last path", () => {
+    assert.doesNotMatch(html, /value="\/data\/shared\/agent-console"/);
+    assert.match(html, /id="new-project"[^>]*placeholder=/);
+    assert.match(app, /localStorage/);
+    assert.match(app, /请填写项目路径/);
+  });
+
+  it("shows ended summary and blocks nativeKey-less resume", () => {
+    assert.match(app, /buildEndedInfo/);
+    assert.match(app, /resumeBlockedReason/);
+    assert.match(app, /ended-notice/);
+    assert.match(app, /该会话没有 nativeKey（启动即失败），请修正后新建会话/);
   });
 });
 

@@ -52,7 +52,7 @@ apps/desktop/
 
 - 启动时确保用户数据目录与 `desktop-config.json` 存在（默认 `%APPDATA%/agent-console`、`~/Library/Application Support/agent-console`、`$XDG_CONFIG_HOME/agent-console` 或 `~/.config/agent-console`），Host 数据在 `<root>/host-data`，日志在 `<root>/logs/`。配置解析/校验失败时把损坏文件备份为 `desktop-config.json.corrupt.<ms>` 并重写默认配置（日志记录备份路径）。
 - 通过 `std::process::Command` 启动内置 Node 运行 `resources/host-agent/dist/main.js`，注入 `AGENT_CONSOLE_DATA_DIR`、`AGENT_CONSOLE_PORT`、`AGENT_CONSOLE_HOST=127.0.0.1`、`AGENT_CONSOLE_AUTOSTART=1`、主机名，以及网关模式下的 `AGENT_CONSOLE_GATEWAY_URL`/`AGENT_CONSOLE_ENROLL_SECRET`；清空继承的 `AGENT_CONSOLE_*`、`NODE_OPTIONS`、`NODE_PATH`、`ELECTRON_RUN_AS_NODE` 避免串环境。stdout/stderr 追加到 `<logs>/host.log`。
-- Unix 下启动 Host 时在继承 PATH 末尾追加 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/Library/pnpm`、`~/.npm-global/bin`、`~/.local/share/pnpm`（去重），使非交互 login shell 下也能探测到 pnpm / npm-global 安装的 `claude`、`cbc`、`opencode`、`codex`、`gemini` 以及 `~/.local/bin` 的 `qodercli`/`agy` 与 `/usr/local/bin` 的 `dsh`；Host 侧仍可用 `CLAUDE_BIN`、`CBC_BIN`、`QODERCLI_BIN`、`AGY_BIN`、`DSH_BIN`、`OPENCODE_BIN`、`CODEX_BIN`、`GEMINI_BIN` 显式覆盖（适配器探测与 mock/云端验证范围见 `docs/adapters.md`）。
+- 启动 Host 时将内置 Node 二进制所在目录（`spec.program` 父目录）置于子进程 PATH 最前（所有平台），Unix 下再在继承 PATH 末尾追加 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/Library/pnpm`、`~/.npm-global/bin`、`~/.local/share/pnpm`（去重），使 pnpm/npm 包装脚本（`exec node`）以及非交互 login shell 下都能找到内置 Node 和 `claude`、`cbc`、`opencode`、`codex`、`gemini`、`qodercli`、`agy`、`dsh`；Host 侧仍可用 `CLAUDE_BIN`、`CBC_BIN`、`QODERCLI_BIN`、`AGY_BIN`、`DSH_BIN`、`OPENCODE_BIN`、`CODEX_BIN`、`GEMINI_BIN` 显式覆盖（适配器探测与 mock/云端验证范围见 `docs/adapters.md`）。
 - Unix 下 sidecar 以独立进程组启动，停止时先 SIGTERM 整个进程组，最多等待 5s，超时 SIGKILL 进程组，避免子进程残留；Windows 使用 `taskkill /PID <pid> /T /F` 终止进程树。退出、重启、安装更新前均停止 sidecar，保证 `host.lock.json` 释放；Unix 下接管 SIGTERM/SIGINT，应用退出事件兜底清理。
 - 单实例由 `tauri-plugin-single-instance` 保证；第二次启动会唤起并聚焦内嵌控制台窗口。
 - 启动与内嵌控制台：正常启动（非 `--hidden`）在 Host 健康检查通过后自动显示独立的内嵌控制台窗口（label `console`，标题「Agent Console · 控制台」，1280×860、最小 920×640、居中），主窗口保持隐藏。控制台窗口以预建隐藏 `about:blank` 窗口加载本机 Host 地址 `http://127.0.0.1:{port}/`（不把 local token 放入 URL；Host 在 HTML 注入 `agent-console-local-token` meta，debug-web 自动读取并完成 Bearer/WS 鉴权；WebView 仅加载远程页面，capability 仅授权 `main` 窗口，不授予控制台页面 Tauri IPC）。窗口注入右下角「设置」按钮（id `ac-open-settings`，脚本不含 token），点击跳转哨兵路径 `/__agent_console_settings`，由 `on_navigation` 拦截并唤起主窗口；导航仅允许与当前控制台同源及 `about:blank`，其他地址被阻止并写 `desktop.log`。Host 重启或端口变更后，已加载的控制台窗口会在新 Host 健康后自动重新导航。等待 Host 健康超时或启动失败时写日志「等待 Host 就绪超时，未自动显示内嵌控制台」并在正常启动时回退显示主窗口；`--hidden` 启动不自动弹出控制台，仅在无托盘宿主时显示主窗口。
@@ -104,7 +104,7 @@ pnpm --filter @agent-console/desktop exec tauri build \
 pnpm --filter @agent-console/desktop typecheck       # 语法/Tauri 配置/图标/界面元素引用/清单版本检查
 pnpm --filter @agent-console/desktop test            # 前端逻辑/配置/脚本与 workflow 结构测试（17 个）
 pnpm --filter @agent-console/desktop check:resources # 校验已生成的随包资源
-pnpm --filter @agent-console/desktop test:rust       # Rust 单元测试（46 个）
+pnpm --filter @agent-console/desktop test:rust       # Rust 单元测试（48 个，含 PATH 注入内置 Node 目录）
 pnpm --filter @agent-console/desktop set-version v0.2.0 # 手动同步三个版本清单（发版 workflow 自动调用）
 ```
 
@@ -114,7 +114,7 @@ pnpm --filter @agent-console/desktop set-version v0.2.0 # 手动同步三个版�
 
 仓库提供两个 GitHub Actions 工作流：
 
-- **持续集成**（`.github/workflows/ci.yml`）：`push` 到 `master`/`main` 或提交 PR 时在 `ubuntu-latest` 上执行：安装 pnpm 12.18.0、Node 22、Rust stable 与 Linux WebKit/GTK 依赖 → `pnpm install --frozen-lockfile` → `pnpm typecheck` → `pnpm test`（含桌面端 17 个 `node:test` 与其余 269 个用例，共 286 个）→ `pnpm build` → `pnpm check:kernel` → `pnpm --filter @agent-console/desktop prepare:host` → `check:resources` → `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（桌面 Rust 46 个测试）。Rust 构建缓存使用 `rust-cache`。macOS/Windows 的跨平台 CI 可按需在矩阵中追加 `macos-latest`/`windows-latest`（需对应的系统依赖与 node-pty 原生构建环境）。
+- **持续集成**（`.github/workflows/ci.yml`）：`push` 到 `master`/`main` 或提交 PR 时在 `ubuntu-latest` 上执行：安装 pnpm 12.18.0、Node 22、Rust stable 与 Linux WebKit/GTK 依赖 → `pnpm install --frozen-lockfile` → `pnpm typecheck` → `pnpm test`（含桌面端 17 个 `node:test` 与其余 273 个用例，共 290 个）→ `pnpm build` → `pnpm check:kernel` → `pnpm --filter @agent-console/desktop prepare:host` → `check:resources` → `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（桌面 Rust 48 个测试）。Rust 构建缓存使用 `rust-cache`。macOS/Windows 的跨平台 CI 可按需在矩阵中追加 `macos-latest`/`windows-latest`（需对应的系统依赖与 node-pty 原生构建环境）。
 - **桌面发版**（`.github/workflows/release-desktop.yml`）：推送 `v*` tag，或 `workflow_dispatch` 手动填写**必填** tag（必须形如 `v0.2.0`）→ 先解析并校验 tag，再执行 `set-version.mjs` 把 `vX.Y.Z` 的版本同步写入 `tauri.conf.json`、`Cargo.toml`、`package.json` → 矩阵在 `macos-15-intel`（x64）、`macos-15`（arm64）、`windows-latest`（x64）、`ubuntu-latest`（x64）上安装依赖、`pnpm build`、`prepare:host`、`check:resources`，再由 `tauri-apps/tauri-action@v0` 构建安装包（mac dmg/app、win NSIS/MSI、Linux deb/AppImage），创建/更新 GitHub Release 并上传全部安装包，同时生成 `latest.json` 与 `.sig`（需配置签名密钥，见下）→ 客户端定时检查该 `latest.json` 发现新版本后后台下载并提示重启安装，实现自动更新。
 
 发版流程约定：**改版本号 → 打 `vX.Y.Z` tag → push**（或手动 dispatch 填 tag）。workflow 会以 tag 为准覆盖三个清单版本，保证安装包版本号与 `latest.json` 一致，避免客户端因本地版本号未更新而无法识别新版本。

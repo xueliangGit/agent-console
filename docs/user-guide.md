@@ -185,7 +185,7 @@ pnpm host
   | `codex` | Codex CLI（实测 0.145.0） | `CODEX_BIN` | 每轮 `codex exec --json` JSONL，无 stdin 输入时关闭 stdin 避免阻塞读取；支持 `exec resume`/用量；默认 `-a never -s workspace-write`（`CODEX_SANDBOX` 可调），`CODEX_DANGEROUS_MODE=1` 走 bypass；无 Host 审批/diff |
   | `gemini` | Gemini CLI（实测 0.73.0） | `GEMINI_BIN` | 每轮 `gemini -p ... -o stream-json --skip-trust`（非交互免未信任目录报错），支持用量/恢复；权限由 `GEMINI_APPROVAL_MODE`、`GEMINI_DANGEROUS_MODE=1`（yolo）与 `GEMINI_SANDBOX` 控制；无 Host 审批。账号不符合套餐时会报 `IneligibleTierError`（账号侧限制） |
 
-- 探测时优先读取上述 `<TOOL>_BIN`；未设置时自动查找 PATH 以及 `~/Library/pnpm`、`~/.npm-global/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.local/share/pnpm`（桌面 APP 已把这些目录加入 Host 子进程 PATH）。如果你的 CLI 安装在其他位置，在启动 Host/桌面配置环境变量中设置 `<TOOL>_BIN` 为绝对路径即可。
+- 探测时优先读取上述 `<TOOL>_BIN`；未设置时自动查找 PATH 以及 `~/Library/pnpm`、`~/.npm-global/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.local/share/pnpm`（桌面 APP 会把内置 Node 所在目录置于 Host 子进程 PATH 最前，再追加这些目录，确保 pnpm/npm 包装脚本可调用 `node`）。如果你的 CLI 安装在其他位置，在启动 Host/桌面配置环境变量中设置 `<TOOL>_BIN` 为绝对路径即可。
 - `cbc`、`qodercli` 的 hooks/审批复用 Claude Code 设置格式，但真实 CLI 兼容性尚未完全真机验证；`agy`、`dsh`、`opencode`、`codex`、`gemini` 不提供 Host 审批记录/放行规则，不会伪造审批事件，工具是否执行取决于各 CLI 自身权限模式或上述环境变量。真实 CLI 的流式事件字段仍需在已登录的机器上复核；`claude`/`claude-compat` 的 thinking 块会被忽略，不再进入消息正文，`system/init` 只在无进行中轮次时触发 idle，流式 delta 与 final 使用同一 messageId、stop 不重复收尾；PTY 输出会清理 ANSI 转义与控制字符并避免半行/转义导致的状态抖动；各适配器子进程 stderr/stdout 原始诊断（`raw`）会写入 Host 日志（桌面 APP 为 `host.log`），不进入协议事件流。
 - 若都未安装：Host 仍可使用 **PTY 兜底**适配器（`pty`），但能力有限——不创建正式审批记录、不支持放行规则/审批命令/diff，仅根据输出文本推断状态。
 
@@ -212,13 +212,13 @@ pnpm host
 - 顶部可切换不同 Host（主机）；右上角「新建会话」。
 - 会话列表优先展示**等待审批**、**等待输入**的会话，方便先处理阻塞事项；卡片展示适配器能力、项目路径、状态与阻塞原因。
 - 顶部横幅会提示同步中/离线/缓存显示等状态；离线时可查看已缓存的会话，但不会在后台偷偷发送命令。
-- 新建会话：选择主机、适配器（来自 Host 探测或已有会话，展示能力摘要，不硬编码 Agent 名称）、填写**项目路径**（绝对路径）、可选标题与首条消息，点「创建」。
+- 新建会话：选择主机、适配器（来自 Host 探测或已有会话，展示能力摘要，不硬编码 Agent 名称）、填写**项目路径**（绝对路径，默认留空并带 placeholder，未填写会阻止提交；debug-web 会记住上次成功使用的本机路径）、可选标题与首条消息，点「创建」。
 
 ### 3.4 会话与聊天
 
 - 点开一个会话进入聊天页：顶部有「返回」、会话标题与元信息、「恢复」与「停止」。
 - 消息支持流式输出；向上翻阅历史时不会强制滚回底部，接近底部时自动跟随。输入框最多 20000 字符，点击「发送」发送消息。
-- 会话结束后输入框禁用；点「恢复」可恢复会话（历史保留）。
+- 会话结束后输入框禁用；点「恢复」可恢复会话（历史保留）。失败会话会显示 `session.ended` 的 reason/exitCode/summary（如 `spawn ENOENT`）；启动即失败且没有 `nativeKey` 的会话不能恢复，会提示「该会话没有 nativeKey（启动即失败），请修正后新建会话」，请修正问题后新建会话。
 - 等待审批时，审批卡片显示在消息区上方，命令内容与风险等级一目了然。
 
 ### 3.5 审批操作（低/中/高危）
@@ -262,8 +262,9 @@ pnpm host
 | 问题 | 说明与处理 |
 | --- | --- |
 | 没有安装 `claude` / 适配器不可用 | 用户本人安装 Claude Code CLI 并完成登录，确认 `claude --version` 正常后重启 Host；也可使用已支持的 `cbc`/`qodercli`/`agy`/`dsh`/`opencode`/`codex`/`gemini`（用 `<TOOL>_BIN` 指定路径），临时可用 PTY 兜底适配器。 |
-| 桌面 APP 探测不到 pnpm/npm 全局安装的 CLI | 桌面 sidecar 已追加 `~/Library/pnpm`、`~/.npm-global/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 到 PATH；仍探测不到时在宿主环境中设置 `CBC_BIN`/`QODERCLI_BIN`/`AGY_BIN`/`DSH_BIN`/`OPENCODE_BIN`/`CODEX_BIN`/`GEMINI_BIN` 为绝对路径并重启 Host。 |
+| 桌面 APP 探测不到 pnpm/npm 全局安装的 CLI | 桌面 sidecar 已把内置 Node 目录置于 Host 子进程 PATH 最前，并追加 `~/Library/pnpm`、`~/.npm-global/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`；若包装脚本仍报 `exec: node: not found`，确认安装包包含内置 Node 并重启 Host；仍探测不到时在宿主环境中设置 `CBC_BIN`/`QODERCLI_BIN`/`AGY_BIN`/`DSH_BIN`/`OPENCODE_BIN`/`CODEX_BIN`/`GEMINI_BIN` 为绝对路径并重启 Host。 |
 | 新增适配器没有审批卡片 / 工具直接执行 | `agy`、`dsh`、`opencode`、`codex`、`gemini` 未接入 Host 审批桥（`approval:none`），由各 CLI 自身权限策略或环境变量控制；`cbc`/`qodercli` 通过 Claude 兼容 hooks 触发审批（兼容性未真机验证）。 |
+| 会话失败但点恢复杂报 `unsupported_capability: 缺少 nativeKey，无法重新附着该会话` | 该会话启动即失败（无 `nativeKey`），已禁用恢复按钮并在详情/消息流展示 `session.ended` 的失败原因（如 `spawn ENOENT`）；请按提示修正环境或项目路径后新建会话。 |
 | `agy` 报 `Eligibility check failed: Your current account is not eligible for Antigravity` / `gemini` 报 `IneligibleTierError` | 均为账号侧资格/套餐限制，不是适配器参数或 Host 问题；请按 CLI 提示更换/升级有资格的账号或迁移后重试，或改用其他已安装登录的 CLI。 |
 | `gemini` 报未信任目录 `Gemini CLI is not running in a trusted directory...` | 适配器已默认追加 `--skip-trust`；若使用旧版或自定义命令，仍需确保传入 `--skip-trust` 或在环境设置 `GEMINI_CLI_TRUST_WORKSPACE=true`。 |
 | `dsh` 报 `session "..." does not exist; omit --session-id to start a new Session` | 新会话不应传 `--session-id`；适配器已改为新会话省略、仅续轮/resume 传入并从 `session/session_id` 事件解析会话 ID。若仍出现，检查是否混用旧版本 Host。 |

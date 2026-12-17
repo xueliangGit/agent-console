@@ -6,6 +6,47 @@ export function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+export function buildEndedInfo(event) {
+  const p = event?.payload ?? {};
+  const failed =
+    p.reason === "error" ||
+    (p.reason !== "stopped" && typeof p.exitCode === "number" && p.exitCode !== 0);
+  return {
+    failed,
+    reason: typeof p.reason === "string" ? p.reason : "",
+    exitCode: typeof p.exitCode === "number" ? p.exitCode : null,
+    signal: typeof p.signal === "string" ? p.signal : null,
+    summary: typeof p.summary === "string" ? p.summary : "",
+    at: event?.ts ?? Date.now(),
+  };
+}
+
+export function endedInfoText(ended) {
+  if (!ended) return "";
+  const parts = [];
+  if (ended.reason) parts.push(ended.reason);
+  if (typeof ended.exitCode === "number") parts.push(`exit ${ended.exitCode}`);
+  if (ended.signal) parts.push(`signal ${ended.signal}`);
+  return parts.join(" / ");
+}
+
+export function resumeBlockedReason(session) {
+  if (!session) return "";
+  const caps = session.capabilities ?? {};
+  if (!caps.resume && !caps.attachExisting) return "该适配器不支持恢复会话";
+  if (["starting", "running", "waiting_approval", "waiting_input"].includes(session.status)) {
+    return "会话仍在运行，无需恢复";
+  }
+  if (session.status === "failed" && !String(session.nativeKey ?? "").trim()) {
+    return "该会话没有 nativeKey（启动即失败），请修正后新建会话";
+  }
+  return "";
+}
+
+export function canResumeSession(session) {
+  return Boolean(session) && resumeBlockedReason(session) === "";
+}
+
 export function approvalCanAlwaysAllow(approval) {
   return approval?.risk !== "high";
 }

@@ -23,13 +23,13 @@
     <aside class="sidebar">
       <section class="panel">
         <h2>新建会话</h2>
-        <form id="new-session-form" class="form">
+        <form id="new-session-form" class="form" novalidate>
           <label>Agent
             <select id="new-agent" name="agent"></select>
           </label>
           <p class="hint" id="adapter-hint"></p>
           <label>项目路径
-            <input id="new-project" name="projectPath" value="/data/shared/agent-console" required />
+            <input id="new-project" name="projectPath" placeholder="本机项目绝对目录，如 /Users/you/project" required />
           </label>
           <label>标题（可选）
             <input id="new-title" name="title" placeholder="留空自动命名" />

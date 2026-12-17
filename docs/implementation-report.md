@@ -9,7 +9,7 @@
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |
 | M0 | 协议 v1 模型、统一信封、bootstrap/resync、8 命令动作、审批/事件/错误码契约 | 已完成（19 契约测试） |
-| M1 | Host Agent：状态 reducer、SQLite 存储、CommandRunner/审批/放行规则、Claude（hooks + stream-json）与 PTY 适配器、本地网关、debug-web | 已完成（53 测试） |
+| M1 | Host Agent：状态 reducer、SQLite 存储、CommandRunner/审批/放行规则、Claude（hooks + stream-json）与 PTY 适配器、本地网关、debug-web | 已完成（71 测试） |
 | M2 | 云端网关：Host 注册/配对鉴权、多主机聚合、命令路由与 relay、事件环/resync、memory/Redis 状态、SQLite/PostgreSQL 持久化、静态托管 PWA/SDK | 已完成（48 测试） |
 | M3 | 移动端 PWA：连接/配对、主机/会话列表、流式聊天、审批卡片（高危长按）、停止/继续/新建、连接状态、适配器能力、PWA 安装、加密凭据 | 已完成（22 单测 + 静态托管冒烟） |
 | M4 | `packages/core-sdk`：seq 连续性、final 覆盖 delta、乐观更新、16ms 微批、命令幂等键与重试、重连/resync、离线缓存；本地 Host 托管移动端静态与 SDK | 已完成（100 测试） |
@@ -92,7 +92,7 @@
 
 ### 2.6 调试台 `skins/debug-web`
 
-保持 M1 的调试台功能（流式 50ms 节流渲染、用户消息气泡、草稿/焦点保留、高危审批保护、规则撤销、resume messageId 不复用、interrupted 终态等），9 个 `ui-logic` 单测继续通过；作为 Host 默认静态目录，不影响移动端 PWA。
+保持 M1 的调试台功能（流式 50ms 节流渲染、用户消息气泡、草稿/焦点保留、高危审批保护、规则撤销、resume messageId 不复用、interrupted 终态等），13 个 `ui-logic`/静态接线单测通过；作为 Host 默认静态目录，不影响移动端 PWA。新建会话项目路径默认留空并带 placeholder、校验必填并记住上次成功使用的本机路径；会话 `session.ended` 的 reason/exitCode/summary 在详情与消息流展示；failed 且无 `nativeKey` 的会话禁用 resume 并提示「该会话没有 nativeKey（启动即失败），请修正后新建会话」。
 
 ## 3. 部署与运维交付
 
@@ -105,7 +105,7 @@
 
 ```bash
 pnpm typecheck       # 全部 7 个 workspace 包通过（tsc --noEmit 或 node --check）
-pnpm test            # 266 用例全部通过（含桌面端 15 个 node:test；另有桌面 Rust 42 个单元测试）
+pnpm test            # 290 用例全部通过（含桌面端 17 个 node:test；另有桌面 Rust 48 个单元测试）
 pnpm build           # protocol / host-agent / gateway / core-sdk（含浏览器 IIFE）构建通过
 pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent 名称
 ```
@@ -115,12 +115,12 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 | 包 | 测试数 | 覆盖重点 |
 | --- | --- | --- |
 | `@agent-console/protocol` | 19 | 模型/状态迁移/信封闭环/标识/同步契约（含 allowRules 快照/resync 与 seq_gap 错误码） |
-| `@agent-console/host-agent` | 53 | reducer、CommandRunner 幂等持久化/并发/审批与用户消息落盘时机、allow 规则固定审批会话且命令字面匹配（不解释旧正则）、SessionStore 持久化与 200 环/allowRules、LocalGateway HTTP/WS/心跳/本地 token 与 Host/Origin 严格校验/token 转义/移动端静态与 SDK/probes/SPA/防穿越、PTY、mock CLI 端到端（hooks/审批/拒绝/always_allow/撤销/diff/stop/resume/interrupted/dangerMode）、单实例锁陈旧接管/并发恢复/link 失败保留 claim 副本、cloud-link ack/outbox 结算（含 invalid 与未完全确认） |
+| `@agent-console/host-agent` | 71 | reducer、CommandRunner 幂等持久化/并发/审批与用户消息落盘时机、allow 规则固定审批会话且命令字面匹配（不解释旧正则）、SessionStore 持久化与 200 环/allowRules、LocalGateway HTTP/WS/心跳/本地 token 与 Host/Origin 严格校验/token 转义/移动端静态与 SDK/probes/SPA/防穿越、PTY、mock CLI 端到端（hooks/审批/拒绝/always_allow/撤销/diff/stop/resume/interrupted/dangerMode）、单实例锁陈旧接管/并发恢复/link 失败保留 claim 副本、cloud-link ack/outbox 结算（含 invalid 与未完全确认）、新增 7 个 CLI 适配器 |
 | `@agent-console/gateway` | 48 | token/pairing 校验、MemoryStateStore 全能力（含 append 枚举）、SQLite 持久化与 PG schema 形状（含 allow_rules 与 listApprovals/listAllowRules 空主机过滤）、网关鉴权/配对/限流/撤销/管理员 host 吊销与跨实例 relay 客户端通知/空主机 resync 返空 delta 不泄露/WS/命令路由/审批/心跳/resync 与 replay/审批上限、HostCloudLink 出站注册-配对-bootstrap-命令-事件集成、断线重连与凭证恢复、缺口降级、seq_gap 重放补齐 |
 | `@agent-console/core-sdk` | 100 | 连接/鉴权与本地 token、4003 `host revoked` 保留 token 且跳过 auth_required、seq 连续性/乱序缓冲/resync 缺口与 lastSeq/serverLastSeq 分离、消息投影（final 覆盖/interrupted/乐观替换）、16ms 微批、乐观更新与回滚、审批乐观/冲突/过期、重连退避/心跳/hello 超时、超时后显式 retry 复用幂等键与 120s 指纹/默认新 key/过期清理、allowRules 权威替换与合并、缓存恢复/保存、URL/pair 工具 |
 | `@agent-console/mobile-web` | 22 | ui-logic 排序/优先级、审批按钮与风险、高危弹窗 HTML/aria-modal、长按状态机、允许规则展示与撤销、流式消息上滑跟底控制器、能力标签、消息/会话卡片转义渲染、固定布局与全屏红屏 CSS 静态检查、app.js 接线；`node --check` |
-| `@agent-console/debug-web` | 9 | 流式合并、历史保留、用户消息顺序、interrupted、审批按钮、节流器；`node --check` |
-| `@agent-console/desktop` | 15 | 前端格式化/校验（网关 URL 格式、更新禁用文案）、Tauri 配置（macOS 11.0）、界面元素引用、资源校验（含 hooks 转发脚本）、三清单版本同步（`set-version.mjs`）与 release workflow 结构；`apps/desktop/src-tauri` 另有 42 个 Rust 单元测试（路径/配置读写校验与损坏备份、日志截取、健康/配对码、sidecar 进程组清理与 hooks 校验、更新状态机与禁用文案、打开控制台 fallback 链、托盘宿主检测与关窗策略） |
+| `@agent-console/debug-web` | 13 | 流式合并、历史保留、用户消息顺序、interrupted、审批按钮、节流器、ended 原因摘要、failed 无 nativeKey 禁 resume、项目路径空默认与 localStorage 记忆、失败原因渲染；`node --check` |
+| `@agent-console/desktop` | 17 | 前端格式化/校验（网关 URL 格式、更新禁用文案）、Tauri 配置（macOS 11.0）、界面元素引用、资源校验（含 hooks 转发脚本）、三清单版本同步（`set-version.mjs`）与 release workflow 结构；`apps/desktop/src-tauri` 另有 48 个 Rust 单元测试（路径/配置读写校验与损坏备份、日志截取、健康/配对码、sidecar 进程组清理/hooks 校验与 Host PATH 前置内置 Node 目录、更新状态机与禁用文案、打开控制台 fallback 链、托盘宿主检测与关窗策略、内嵌控制台导航与自动显示） |
 
 额外真实进程冒烟（SQLite + memory 模式网关、Host + mock CLI、Host cloud-link、移动端静态目录 `skins/mobile-web/public`；以下为本地 token 鉴权改造前的记录，当前本地鉴权由 `host-agent/test/gateway.test.ts` 覆盖）：
 
@@ -160,7 +160,7 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 实现要点：
 
 - **Rust 壳（`apps/desktop/src-tauri`）**：
-  - `sidecar.rs` 使用内置 `resources/node/bin/node` 运行 `resources/host-agent/dist/main.js`，启动前校验 hooks 转发脚本存在；注入 Host 配置环境变量、重定向日志；Unix 下以独立进程组启动并清理整组进程（超时 SIGKILL），Windows 使用 `taskkill /PID /T /F` 清理进程树；退出/重启/安装前停止并释放 `host.lock.json`。
+  - `sidecar.rs` 使用内置 `resources/node/bin/node` 运行 `resources/host-agent/dist/main.js`，启动前校验 hooks 转发脚本存在；注入 Host 配置环境变量、重定向日志；将内置 Node 所在目录置于 Host 子进程 PATH 最前并保留 Unix 下 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/Library/pnpm`、`~/.npm-global/bin`、`~/.local/share/pnpm` 追加（去重），使 pnpm/npm 包装脚本可调用 `node`；Unix 下以独立进程组启动并清理整组进程（超时 SIGKILL），Windows 使用 `taskkill /PID /T /F` 清理进程树；退出/重启/安装前停止并释放 `host.lock.json`。
   - `config.rs` 提供 `desktop-config.json` 原子写入/校验（Unix 0600）：网关 URL 校验要求 `http://`/`https://`、拒绝空白/控制字符、可解析且有有效主机名；损坏配置启动时重命名为 `.corrupt.<ms>` 后重写默认配置；Windows 覆盖保存失败时先备份旧文件、失败回滚恢复。
   - `health.rs` 读取 `/api/health` 与 `pairing.json` 计算配对码倒计时；`browser.rs` 打开控制台链路：`xdg-open`→`gio open`→探测常见浏览器（chromium/chrome/firefox/edge 等；root 下为 Chromium 类加 `--no-sandbox`），macOS 用 `open`、Windows 用 `cmd start`/`rundll32`；URL 固定回环 `http://127.0.0.1:{port}/`（不携带 token，由 Host 注入的 `agent-console-local-token` meta 与前端自动读取完成鉴权）；全部失败时返回中文友好提示「没找到默认浏览器，请手动打开 …」，技术细节只写日志，界面提供“复制地址/复制配对码”入口。
   - `tray_host.rs` 检测 Linux 真实托盘宿主（Session DBus 上 `org.kde.StatusNotifierWatcher`/`org.freedesktop.StatusNotifierWatcher` 或 X11 `_NET_SYSTEM_TRAY_S{screen}` selection owner）；`lib.rs` 保存 `TrayIcon` 句柄（避免构建返回值被释放）并以 `tray_ready = 托盘创建成功 && 宿主存在` 决策。有宿主时关窗隐藏到托盘（`set_visible(true)` 保持可见），托盘菜单含「显示主窗口/打开控制台/显示配对码/检查更新/退出」；无宿主时关窗仅最小化到任务栏并在界面提示，不把窗口藏到无法找回；退出仍通过应用按钮/菜单完整清理 Host。
@@ -170,6 +170,6 @@ pnpm check:kernel    # 内核 state/executor/uplink/storage/core 无特定 Agent
 - **资源随包分发（`scripts/prepare-host.mjs` + `verify-resources.mjs`）**：esbuild 打包 Host（external `node-pty`），复制 `host-agent/scripts/claude-hook-forwarder.mjs` 到 `resources/scripts/`（`claude.ts` 解析 `../../scripts/...` 必需）、node-pty 原生模块与 `node-addon-api`、debug-web/mobile-web 皮肤与 core-sdk 浏览器包，下载对应平台官方 Node 22.22.0 单二进制并进行 SHA256 校验（内置五平台官方值，支持 `AGENT_CONSOLE_NODE_SHA256`/`SHASUMS256.txt` 回退）；末尾强制校验 Node、Host 入口、hooks 脚本、node-pty `.node` 与皮肤/SDK 资源，`check:resources` 可独立执行。
 - **自动更新与 CI**：`plugins.updater` endpoint 指向 `https://github.com/xueliangGit/agent-console/releases/latest/download/latest.json`，pubkey 占位符待用户生成密钥后替换；release workflow 要求 tag 形如 `vX.Y.Z`，构建前用 `set-version.mjs` 同步 `tauri.conf.json`/`Cargo.toml`/`package.json` 版本（发版流程：改版本号→打 tag→push）；`ci.yml` 在 `pnpm build` 后执行 `prepare:host`/`check:resources` 再跑 Rust 测试；未配置签名时通过内联 `--config '{"bundle":{"createUpdaterArtifacts":false}}'` 关闭更新产物签名，不生成错误 cwd 的临时配置；`tauri-action@v0` 与 `actions/*@v4` 为浮动主版本（文档说明可 pin SHA），多 matrix 并行更新同一 Release/`latest.json` 的合并风险在 `docs/desktop-app.md` 说明；macOS runner 已随 GitHub 退役从 `macos-13`/`macos-14` 迁移为 `macos-15-intel`/`macos-15`。
 
-测试：Rust 42 个单元测试（`paths`/`config`/`logs`/`health`/`sidecar`/`update`/`browser`/`tray_host`，含进程组子进程清理、hooks 缺失、损坏配置备份、URL 校验、打开链路 fallback、托盘宿主判定与关窗策略）；桌面端 15 个 `node:test`（前端格式化/校验、Tauri 配置、资源校验、版本同步、workflow 结构与界面元素引用）与 `scripts/check.mjs` 检查；全仓 JS/TS 用例共 266 个全部通过。
+测试：Rust 48 个单元测试（`paths`/`config`/`logs`/`health`/`sidecar`/`update`/`browser`/`tray_host`，含进程组子进程清理、hooks 缺失、Host PATH 前置内置 Node 目录并去重保留既有追加目录、损坏配置备份、URL 校验、打开链路 fallback、托盘宿主判定与关窗策略）；桌面端 17 个 `node:test`（前端格式化/校验、Tauri 配置、资源校验、版本同步、workflow 结构与界面元素引用）与 `scripts/check.mjs` 检查；全仓 JS/TS 用例共 290 个全部通过。
 
 验证结果（本轮修复后重新打包）：Linux（Ubuntu 22.04 x64）本环境实测 `tauri build --bundles deb,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'` 成功，产物为 deb 66,950,874 字节（63.85 MiB，Installed-Size 206,469 KB ≈ 201.6 MiB）/ AppImage 138,258,936 字节（131.85 MiB）/ Rust 可执行文件 21,905,360 字节；`dpkg-deb -c` 核验包含 `resources/scripts/claude-hook-forwarder.mjs`、内置 Node 22.22.0、Host 入口、node-pty `pty.node`、皮肤与 SDK。安装 deb 后在 Xvfb 下冒烟：Host sidecar 启动、`/api/health` 与配对码正常；界面点击“打开控制台”经 fallback 由 `chromium --no-sandbox` 打开回环地址（URL 不含 token）；无托盘宿主的 `:1` 桌面关闭窗口最小化到任务栏并显示提示，不隐身；隔离 `:2` 带 systray 的桌面关闭窗口隐藏到托盘、托盘图标保持可见，托盘菜单可显示主窗口/退出并清理 Host；损坏配置备份并重写默认配置通过。未验证项：macOS/Windows 仅由 CI 配置构建，未在实机运行；自动更新签名密钥未配置，未实际执行远端下载/安装更新；真实 GNOME/KDE 桌面与开机自启未实测；详细步骤、大小与限制见 `docs/desktop-app.md`。

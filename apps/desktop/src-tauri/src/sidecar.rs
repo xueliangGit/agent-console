@@ -93,6 +93,52 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn build_host_path(program: &Path, current_path: Option<&std::ffi::OsStr>, home: Option<&str>) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = program.parent() {
+        if !parent.as_os_str().is_empty() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(current) = current_path {
+        dirs.extend(env::split_paths(current).filter(|p| !p.as_os_str().is_empty()));
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(home) = home {
+            for suffix in [
+                ".local/bin",
+                "Library/pnpm",
+                ".npm-global/bin",
+                ".local/share/pnpm",
+            ] {
+                dirs.push(Path::new(home).join(suffix));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = home;
+    }
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if !unique.contains(&dir) {
+            unique.push(dir);
+        }
+    }
+    env::join_paths(&unique).unwrap_or_else(|_| {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let joined = unique
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(sep);
+        std::ffi::OsString::from(joined)
+    })
+}
+
 pub fn resolve_node_binary(resource_root: &Path) -> Result<PathBuf, String> {
     let mut candidates = vec![resource_root.join("node").join("bin").join("node")];
     if cfg!(windows) {
@@ -191,28 +237,12 @@ impl SidecarManager {
                 cmd.env_remove(&key);
             }
         }
-        if !cfg!(windows) {
-            if let Ok(path_var) = env::var("PATH") {
-                let mut extra = vec!["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string()];
-                if let Ok(home) = env::var("HOME") {
-                    for suffix in [
-                        ".local/bin",
-                        "Library/pnpm",
-                        ".npm-global/bin",
-                        ".local/share/pnpm",
-                    ] {
-                        extra.push(format!("{home}/{suffix}"));
-                    }
-                }
-                let mut parts = vec![path_var];
-                for item in extra {
-                    if !parts.iter().any(|p| p.split(':').any(|x| x == item)) {
-                        parts.push(item);
-                    }
-                }
-                cmd.env("PATH", parts.join(":"));
-            }
-        }
+        let current_path = env::var_os("PATH");
+        let home = env::var("HOME").ok();
+        cmd.env(
+            "PATH",
+            build_host_path(&spec.program, current_path.as_deref(), home.as_deref()),
+        );
         for (key, value) in &spec.envs {
             cmd.env(key, value);
         }
@@ -405,6 +435,51 @@ mod tests {
         assert!(spec.args[0].ends_with("host-agent/dist/main.js"));
         assert!(spec.envs.contains(&("AGENT_CONSOLE_AUTOSTART".into(), "1".into())));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn host_path_prepends_node_dir_and_keeps_extra_dirs() {
+        let program = PathBuf::from("/Applications/Agent Console.app/Contents/Resources/node/bin/node");
+        let node_dir = PathBuf::from("/Applications/Agent Console.app/Contents/Resources/node/bin");
+        let current = env::join_paths(["/usr/bin", "/bin", "/usr/bin"]).unwrap();
+        let out = build_host_path(
+            &program,
+            Some(current.as_os_str()),
+            Some("/Users/tester"),
+        );
+        let dirs: Vec<PathBuf> = env::split_paths(&out).collect();
+        assert_eq!(dirs[0], node_dir);
+        assert_eq!(dirs.iter().filter(|p| **p == PathBuf::from("/usr/bin")).count(), 1);
+        assert!(dirs.contains(&PathBuf::from("/bin")));
+        #[cfg(not(windows))]
+        {
+            for expected in [
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/Users/tester/.local/bin",
+                "/Users/tester/Library/pnpm",
+                "/Users/tester/.npm-global/bin",
+                "/Users/tester/.local/share/pnpm",
+            ] {
+                assert!(
+                    dirs.iter().any(|p| p == Path::new(expected)),
+                    "missing PATH entry: {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_path_deduplicates_node_dir_already_in_path() {
+        let program = PathBuf::from("/opt/bundled/node/bin/node");
+        let current = env::join_paths(["/usr/bin", "/opt/bundled/node/bin"]).unwrap();
+        let out = build_host_path(&program, Some(current.as_os_str()), None);
+        let dirs: Vec<PathBuf> = env::split_paths(&out).collect();
+        assert_eq!(dirs[0], PathBuf::from("/opt/bundled/node/bin"));
+        assert_eq!(
+            dirs.iter().filter(|p| **p == PathBuf::from("/opt/bundled/node/bin")).count(),
+            1
+        );
     }
 
     #[test]

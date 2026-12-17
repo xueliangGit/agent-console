@@ -457,6 +457,19 @@ export function adapterLabel(session) {
   return typeof agent === "string" && agent.trim() ? agent : "未知适配器";
 }
 
+export function resumeBlockedReason(session) {
+  if (!session) return "";
+  const caps = session.capabilities ?? {};
+  if (!caps.resume && !caps.attachExisting) return "该适配器不支持恢复会话";
+  if (
+    session.status === "failed" &&
+    !String(session.nativeKey ?? "").trim()
+  ) {
+    return "该会话没有 nativeKey（启动即失败），请修正后新建会话";
+  }
+  return "";
+}
+
 export function sessionActions(session, connection) {
   const online = connection === "online";
   if (!session) {
@@ -473,7 +486,11 @@ export function sessionActions(session, connection) {
   return {
     canSend: online && !session.archivedAt && !terminal && !blocked,
     canStop: online && ["running", "waiting_approval", "waiting_input", "idle"].includes(session.status),
-    canResume: online && Boolean(caps.resume || caps.attachExisting) && !active,
+    canResume:
+      online &&
+      Boolean(caps.resume || caps.attachExisting) &&
+      !active &&
+      resumeBlockedReason(session) === "",
     canCreate: online,
   };
 }

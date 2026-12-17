@@ -8,6 +8,7 @@ import {
   createLongPressMachine,
   sessionCardHtml,
   sessionActions,
+  resumeBlockedReason,
   capabilityEntries,
   capabilityEntriesFromCaps,
   adapterLabel,
@@ -423,7 +424,7 @@ function updateComposer() {
     hintText = connectionInfo(actions.state.connection).hint;
   } else if (!actions.canSend) {
     if (actions.session.status === "done" || actions.session.status === "failed") {
-      hintText = "会话已结束，可先恢复会话";
+      hintText = resumeBlockedReason(actions.session) || "会话已结束，可先恢复会话";
     } else if (actions.session.blockedReason) {
       hintText = blockedReasonLabel(actions.session.blockedReason);
     } else if (actions.session.archivedAt) {
@@ -596,9 +597,13 @@ function renderChat(state) {
     const reasonText = ended?.reason
       ? `（${ended.reason}${typeof ended.exitCode === "number" ? `，exit ${ended.exitCode}` : ""}）`
       : "";
+    const summaryText = ended?.summary ? `：${ended.summary}` : "";
+    const resumeBlocked = resumeBlockedReason(session);
     alerts.push({
       tone: status === "failed" ? "danger" : "info",
-      text: `会话已结束${reasonText}${actions?.canResume ? "，可点击“恢复”继续。" : ""}`,
+      text: `会话已结束${reasonText}${summaryText}${
+        resumeBlocked ? `。${resumeBlocked}` : actions?.canResume ? "，可点击“恢复”继续。" : ""
+      }`,
     });
   }
   const pendingCmds = Object.values(state.pending ?? {}).filter(
@@ -756,7 +761,11 @@ async function handleSessionAction(action) {
   const allowed =
     action === "stop" ? actions.canStop && hostOnline : actions.canResume && hostOnline;
   if (!allowed) {
-    showToast("当前状态不可操作");
+    showToast(
+      action === "resume"
+        ? resumeBlockedReason(session) || "当前状态不可操作"
+        : "当前状态不可操作",
+    );
     return;
   }
   sessionActionBusy = true;

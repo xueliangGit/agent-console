@@ -1,10 +1,13 @@
 import {
   applyMessageEvent,
   approvalCardHtml,
+  buildEndedInfo,
   createThrottler,
+  endedInfoText,
   escapeHtml as esc,
   finalizeOpenMessages,
   messageStateLabel,
+  resumeBlockedReason,
 } from "./ui-logic.js";
 
 const state = {
@@ -24,6 +27,7 @@ const state = {
   allowRules: [],
   pending: new Map(),
   drafts: new Map(),
+  ended: new Map(),
   reconnectDelay: 500,
   heartbeatTimer: null,
 };
@@ -313,16 +317,17 @@ function applyEvent(e) {
       }
       if (e.payload.status === "done" || e.payload.status === "failed") {
         finalizeOpenMessages(messages, e);
+      } else {
+        state.ended.delete(e.sessionId);
       }
       break;
     }
     case "session.ended": {
       finalizeOpenMessages(messages, e);
+      const ended = buildEndedInfo(e);
+      state.ended.set(e.sessionId, ended);
       if (session) {
-        const failed =
-          e.payload.reason === "error" ||
-          (e.payload.reason !== "stopped" && typeof e.payload.exitCode === "number" && e.payload.exitCode !== 0);
-        session.status = failed ? "failed" : "done";
+        session.status = ended.failed ? "failed" : "done";
         session.step = null;
         session.pendingApprovals = [];
       }
@@ -493,6 +498,11 @@ function renderDetail() {
   const rules = state.allowRules.filter((r) => !r.revokedAt && r.expiresAt > Date.now());
   const caps = s.capabilities || {};
   const ended = s.status === "done" || s.status === "failed";
+  const endedInfo = state.ended.get(s.sessionId);
+  const endedText = endedInfoText(endedInfo);
+  const missingNativeKey = s.status === "failed" && !String(s.nativeKey ?? "").trim();
+  const resumeReason = resumeBlockedReason(s);
+  const endedSummary = endedInfo?.summary || "";
 
   const approvalsHtml = pendingApprovals.map((a) => approvalCardHtml(a)).join("");
 
@@ -514,6 +524,15 @@ function renderDetail() {
         )
         .join("")
     : `<div class="muted">暂无消息</div>`;
+
+  const endedNoticeHtml =
+    ended && (endedSummary || endedText)
+      ? `<div class="ended-notice ${s.status === "failed" ? "failed" : ""}">
+        <strong>${s.status === "failed" ? "会话失败" : "会话已结束"}${endedText ? ` · ${esc(endedText)}` : ""}</strong>
+        ${endedSummary ? `<pre>${esc(endedSummary)}</pre>` : ""}
+        ${missingNativeKey ? `<div>${esc("该会话没有 nativeKey（启动即失败），请修正后新建会话")}</div>` : ""}
+      </div>`
+      : "";
 
   const toolsHtml = tools.length
     ? tools
@@ -555,12 +574,21 @@ function renderDetail() {
           <span class="muted"> ${esc(s.agent)} · ${esc(s.sessionId)} · seq ${s.lastSeq}</span></div>
       </div>
       <div class="toolbar">
-        <button data-action="resume" ${s.status === "running" || s.status === "waiting_approval" ? "disabled" : ""}>resume</button>
+        <button data-action="resume" ${resumeReason ? "disabled" : ""} title="${esc(resumeReason)}">resume</button>
         <button class="danger" data-action="stop" ${ended ? "disabled" : ""}>stop</button>
       </div>
     </div>
     ${s.dangerMode ? `<div class="banner">⚠ 危险模式：本会话已跳过权限拦截（capabilities.approval=${esc(caps.approval)}）</div>` : ""}
     ${s.blockedReason ? `<div class="banner">阻塞原因: ${esc(s.blockedReason)}</div>` : ""}
+    ${
+      ended && (endedInfo || missingNativeKey)
+        ? `<div class="banner ${s.status === "failed" ? "" : "ended"}">
+          ${s.status === "failed" ? "会话失败" : "会话已结束"}${endedText ? `（${esc(endedText)}）` : ""}
+          ${endedSummary ? `<div class="banner-detail">${esc(endedSummary)}</div>` : ""}
+          ${missingNativeKey ? `<div class="banner-detail">${esc("该会话没有 nativeKey（启动即失败），请修正后新建会话")}</div>` : ""}
+        </div>`
+        : ""
+    }
     <div class="section">
       <h3>会话信息</h3>
       <dl class="kv">
@@ -582,6 +610,7 @@ function renderDetail() {
     <div class="section">
       <h3>消息流</h3>
       ${messagesHtml}
+      ${endedNoticeHtml}
     </div>
     <div class="section">
       <h3>工具调用</h3>
@@ -591,7 +620,13 @@ function renderDetail() {
     <div class="section">
       <h3>发送消息</h3>
       <div class="send-box">
-        <textarea id="msg-input" placeholder="${ended ? "会话已结束，可 resume 后继续" : "输入消息，Ctrl/Cmd+Enter 发送"}" ${ended ? "disabled" : ""}>${esc(draft)}</textarea>
+        <textarea id="msg-input" placeholder="${
+          ended
+            ? resumeReason
+              ? esc(resumeReason)
+              : "会话已结束，可 resume 后继续"
+            : "输入消息，Ctrl/Cmd+Enter 发送"
+        }" ${ended ? "disabled" : ""}>${esc(draft)}</textarea>
         <div class="row">
           <button class="primary" data-action="send-message" ${ended ? "disabled" : ""}>发送 send_message</button>
         </div>
@@ -661,6 +696,12 @@ document.addEventListener("click", async (ev) => {
       }
       case "resume": {
         if (!state.selected) return;
+        const s = state.sessions.get(state.selected);
+        const reason = resumeBlockedReason(s);
+        if (reason) {
+          showNotice(reason, true);
+          return;
+        }
         await sendCommand("resume", state.selected, {});
         showNotice("已发送 resume");
         break;
@@ -702,18 +743,54 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+const LAST_PROJECT_KEY = "agent-console.debug-web.lastProjectPath";
+
+function loadLastProjectPath() {
+  try {
+    return localStorage.getItem(LAST_PROJECT_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function saveLastProjectPath(value) {
+  try {
+    localStorage.setItem(LAST_PROJECT_KEY, value);
+  } catch {
+    // localStorage 不可用时忽略
+  }
+}
+
+function initNewProjectInput() {
+  const input = $("new-project");
+  if (!input) return;
+  const last = loadLastProjectPath();
+  if (last && !input.value) input.value = last;
+}
+
 $("new-session-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const agent = $("new-agent").value;
-  const projectPath = $("new-project").value.trim();
+  const projectInput = $("new-project");
+  const projectPath = projectInput.value.trim();
   const title = $("new-title").value.trim();
   const initialPrompt = $("new-prompt").value.trim();
-  if (!agent || !projectPath) return;
+  if (!agent) {
+    showNotice("请选择 Agent 适配器", true);
+    $("new-agent").focus();
+    return;
+  }
+  if (!projectPath) {
+    showNotice("请填写项目路径（本机项目绝对目录）", true);
+    projectInput.focus();
+    return;
+  }
   const args = { agent, projectPath };
   if (title) args.title = title;
   if (initialPrompt) args.initialPrompt = initialPrompt;
   try {
     const ack = await sendCommand("new_session", null, args);
+    saveLastProjectPath(projectPath);
     const sid = ack.result?.sessionId;
     if (sid) {
       state.selected = sid;
@@ -727,4 +804,5 @@ $("new-session-form").addEventListener("submit", async (ev) => {
 
 $("new-agent").addEventListener("change", updateAdapterHint);
 
+initNewProjectInput();
 connect();

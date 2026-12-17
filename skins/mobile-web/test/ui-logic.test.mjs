@@ -557,6 +557,17 @@ test("sessionActions disables send for blocked, terminal and offline states", ()
       .canResume,
     false,
   );
+  assert.equal(
+    sessionActions(session({ status: "failed", capabilities: caps({ resume: true }) }), "online").canResume,
+    false,
+  );
+  assert.equal(
+    sessionActions(
+      session({ status: "failed", nativeKey: "adapter-x:1", capabilities: caps({ resume: true }) }),
+      "online",
+    ).canResume,
+    true,
+  );
   assert.equal(sessionActions(null, "online").canCreate, true);
 });
 
