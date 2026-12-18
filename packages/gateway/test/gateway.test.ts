@@ -886,6 +886,127 @@ describe("gateway WS protocol", () => {
     expect(invalidErr.type === "error" && invalidErr.payload.code).toBe("invalid_command");
   });
 
+  it("stores host localSessions, broadcasts them and includes them in bootstrap and relay", async () => {
+    const state = new MemoryStateStore();
+    const persistent = new MemoryPersistentStore();
+    const a = await startTestGateway({ state, persistent });
+    const b = await startTestGateway({ state, persistent });
+    cleanup.push(() => b.gateway.stop());
+    cleanup.push(() => a.gateway.stop());
+
+    const reg = await registerHost(a.addr.url, "h_local");
+    await putPairingCode(a.addr.url, reg.token!, "777777");
+    const pair = await pairClient(a.addr.url, "777777");
+    expect(pair.status).toBe(200);
+    const token = pair.body.token as string;
+
+    const hostWs = trackWs(await connectWs(a.addr.wsUrl));
+    const hostC = collect(hostWs);
+    hostWs.send(
+      JSON.stringify(makeMessage("hello", { role: "host", hostId: "h_local", token: reg.token! })),
+    );
+    await hostC.wait((m) => m.type === "hello.ok");
+
+    const clientWs = trackWs(await connectWs(b.addr.wsUrl));
+    const clientC = collect(clientWs);
+    clientWs.send(JSON.stringify(makeMessage("hello", { role: "client", token })));
+    await clientC.wait((m) => m.type === "hello.ok");
+
+    const localReport = {
+      generatedAt: 1234,
+      sessions: [
+        {
+          id: "claude:ls1",
+          cli: "claude",
+          cliDisplayName: "Claude Code",
+          sessionId: "ls1",
+          title: "Local waiting",
+          projectPath: "/tmp/ls",
+          status: "waiting_approval",
+          statusSource: "file-mtime",
+          evidence: ["session-jsonl"],
+          approvalKnown: true,
+          needsApproval: true,
+          stale: false,
+          updatedAt: 1200,
+          lastActivityAt: 1200,
+          resumable: true,
+          pendingApprovals: [
+            {
+              approvalId: "a_ls",
+              sessionId: "s_local",
+              tool: "Bash",
+              command: "ls",
+              risk: "low",
+              status: "pending",
+              revision: 1,
+              expiresAt: 9999999999,
+              createdAt: 1200,
+            },
+          ],
+        },
+      ],
+      errors: [],
+      counts: { claude: 1, total: 1 },
+      statusCounts: {
+        total: 1,
+        running: 0,
+        waiting_approval: 1,
+        waiting_input: 0,
+        idle: 0,
+        unknown: 0,
+        stale: 0,
+        external: 0,
+      },
+      partial: false,
+      total: 1,
+      returned: 1,
+      offset: 0,
+      limit: 0,
+      truncated: false,
+      hasMore: false,
+    };
+
+    hostWs.send(
+      JSON.stringify(
+        makeMessage("snapshot", {
+          host: makeHostModel("h_local", []),
+          approvals: [],
+          localSessions: localReport,
+        }),
+      ),
+    );
+    const snap = await clientC.wait(
+      (m) =>
+        m.type === "snapshot" &&
+        m.payload.localSessions?.sessions?.some((item) => item.id === "claude:ls1") === true,
+    );
+    expect(snap.type === "snapshot" && snap.payload.localSessions?.generatedAt).toBe(1234);
+    expect(
+      snap.type === "snapshot" &&
+        snap.payload.localSessions?.sessions?.[0]?.pendingApprovals?.[0]?.approvalId,
+    ).toBe("a_ls");
+    expect(await state.getHostLocalSessions("h_local")).toMatchObject({
+      generatedAt: 1234,
+      total: 1,
+    });
+
+    const client2Ws = trackWs(await connectWs(b.addr.wsUrl));
+    const client2C = collect(client2Ws);
+    client2Ws.send(JSON.stringify(makeMessage("hello", { role: "client", token })));
+    const hello2 = await client2C.wait((m) => m.type === "hello.ok");
+    expect(hello2.type).toBe("hello.ok");
+    const bootstrapLocal =
+      hello2.type === "hello.ok" ? hello2.payload.snapshot?.localSessions : undefined;
+    expect(bootstrapLocal).toHaveLength(1);
+    expect(bootstrapLocal?.[0]).toMatchObject({
+      hostId: "h_local",
+      generatedAt: 1234,
+      total: 1,
+    });
+    expect(bootstrapLocal?.[0]?.sessions?.[0]?.id).toBe("claude:ls1");
+  });
+
   it("relays commands, events and snapshots across gateway instances sharing state", async () => {
     const state = new MemoryStateStore();
     const persistent = new MemoryPersistentStore();

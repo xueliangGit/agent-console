@@ -73,10 +73,23 @@ describe("Core cache", () => {
     ws.receive(
       helloOkEnvelope({
         push: "webpush",
-        snapshot: snapshotPayload(host, [
-          makeApproval({ approvalId: "a1", risk: "low" }),
-          makeApproval({ approvalId: "a2", risk: "high", expiresAt: 200_000 }),
-        ]),
+        snapshot: snapshotPayload(
+          host,
+          [
+            makeApproval({ approvalId: "a1", risk: "low" }),
+            makeApproval({ approvalId: "a2", risk: "high", expiresAt: 200_000 }),
+          ],
+          {
+            localSessions: [
+              {
+                hostId: "h1",
+                generatedAt: 4321,
+                sessions: [{ id: "claude:cached-local", cli: "claude" }],
+                total: 1,
+              },
+            ],
+          },
+        ),
       }),
     );
     await flushMicrotasks();
@@ -99,6 +112,8 @@ describe("Core cache", () => {
     expect(saved.approvals.a1).toBeUndefined();
     expect(saved.approvals.a2?.approvalId).toBe("a2");
     expect(saved.sessionData.s1?.messages).toHaveLength(0);
+    expect(saved.localSessions?.h1?.generatedAt).toBe(4321);
+    expect(saved.localSessions?.h1?.sessions[0]?.id).toBe("claude:cached-local");
     expect(saved.push).toBe("webpush");
     expect(saved.me).toMatchObject({
       mode: "cloud",
@@ -148,6 +163,13 @@ describe("Core cache", () => {
       },
       approvals: { a1: { ...makeApproval({ status: "approved", revision: 2 }) } },
       allowRules: [makeRule()],
+      localSessions: {
+        h1: {
+          generatedAt: 77,
+          sessions: [{ id: "codex:cache-restore", cli: "codex", status: "idle" }],
+          total: 1,
+        },
+      },
       lastSeq: { s1: 5 },
       serverLastSeq: { s1: 6 },
       me: { clientId: "cached-client", hostIds: ["h1"], tokenExpiresAt: 99_999 },
@@ -173,6 +195,8 @@ describe("Core cache", () => {
     expect(state.sessionData.s1?.messages[0]?.content).toBe("缓存里的消息");
     expect(state.approvals.a1?.status).toBe("approved");
     expect(state.allowRules).toHaveLength(1);
+    expect(state.localSessions.h1?.generatedAt).toBe(77);
+    expect(state.localSessions.h1?.sessions[0]?.id).toBe("codex:cache-restore");
     expect(state.lastSeq).toEqual({ s1: 5 });
     expect(state.serverLastSeq).toEqual({ s1: 6 });
     expect(state.push).toBe("webpush");

@@ -5,6 +5,9 @@ import {
   ApprovalSchema,
   BootstrapSnapshotSchema,
   COMMAND_ACTIONS,
+  HostLocalSessionsSchema,
+  LocalSessionsReportSchema,
+  SnapshotPayloadSchema,
   CommandSchema,
   EVENT_TYPES,
   EventSchema,
@@ -535,5 +538,86 @@ describe("AskUserQuestion protocol models", () => {
     if (cmd.action === "approve") {
       expect(cmd.args.answers).toEqual({ Q1: "A1" });
     }
+  });
+});
+
+describe("local sessions protocol models", () => {
+  const reportInput = {
+    generatedAt: now,
+    sessions: [
+      {
+        id: "claude:local-1",
+        cli: "claude",
+        sessionId: "local-1",
+        title: "本地会话",
+        projectPath: "/tmp/local",
+        status: "running",
+        statusSource: "file-mtime",
+        evidence: ["session-jsonl"],
+        resumable: true,
+        updatedAt: now,
+        lastActivityAt: now,
+        pendingApprovals: [
+          {
+            approvalId: "a_local",
+            tool: "Bash",
+            command: "echo hi",
+            status: "pending",
+            revision: 2,
+          },
+        ],
+      },
+    ],
+  };
+
+  it("parses local session reports with defaults and host-scoped bootstrap entries", () => {
+    const report = LocalSessionsReportSchema.parse(reportInput);
+    expect(report.sessions[0]).toMatchObject({
+      id: "claude:local-1",
+      status: "running",
+      resumable: true,
+      stale: false,
+    });
+    expect(report.sessions[0].origin).toBeUndefined();
+    expect(report.sessions[0].pendingApprovals[0]).toMatchObject({
+      approvalId: "a_local",
+      sessionId: "",
+      risk: "low",
+      expiresAt: 0,
+    });
+    expect(report.errors).toEqual([]);
+    expect(report.counts).toEqual({});
+    expect(report.total).toBe(0);
+    expect(report.hasMore).toBe(false);
+
+    const hostLocal = HostLocalSessionsSchema.parse({ ...reportInput, hostId: "h_test" });
+    expect(hostLocal.hostId).toBe("h_test");
+    expect(() => HostLocalSessionsSchema.parse(reportInput)).toThrow();
+
+    const snapshot = SnapshotPayloadSchema.parse({
+      host: baseHost(),
+      localSessions: reportInput,
+    });
+    expect(snapshot.localSessions?.sessions[0]?.id).toBe("claude:local-1");
+
+    const bootstrap = BootstrapSnapshotSchema.parse({
+      protocolVersion: PROTOCOL_VERSION,
+      serverTs: now,
+      host: baseHost(),
+      hosts: [baseHost()],
+      localSessions: [hostLocal],
+    });
+    expect(bootstrap.localSessions).toHaveLength(1);
+    expect(bootstrap.localSessions[0]?.hostId).toBe("h_test");
+  });
+
+  it("defaults bootstrap localSessions to an empty array when omitted", () => {
+    const bootstrap = BootstrapSnapshotSchema.parse({
+      protocolVersion: PROTOCOL_VERSION,
+      serverTs: now,
+      host: baseHost(),
+      hosts: [baseHost()],
+    });
+    expect(bootstrap.localSessions).toEqual([]);
   });
 });

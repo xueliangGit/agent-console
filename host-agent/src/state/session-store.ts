@@ -292,6 +292,7 @@ export class SessionStore {
       hosts: [host],
       approvals: this.listApprovals(),
       allowRules: this.listAllowRules(),
+      localSessions: [],
       lastSeq: this.lastSeqMap(),
       push: extra?.push ?? "none",
       focusSessionId: extra?.focusSessionId,

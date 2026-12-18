@@ -1,4 +1,11 @@
-import type { AllowRule, Approval, Event, Host, Session } from "@agent-console/protocol";
+import type {
+  AllowRule,
+  Approval,
+  Event,
+  Host,
+  LocalSessionsReport,
+  Session,
+} from "@agent-console/protocol";
 import type {
   AppendEventResult,
   ClientTokenInfo,
@@ -20,6 +27,7 @@ export class MemoryStateStore implements GatewayStateStore {
   private sessionSnapshots = new Map<string, Expiring<Session>>();
   private hostApprovals = new Map<string, Approval[]>();
   private hostAllowRules = new Map<string, AllowRule[]>();
+  private hostLocalSessions = new Map<string, LocalSessionsReport>();
   private rings = new Map<string, { events: Event[]; expiresAt: number }>();
   private lastSeq = new Map<string, number>();
   private pairing = new Map<string, Expiring<string>>();
@@ -91,6 +99,15 @@ export class MemoryStateStore implements GatewayStateStore {
 
   async getHostAllowRules(hostId: string): Promise<AllowRule[]> {
     return this.hostAllowRules.get(hostId) ?? [];
+  }
+
+  async setHostLocalSessions(hostId: string, report: LocalSessionsReport | null): Promise<void> {
+    if (report) this.hostLocalSessions.set(hostId, report);
+    else this.hostLocalSessions.delete(hostId);
+  }
+
+  async getHostLocalSessions(hostId: string): Promise<LocalSessionsReport | null> {
+    return this.hostLocalSessions.get(hostId) ?? null;
   }
 
   async appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<AppendEventResult> {

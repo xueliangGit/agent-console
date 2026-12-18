@@ -65,7 +65,46 @@
     </section>
 
     <main id="main-view" class="view main-view hidden">
-      <section id="list-view" class="list-view">
+      <nav id="main-tabs" class="main-tabs" role="tablist" aria-label="主导航">
+        <button type="button" class="main-tab active" role="tab" aria-selected="true" data-action="switch-main-view" data-main-view="overview">中控台</button>
+        <button type="button" class="main-tab" role="tab" aria-selected="false" data-action="switch-main-view" data-main-view="sessions">会话</button>
+      </nav>
+
+      <section id="overview-view" class="overview-view">
+        <div class="overview-toolbar">
+          <div class="overview-title-row">
+            <h2>中控台 / 总览</h2>
+            <button type="button" id="overview-refresh-btn" class="btn subtle small" data-action="refresh-overview">刷新</button>
+          </div>
+          <div id="overview-summary" class="overview-summary"></div>
+          <div class="overview-filters">
+            <label>状态
+              <select id="overview-status-filter" aria-label="按状态筛选">
+                <option value="all">全部状态</option>
+                <option value="waiting_approval">等待审批</option>
+                <option value="running">运行中</option>
+                <option value="idle">空闲</option>
+                <option value="failed">失败</option>
+                <option value="unknown">未知</option>
+                <option value="stale">残留</option>
+              </select>
+            </label>
+            <label>CLI
+              <select id="overview-cli-filter" aria-label="按 CLI 筛选">
+                <option value="all">全部 CLI</option>
+              </select>
+            </label>
+            <label class="overview-search-label">搜索
+              <input id="overview-search" type="search" placeholder="按标题或工作目录搜索" autocomplete="off" />
+            </label>
+          </div>
+          <div id="overview-scan-meta" class="overview-scan-meta muted"></div>
+        </div>
+        <div id="overview-list" class="overview-list"></div>
+        <div id="overview-load-more" class="overview-load-more"></div>
+      </section>
+
+      <section id="list-view" class="list-view hidden">
         <div class="list-toolbar">
           <div id="host-tabs" class="host-tabs" role="tablist" aria-label="主机列表"></div>
           <button type="button" id="new-session-btn" class="btn primary small" disabled>新建会话</button>

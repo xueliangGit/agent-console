@@ -26,6 +26,7 @@ import {
   localStatusLabel,
   messageStateLabel,
   overviewCliOptionsHtml,
+  overviewCommunicationHint,
   overviewCounts,
   overviewEntryCardHtml,
   overviewSummaryHtml,
@@ -995,5 +996,113 @@ describe("debug-web overview UI wiring", () => {
     assert.match(css, /\.summary-card\.highlight\.alert/);
     assert.match(css, /\.ask-options/);
     assert.match(css, /\.ask-degraded/);
+  });
+});
+
+describe("debug-web overview communication hints", () => {
+  const now = 2_000_000_000_000;
+
+  it("explains approval-only external, import-resume local, read-only and host channels", () => {
+    const external = overviewCommunicationHint({
+      kind: "external",
+      source: "external-terminal",
+    });
+    assert.equal(external.channel, "approval-only");
+    assert.equal(external.canSend, false);
+    assert.equal(external.canImport, false);
+    assert.match(external.label, /仅转发审批/);
+    assert.match(external.detail, /未启用本地 socket 注入/);
+    assert.match(external.detail, /替代：在此直接审批\/回答，或回原终端操作/);
+
+    const importable = overviewCommunicationHint({
+      kind: "local",
+      source: "local",
+      local: { resumable: true },
+    });
+    assert.equal(importable.channel, "import-resume");
+    assert.equal(importable.canImport, true);
+    assert.match(importable.label, /导入\/续聊后可发消息/);
+
+    const readOnly = overviewCommunicationHint({
+      kind: "local",
+      source: "local",
+      local: { resumable: false, importBlockedReason: "缺少项目路径或会话 ID，无法续聊" },
+    });
+    assert.equal(readOnly.channel, "read-only");
+    assert.equal(readOnly.canImport, false);
+    assert.match(readOnly.detail, /缺少项目路径或会话 ID/);
+
+    const host = overviewCommunicationHint({ kind: "host", source: "host" });
+    assert.equal(host.channel, "host");
+    assert.equal(host.canSend, true);
+  });
+
+  it("renders communication hint in local session cards and overview cards", () => {
+    const external = {
+      id: "claude:ext-1",
+      cli: "claude",
+      sessionId: "ext-1",
+      title: "External",
+      projectPath: "/tmp/ext",
+      origin: "external-terminal",
+      hostSessionId: "s_ext",
+      status: "waiting_approval",
+      stale: false,
+      updatedAt: now - 1000,
+      resumable: false,
+      importBlockedReason: "外部终端会话由终端进程管理，无法直接导入",
+    };
+    const localHtml = localSessionCardHtml(external, now);
+    assert.match(localHtml, /comm-approval-only/);
+    assert.match(localHtml, /仅转发审批/);
+    assert.match(localHtml, /未启用本地 socket 注入/);
+
+    const resumableSession = { ...external, origin: undefined, resumable: true, importBlockedReason: "" };
+    const resumableHtml = localSessionCardHtml(resumableSession, now);
+    assert.match(resumableHtml, /comm-import-resume/);
+    assert.match(resumableHtml, /导入\/续聊后可发消息/);
+
+    const entry = {
+      key: "local:claude:ext-1",
+      kind: "external",
+      source: "external-terminal",
+      sourceLabel: "外部终端",
+      cli: "claude",
+      title: "External",
+      cwd: "/tmp/ext",
+      status: "waiting_approval",
+      updatedAt: now - 1000,
+      pendingApprovals: [],
+      pendingCountHint: 2,
+    };
+    const cardHtml = overviewEntryCardHtml(entry, now);
+    assert.match(cardHtml, /comm-approval-only/);
+    assert.match(cardHtml, /仅转发审批/);
+    assert.match(cardHtml, /待审批 2/);
+    assert.match(cardHtml, /待审批数据尚未同步/);
+
+    const localEntry = {
+      ...entry,
+      key: "local:codex:old-1",
+      kind: "local",
+      source: "local",
+      sourceLabel: "本机发现",
+      cli: "codex",
+      local: { resumable: true },
+    };
+    const localCardHtml = overviewEntryCardHtml(localEntry, now);
+    assert.match(localCardHtml, /comm-import-resume/);
+    assert.match(localCardHtml, /导入并续聊/);
+  });
+
+  it("wires communication hints into detail view and styles", () => {
+    const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+    const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+    assert.match(app, /overviewCommunicationHint/);
+    assert.match(app, /comm-\$\{esc\(comm\.channel\)\}/);
+    assert.match(css, /\.overview-comm/);
+    assert.match(css, /\.comm-approval-only/);
+    assert.match(css, /\.comm-import-resume/);
+    assert.match(css, /\.comm-read-only/);
   });
 });

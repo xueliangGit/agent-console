@@ -20,6 +20,7 @@ import {
   localSessionCounts,
   messageStateLabel,
   overviewCliOptionsHtml,
+  overviewCommunicationHint,
   overviewCounts,
   overviewEntryCardHtml,
   overviewSummaryHtml,
@@ -1203,7 +1204,36 @@ function renderDetail() {
       </div>
     </div>
     ${s.dangerMode ? `<div class="banner">⚠ 危险模式：本会话已跳过权限拦截（capabilities.approval=${esc(caps.approval)}）</div>` : ""}
-    ${s.extra?.source === "external-terminal" ? `<div class="banner ended">外部终端会话：由终端中运行的会话通过本机 hooks 登记，仅转发权限审批，不在控制台托管终端进程。</div>` : ""}
+    ${
+      s.extra?.source === "external-terminal"
+        ? `<div class="banner ended">外部终端会话：由终端中运行的会话通过本机 hooks 登记，仅转发权限审批，不在控制台托管终端进程。</div>`
+        : ""
+    }
+    ${
+      (() => {
+        const extra = s.extra && typeof s.extra === "object" ? s.extra : {};
+        const kind =
+          extra.source === "external-terminal"
+            ? "external"
+            : extra.readOnly === true ||
+                extra.source === "local-discovery" ||
+                extra.origin === "local-discovery"
+              ? "local"
+              : "host";
+        const comm = overviewCommunicationHint({
+          kind,
+          source: kind === "external" ? "external-terminal" : kind,
+          local: s,
+          raw: s,
+          cli: s.agent,
+        });
+        if (comm.channel === "host") return "";
+        return `<div class="overview-comm comm-${esc(comm.channel)}">
+          <div class="overview-comm-label">${esc(comm.label)}</div>
+          <div class="overview-comm-detail muted">${esc(comm.detail)}</div>
+        </div>`;
+      })()
+    }
     ${s.blockedReason ? `<div class="banner">阻塞原因: ${esc(s.blockedReason)}</div>` : ""}
     ${
       ended && (endedInfo || missingNativeKey)

@@ -8,6 +8,7 @@ import type {
   ErrorCode,
   Event,
   Host,
+  HostLocalSessions,
   Session,
 } from "@agent-console/protocol";
 
@@ -145,6 +146,7 @@ export interface CoreState {
   sessionData: Record<string, SessionData>;
   approvals: Record<string, CoreApproval>;
   allowRules: AllowRule[];
+  localSessions: Record<string, HostLocalSessions>;
   lastSeq: Record<string, number>;
   serverLastSeq: Record<string, number>;
   pending: Record<string, PendingCommandState>;
@@ -168,6 +170,7 @@ export interface CoreCacheData {
   sessionData: Record<string, SessionData>;
   approvals: Record<string, CoreApproval>;
   allowRules: AllowRule[];
+  localSessions?: Record<string, HostLocalSessions>;
   lastSeq: Record<string, number>;
   serverLastSeq?: Record<string, number>;
   me?: Partial<CoreMe>;
@@ -258,6 +261,7 @@ export interface NewSessionInput {
   projectPath: string;
   title?: string;
   initialPrompt?: string;
+  resumeNativeKey?: string;
   retry?: boolean;
 }
 

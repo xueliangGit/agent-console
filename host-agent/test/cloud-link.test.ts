@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Event } from "@agent-console/protocol";
+import { makeMessage, type Event } from "@agent-console/protocol";
 import type { HostCore } from "../src/core.js";
 import { HostCloudLink, HostCloudRequestError } from "../src/uplink/cloud-link.js";
 import { cleanupDir, tempDir } from "./helpers.js";
@@ -241,5 +241,120 @@ describe("HostCloudLink device management", () => {
         throw new HostCloudRequestError(502, "x");
       })(),
     ).rejects.toBeInstanceOf(HostCloudRequestError);
+  });
+});
+
+describe("HostCloudLink local sessions snapshots", () => {
+  it("refreshes localSessions on hello.ok and includes them in the host snapshot", async () => {
+    const dir = tempDir();
+    dirs.push(dir);
+    const sent: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const fakeWs = {
+      readyState: 1,
+      send(raw: string) {
+        sent.push(JSON.parse(raw));
+      },
+      removeAllListeners() {},
+      close() {},
+    };
+    const core = {
+      hostId: "h_test",
+      store: {
+        hostInfo: () => ({
+          hostId: "h_test",
+          name: "Test Host",
+          os: "linux",
+          arch: "x64",
+          tags: [],
+          channel: "stable",
+          status: "online",
+          lastSeenAt: 1,
+          agentVersion: "0.1.0",
+          sessions: [],
+        }),
+        listApprovals: () => [],
+        listAllowRules: () => [],
+        lastSeqMap: () => ({}),
+      },
+    } as unknown as HostCore;
+    let providerCalls = 0;
+    const link = new HostCloudLink({
+      core,
+      gatewayUrl: "http://127.0.0.1:8787",
+      dataDir: dir,
+      agentVersion: "0.1.0",
+      channel: "stable",
+      localSessionsProvider: async () => {
+        providerCalls += 1;
+        return {
+          generatedAt: 999,
+          sessions: [
+            {
+              id: "claude:local-1",
+              cli: "claude",
+              sessionId: "local-1",
+              title: "Local session",
+              projectPath: "/tmp/local",
+              status: "running",
+              statusSource: "file-mtime",
+              evidence: ["session-jsonl"],
+              approvalKnown: false,
+              needsApproval: false,
+              stale: false,
+              updatedAt: 990,
+              lastActivityAt: 990,
+              resumable: true,
+            },
+          ],
+          errors: [],
+          counts: { claude: 1, total: 1 },
+          statusCounts: {
+            total: 1,
+            running: 1,
+            waiting_approval: 0,
+            waiting_input: 0,
+            idle: 0,
+            unknown: 0,
+            stale: 0,
+            external: 0,
+          },
+          partial: false,
+          total: 1,
+          returned: 1,
+          offset: 0,
+          limit: 0,
+          truncated: false,
+          hasMore: false,
+        };
+      },
+      log: () => {},
+    });
+    const internals = link as unknown as {
+      ws: unknown;
+      handleMessage(message: unknown): Promise<void>;
+    };
+    internals.ws = fakeWs;
+    try {
+      await internals.handleMessage(
+        makeMessage("hello.ok", {
+          protocolVersion: 1,
+          connectionId: "conn-1",
+          heartbeatIntervalMs: 60_000,
+          heartbeatJitterMs: 0,
+          push: "none",
+        }),
+      );
+      expect(providerCalls).toBe(1);
+      const snapshot = sent.find((m) => m.type === "snapshot");
+      expect(snapshot).toBeTruthy();
+      expect(snapshot?.payload.localSessions).toMatchObject({
+        generatedAt: 999,
+        total: 1,
+        sessions: [{ id: "claude:local-1", cli: "claude" }],
+      });
+      expect(snapshot?.payload.host).toMatchObject({ hostId: "h_test" });
+    } finally {
+      await link.stop();
+    }
   });
 });

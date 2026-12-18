@@ -1,5 +1,12 @@
 import { Redis } from "ioredis";
-import type { AllowRule, Approval, Event, Host, Session } from "@agent-console/protocol";
+import type {
+  AllowRule,
+  Approval,
+  Event,
+  Host,
+  LocalSessionsReport,
+  Session,
+} from "@agent-console/protocol";
 import type {
   AppendEventResult,
   ClientTokenInfo,
@@ -116,6 +123,17 @@ export class RedisStateStore implements GatewayStateStore {
   async getHostAllowRules(hostId: string): Promise<AllowRule[]> {
     const raw = await this.redis.get(this.key(`host:${hostId}:allow-rules`));
     return raw ? (JSON.parse(raw) as AllowRule[]) : [];
+  }
+
+  async setHostLocalSessions(hostId: string, report: LocalSessionsReport | null): Promise<void> {
+    const key = this.key(`host:${hostId}:local-sessions`);
+    if (report) await this.redis.set(key, JSON.stringify(report));
+    else await this.redis.del(key);
+  }
+
+  async getHostLocalSessions(hostId: string): Promise<LocalSessionsReport | null> {
+    const raw = await this.redis.get(this.key(`host:${hostId}:local-sessions`));
+    return raw ? (JSON.parse(raw) as LocalSessionsReport) : null;
   }
 
   async appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<AppendEventResult> {

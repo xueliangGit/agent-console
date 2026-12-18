@@ -1,4 +1,11 @@
-import type { AllowRule, Approval, Event, Host, Session } from "@agent-console/protocol";
+import type {
+  AllowRule,
+  Approval,
+  Event,
+  Host,
+  LocalSessionsReport,
+  Session,
+} from "@agent-console/protocol";
 
 export interface ClientTokenInfo {
   clientId: string;
@@ -37,6 +44,8 @@ export interface GatewayStateStore {
   getHostApprovals(hostId: string): Promise<Approval[]>;
   setHostAllowRules(hostId: string, allowRules: AllowRule[]): Promise<void>;
   getHostAllowRules(hostId: string): Promise<AllowRule[]>;
+  setHostLocalSessions(hostId: string, report: LocalSessionsReport | null): Promise<void>;
+  getHostLocalSessions(hostId: string): Promise<LocalSessionsReport | null>;
   appendEvent(sessionId: string, event: Event, ttlMs: number, maxEvents: number): Promise<AppendEventResult>;
   getEventsAfter(sessionId: string, afterSeq: number): Promise<SessionRingResult>;
   setPairingCode(code: string, hostId: string, ttlMs: number): Promise<boolean>;

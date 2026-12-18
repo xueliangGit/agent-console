@@ -624,21 +624,64 @@ export function resumeBlockedReason(session) {
   return "";
 }
 
+export function sendBlockedReason(session) {
+  if (!session) return "未选择会话";
+  const extra = session.extra && typeof session.extra === "object" ? session.extra : {};
+  if (extra.source === "external-terminal") {
+    return "外部终端会话由终端进程托管，控制台不能发送消息，仅转发审批";
+  }
+  if (
+    extra.readOnly === true ||
+    extra.source === "local-discovery" ||
+    extra.origin === "local-discovery" ||
+    extra.readOnly === "true"
+  ) {
+    return "本机发现会话为只读记录，不能直接发消息，请先导入/续聊";
+  }
+  if (session.archivedAt) return "会话已归档，不能发送消息";
+  if (session.status === "failed") {
+    if (!String(session.nativeKey ?? "").trim()) {
+      return "该会话没有 nativeKey（启动即失败），不能发送消息，请修正后新建会话";
+    }
+    return "会话已失败，不能发送消息，请先恢复会话";
+  }
+  if (session.status === "done") return "会话已结束，不能发送消息，请先恢复会话后再继续";
+  if (session.blockedReason) {
+    return `会话受限（${session.blockedReason}），不能发送消息`;
+  }
+  const caps = session.capabilities;
+  if (caps && caps.approval === "none" && caps.spawn === false && caps.attachExisting === false) {
+    return "该会话为只读记录，不能发送消息";
+  }
+  return "";
+}
+
 export function sessionActions(session, connection) {
   const online = connection === "online";
   if (!session) {
     return { canSend: false, canStop: false, canResume: false, canCreate: online };
   }
   const caps = session.capabilities ?? {};
+  const extra = session.extra && typeof session.extra === "object" ? session.extra : {};
   const blocked = ["auth_required", "login_expired", "subscription_expired"].includes(
     session.blockedReason,
   );
+  const readOnlySource =
+    extra.source === "external-terminal" ||
+    extra.readOnly === true ||
+    extra.source === "local-discovery" ||
+    extra.origin === "local-discovery";
   const terminal = session.status === "done" || session.status === "failed";
   const active = ["starting", "running", "waiting_approval", "waiting_input"].includes(
     session.status,
   );
   return {
-    canSend: online && !session.archivedAt && !terminal && !blocked,
+    canSend:
+      online &&
+      !session.archivedAt &&
+      !terminal &&
+      !blocked &&
+      !readOnlySource,
     canStop: online && ["running", "waiting_approval", "waiting_input", "idle"].includes(session.status),
     canResume:
       online &&
@@ -836,6 +879,696 @@ export function sessionCardHtml(session, options = {}) {
     <div class="session-foot muted">
       <span>${esc(formatTime(session?.updatedAt))}</span>
       ${session?.model ? `<span>${esc(session.model)}</span>` : ""}
+    </div>
+  </article>`;
+}
+
+export const LOCAL_CLI_META = {
+  claude: { name: "Claude Code", icon: "Cl" },
+  cbc: { name: "CodeBuddy Code", icon: "Cb" },
+  qodercli: { name: "Qoder CLI", icon: "Qd" },
+  agy: { name: "Agy", icon: "Ag" },
+  dsh: { name: "DeepSeek Harness", icon: "Ds" },
+  opencode: { name: "OpenCode", icon: "Oc" },
+  codex: { name: "Codex CLI", icon: "Cx" },
+  gemini: { name: "Gemini CLI", icon: "Ge" },
+};
+
+export const LOCAL_CLI_ORDER = Object.keys(LOCAL_CLI_META);
+
+export function localCliMeta(cli) {
+  return (
+    LOCAL_CLI_META[cli] ?? {
+      name: String(cli || "CLI"),
+      icon: String(cli || "?").slice(0, 2).toUpperCase(),
+    }
+  );
+}
+
+export const LOCAL_STATUS_LABELS = {
+  running: "运行中",
+  waiting_approval: "需要确认审批",
+  waiting_input: "等待输入",
+  idle: "空闲",
+  unknown: "未知",
+};
+
+export function localStatusLabel(status) {
+  return LOCAL_STATUS_LABELS[status] ?? String(status || "未知");
+}
+
+export function localSessionProgressText(session) {
+  const p = session?.progress ?? {};
+  const parts = [];
+  if (typeof p.messageCount === "number" && p.messageCount > 0) parts.push(`消息 ${p.messageCount}`);
+  if (
+    typeof p.userMessageCount === "number" &&
+    typeof p.assistantMessageCount === "number" &&
+    p.userMessageCount + p.assistantMessageCount > 0
+  ) {
+    parts.push(`用户/助手 ${p.userMessageCount}/${p.assistantMessageCount}`);
+  }
+  if (typeof p.stepCount === "number" && p.stepCount > 0) parts.push(`步骤 ${p.stepCount}`);
+  if (typeof p.toolCallCount === "number" && p.toolCallCount > 0) parts.push(`工具 ${p.toolCallCount}`);
+  if (typeof p.totalTokens === "number" && p.totalTokens > 0) parts.push(`tokens ${p.totalTokens}`);
+  if (typeof p.estimatedCostUsd === "number" && p.estimatedCostUsd > 0) {
+    parts.push(`费用 $${p.estimatedCostUsd.toFixed(4)}`);
+  }
+  return parts.join(" · ");
+}
+
+export function formatRelativeTime(ts, now = Date.now()) {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "";
+  const diff = Math.max(0, now - ts);
+  const sec = Math.floor(diff / 1000);
+  if (sec < 60) return "刚刚";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} 分钟前`;
+  const hour = Math.floor(min / 60);
+  if (hour < 24) return `${hour} 小时前`;
+  const day = Math.floor(hour / 24);
+  if (day < 7) return `${day} 天前`;
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const EVIDENCE_LABELS = {
+  "status-field": "状态字段",
+  "pid-alive": "进程存活",
+  "pid-dead": "进程已退出",
+  "socket-exists": "socket 存在",
+  "socket-missing": "socket 不存在",
+  "heartbeat-fresh": "心跳新鲜",
+  "heartbeat-stale": "心跳过期",
+  "waiting-for-permission": "waitingFor 含权限确认",
+  "waiting-for-other": "waitingFor 非权限确认",
+  "file-mtime": "文件修改时间",
+  "file-mtime-recent": "文件近期修改",
+  "sqlite-status-field": "SQLite 状态字段",
+  "sqlite-row": "SQLite 记录",
+  "sqlite-session-row": "SQLite session 表",
+  "sqlite-session-field": "SQLite session 字段",
+  "sqlite-event": "SQLite event 表",
+  "sqlite-thread-row": "SQLite threads 表",
+  "sqlite-thread-field": "SQLite threads 字段",
+  "sqlite-thread-updated": "threads.updated_at",
+  "state-updatedAt": "Qoder state updatedAt",
+  "zstd-session": "dsh zstd 会话文件",
+  "session-jsonl": "会话 JSONL",
+  "rollout-jsonl": "Codex rollout JSONL",
+  archived: "已归档",
+  "event-recent": "近期事件",
+  "session-updated-recent": "会话近期更新",
+  "session-updated": "会话更新时间",
+  "updated-recent": "近期更新",
+  updated: "更新时间",
+  "http-endpoint": "本地 HTTP 端点",
+  "state-pid": "state 记录的进程",
+  "process-matched": "匹配到 CLI 进程",
+  "state-updatedAt-recent": "state 更新时间新鲜",
+  "no-process-evidence": "无进程归属证据",
+  "event-old": "事件已过期",
+  "no-event-evidence": "无 event 记录",
+  compacting: "正在压缩上下文",
+  "external-hook": "外部 hook",
+  "external-hook-approval": "外部 hook 审批",
+};
+
+export function localEvidenceText(evidence) {
+  if (!Array.isArray(evidence) || evidence.length === 0) return "";
+  return evidence.map((item) => EVIDENCE_LABELS[item] ?? String(item)).join(" / ");
+}
+
+export const OVERVIEW_PAGE_SIZE = 50;
+
+export const OVERVIEW_STATUS_LABELS = {
+  waiting_approval: "等待审批",
+  running: "运行中",
+  idle: "空闲",
+  failed: "失败",
+  unknown: "未知",
+  stale: "残留",
+};
+
+export function overviewStatusLabel(status) {
+  return OVERVIEW_STATUS_LABELS[status] ?? String(status || "未知");
+}
+
+export function normalizeOverviewStatus(status, pendingCount = 0, stale = false) {
+  if (pendingCount > 0) return "waiting_approval";
+  if (stale) return "stale";
+  switch (status) {
+    case "waiting_approval":
+      return "waiting_approval";
+    case "running":
+    case "starting":
+    case "waiting_input":
+      return "running";
+    case "idle":
+    case "done":
+      return "idle";
+    case "failed":
+      return "failed";
+    case "stale":
+      return "stale";
+    default:
+      return "unknown";
+  }
+}
+
+function overviewApprovalList(approvals) {
+  if (!approvals) return [];
+  if (Array.isArray(approvals)) return approvals.filter(Boolean);
+  if (approvals instanceof Map) return [...approvals.values()].filter(Boolean);
+  if (typeof approvals === "object") return Object.values(approvals).filter(Boolean);
+  return [];
+}
+
+function hostProgressText(session) {
+  const parts = [];
+  if (typeof session.lastSeq === "number" && session.lastSeq > 0) parts.push(`seq ${session.lastSeq}`);
+  const usage = session.usage;
+  if (usage && typeof usage === "object") {
+    const tokens =
+      typeof usage.totalTokens === "number" && usage.totalTokens > 0
+        ? usage.totalTokens
+        : (Number(usage.inputTokens) || 0) + (Number(usage.outputTokens) || 0);
+    if (tokens > 0) parts.push(`tokens ${tokens}`);
+  }
+  const step = session.step;
+  if (step && typeof step === "object") {
+    const label = step.label || step.tool || step.kind;
+    if (label) parts.push(`step ${label}`);
+  }
+  if (session.model) parts.push(session.model);
+  return parts.join(" · ");
+}
+
+export function flattenHostLocalSessions(reports) {
+  const out = [];
+  if (!reports) return out;
+  const entries = Array.isArray(reports)
+    ? reports.map((report) => [report?.hostId ?? "", report])
+    : Object.entries(reports);
+  for (const [key, report] of entries) {
+    if (!report || typeof report !== "object") continue;
+    const hostId = String(report.hostId || key || "");
+    for (const session of Array.isArray(report.sessions) ? report.sessions : []) {
+      if (!session || typeof session !== "object") continue;
+      out.push({
+        ...session,
+        ...(session.hostId || !hostId ? {} : { hostId }),
+      });
+    }
+  }
+  return out;
+}
+
+export function aggregateHostLocalReports(reports) {
+  const statusCounts = {
+    total: 0,
+    running: 0,
+    waiting_approval: 0,
+    waiting_input: 0,
+    idle: 0,
+    unknown: 0,
+    stale: 0,
+    external: 0,
+  };
+  const counts = {};
+  const errors = [];
+  let total = 0;
+  let loaded = 0;
+  let truncated = false;
+  let hasMore = false;
+  let generatedAt = 0;
+  let localStatusSeen = false;
+  const list = Array.isArray(reports) ? reports : Object.values(reports ?? {});
+  for (const report of list) {
+    if (!report || typeof report !== "object") continue;
+    const sessions = Array.isArray(report.sessions) ? report.sessions : [];
+    loaded += sessions.length;
+    total += Number.isFinite(Number(report.total)) ? Number(report.total) : sessions.length;
+    if (report.truncated) truncated = true;
+    if (report.hasMore) hasMore = true;
+    if (Number(report.generatedAt) > generatedAt) generatedAt = Number(report.generatedAt);
+    if (Array.isArray(report.errors)) errors.push(...report.errors);
+    if (report.counts && typeof report.counts === "object") {
+      for (const [cli, value] of Object.entries(report.counts)) {
+        if (typeof value === "number" && Number.isFinite(value)) {
+          counts[cli] = (counts[cli] || 0) + value;
+        }
+      }
+    }
+    if (report.statusCounts && typeof report.statusCounts === "object") {
+      localStatusSeen = true;
+      for (const key of Object.keys(statusCounts)) {
+        const value = Number(report.statusCounts[key]);
+        if (Number.isFinite(value) && value > 0) statusCounts[key] += Math.floor(value);
+      }
+    }
+  }
+  return {
+    statusCounts: localStatusSeen ? statusCounts : null,
+    counts: Object.keys(counts).length > 0 ? counts : null,
+    errors,
+    total,
+    loaded,
+    truncated,
+    hasMore,
+    generatedAt,
+  };
+}
+
+export function buildOverviewEntries({ hostSessions = [], approvals = [], localSessions = [] } = {}) {
+  const approvalList = overviewApprovalList(approvals);
+  const locals = Array.isArray(localSessions) ? localSessions.filter(Boolean) : [];
+  const hosts = Array.isArray(hostSessions) ? hostSessions.filter(Boolean) : [];
+  const overlayExact = new Set();
+  const overlayBare = new Set();
+  for (const local of locals) {
+    if (local.origin !== "external-terminal" || !local.hostSessionId) continue;
+    if (local.hostId) overlayExact.add(`${local.hostId}\u0000${local.hostSessionId}`);
+    else overlayBare.add(String(local.hostSessionId));
+  }
+
+  const entries = [];
+  for (const session of hosts) {
+    if (!session?.sessionId) continue;
+    const extra = session.extra && typeof session.extra === "object" ? session.extra : {};
+    const isExternal = extra.source === "external-terminal";
+    const hostId = session.hostId || null;
+    if (
+      isExternal &&
+      (overlayExact.has(`${hostId || ""}\u0000${session.sessionId}`) ||
+        overlayBare.has(String(session.sessionId)))
+    ) {
+      continue;
+    }
+    const pending = approvalList.filter(
+      (a) => a.status === "pending" && a.sessionId === session.sessionId,
+    );
+    const status = normalizeOverviewStatus(session.status, pending.length, false);
+    entries.push({
+      key: `host:${session.sessionId}`,
+      kind: "host",
+      source: isExternal ? "external-terminal" : "host",
+      sourceLabel: isExternal ? "外部终端" : "Host 会话",
+      hostId,
+      sessionId: session.sessionId,
+      hostSessionId: session.sessionId,
+      localId: null,
+      cli: session.agent || "unknown",
+      title: session.title || session.sessionId,
+      cwd: session.projectPath || "",
+      status,
+      stale: false,
+      updatedAt: Number(session.updatedAt) || 0,
+      progressText: hostProgressText(session),
+      pendingApprovals: pending,
+      local: null,
+      raw: session,
+    });
+  }
+
+  for (const session of locals) {
+    const localId = session.id || `${session.cli || "cli"}:${session.sessionId || ""}`;
+    const hostSessionId = session.hostSessionId || null;
+    const hostId = session.hostId || null;
+    const approvalMap = new Map();
+    for (const item of Array.isArray(session.pendingApprovals) ? session.pendingApprovals : []) {
+      if (!item?.approvalId) continue;
+      if ((item.status ?? "pending") !== "pending") continue;
+      approvalMap.set(item.approvalId, {
+        ...item,
+        sessionId: item.sessionId || hostSessionId || localId,
+      });
+    }
+    if (hostSessionId) {
+      for (const item of approvalList) {
+        if (!item?.approvalId || item.sessionId !== hostSessionId || item.status !== "pending") continue;
+        approvalMap.set(item.approvalId, item);
+      }
+    }
+    const pending = [...approvalMap.values()];
+    const isExternal = session.origin === "external-terminal";
+    const status = normalizeOverviewStatus(
+      session.status,
+      pending.length,
+      session.stale === true,
+    );
+    const keyPrefix = hostId ? `${hostId}:` : "";
+    entries.push({
+      key: `local:${keyPrefix}${localId}`,
+      kind: isExternal ? "external" : "local",
+      source: isExternal ? "external-terminal" : "local",
+      sourceLabel: isExternal ? "外部终端" : "本机发现",
+      hostId,
+      sessionId: hostSessionId || session.sessionId || localId,
+      hostSessionId,
+      localId,
+      cli: session.cli || "unknown",
+      title: session.title || session.sessionId || "未命名会话",
+      cwd: session.projectPath || session.cwd || "",
+      status,
+      stale: session.stale === true,
+      updatedAt: Number(session.lastActivityAt ?? session.updatedAt ?? 0) || 0,
+      progressText: localSessionProgressText(session),
+      pendingApprovals: pending,
+      local: session,
+      raw: session,
+    });
+  }
+  return entries;
+}
+
+export function buildMobileOverviewEntries(state, extraLocalSessions = null) {
+  const hostSessions = Object.values(state?.sessions ?? {});
+  const fallbackHostId =
+    state?.hostOrder?.[0] ||
+    Object.keys(state?.hosts ?? {})[0] ||
+    Object.keys(state?.localSessions ?? {})[0] ||
+    "";
+  const sourceLocal = Array.isArray(extraLocalSessions)
+    ? extraLocalSessions
+    : flattenHostLocalSessions(state?.localSessions);
+  const localSessions = fallbackHostId
+    ? sourceLocal.map((session) =>
+        session && !session.hostId ? { ...session, hostId: fallbackHostId } : session,
+      )
+    : sourceLocal;
+  return buildOverviewEntries({
+    hostSessions,
+    approvals: state?.approvals,
+    localSessions,
+  });
+}
+
+export function synchronizeOverviewApprovals(entry, approvals) {
+  if (!entry) return entry;
+  const list = overviewApprovalList(approvals);
+  const byId = new Map(list.map((a) => [a?.approvalId, a]).filter(([id]) => id));
+  const matched = new Map();
+  for (const hint of Array.isArray(entry.pendingApprovals) ? entry.pendingApprovals : []) {
+    if (!hint?.approvalId) continue;
+    const real = byId.get(hint.approvalId);
+    if (real && real.status === "pending") matched.set(real.approvalId, real);
+  }
+  for (const real of list) {
+    if (!real || real.status !== "pending") continue;
+    if (
+      real.sessionId &&
+      (real.sessionId === entry.sessionId || real.sessionId === entry.hostSessionId)
+    ) {
+      matched.set(real.approvalId, real);
+    }
+  }
+  const hintCount = Array.isArray(entry.pendingApprovals) ? entry.pendingApprovals.length : 0;
+  return {
+    ...entry,
+    pendingApprovals: [...matched.values()],
+    pendingCountHint: Math.max(hintCount, matched.size),
+  };
+}
+
+const OVERVIEW_STATUS_RANK = { waiting_approval: 0, running: 1 };
+
+export function sortOverviewEntries(entries) {
+  return [...(Array.isArray(entries) ? entries : [])].sort((a, b) => {
+    const rankA = OVERVIEW_STATUS_RANK[a?.status] ?? 2;
+    const rankB = OVERVIEW_STATUS_RANK[b?.status] ?? 2;
+    if (rankA !== rankB) return rankA - rankB;
+    const timeDiff = (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
+    if (timeDiff !== 0) return timeDiff;
+    return String(a?.key || "").localeCompare(String(b?.key || ""));
+  });
+}
+
+export function filterOverviewEntries(entries, filters = {}) {
+  const status = filters?.status && filters.status !== "all" ? filters.status : "";
+  const cli = filters?.cli && filters.cli !== "all" ? filters.cli : "";
+  const search = String(filters?.search ?? "").trim().toLowerCase();
+  return (Array.isArray(entries) ? entries : []).filter((entry) => {
+    if (!entry) return false;
+    if (status && entry.status !== status) return false;
+    if (cli && entry.cli !== cli) return false;
+    if (search) {
+      const hay = `${entry.title || ""}\n${entry.cwd || ""}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+}
+
+export function overviewCounts(entries) {
+  const counts = {
+    total: 0,
+    running: 0,
+    waiting_approval: 0,
+    idle: 0,
+    failed: 0,
+    unknown: 0,
+    stale: 0,
+    external: 0,
+    byCli: {},
+  };
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry) continue;
+    counts.total += 1;
+    const status = entry.status in counts && entry.status !== "total" ? entry.status : "unknown";
+    counts[status] = (counts[status] || 0) + 1;
+    if (entry.source === "external-terminal") counts.external += 1;
+    const cli = entry.cli || "unknown";
+    counts.byCli[cli] = (counts.byCli[cli] || 0) + 1;
+  }
+  return counts;
+}
+
+export function computeOverviewCounts(entries, meta = null) {
+  const list = Array.isArray(entries) ? entries : [];
+  const hostCounts = overviewCounts(
+    list.filter((entry) => entry && entry.kind === "host"),
+  );
+  const localStatus = meta?.statusCounts;
+  if (!localStatus || typeof localStatus !== "object") return overviewCounts(list);
+  const localCounts =
+    meta?.counts && typeof meta.counts === "object" ? meta.counts : {};
+  const byCli = { ...hostCounts.byCli };
+  for (const [cli, value] of Object.entries(localCounts)) {
+    if (cli === "total" || typeof value !== "number" || !Number.isFinite(value)) continue;
+    byCli[cli] = (byCli[cli] || 0) + value;
+  }
+  const localNum = (key) => {
+    const n = Number(localStatus[key]);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  return {
+    total: hostCounts.total + localNum("total"),
+    running: hostCounts.running + localNum("running") + localNum("waiting_input"),
+    waiting_approval: hostCounts.waiting_approval + localNum("waiting_approval"),
+    idle: hostCounts.idle + localNum("idle"),
+    failed: hostCounts.failed,
+    unknown: hostCounts.unknown + localNum("unknown"),
+    stale: hostCounts.stale + localNum("stale"),
+    external: hostCounts.external + localNum("external"),
+    byCli,
+  };
+}
+
+export function paginateOverviewEntries(entries, visibleCount = OVERVIEW_PAGE_SIZE) {
+  const list = Array.isArray(entries) ? entries : [];
+  const n = Math.floor(Number(visibleCount));
+  const visible = Number.isFinite(n) && n > 0 ? n : OVERVIEW_PAGE_SIZE;
+  const items = list.slice(0, visible);
+  const total = list.length;
+  const hasMore = total > items.length;
+  return { items, total, visible, hasMore, remaining: Math.max(0, total - items.length) };
+}
+
+export function overviewSummaryHtml(counts) {
+  const esc = escapeHtml;
+  const c = counts && typeof counts === "object" ? counts : {};
+  const num = (key) => {
+    const n = Number(c[key]);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const waiting = num("waiting_approval");
+  const failedAnomaly = num("failed") + num("unknown");
+  const cards = [
+    ["total", "总会话数", num("total"), ""],
+    ["waiting_approval", "等待审批", waiting, waiting > 0 ? "highlight alert" : ""],
+    ["running", "运行中", num("running"), ""],
+    ["idle", "空闲", num("idle"), ""],
+    ["failed_anomaly", "失败/异常", failedAnomaly, failedAnomaly > 0 ? "highlight failed" : ""],
+    ["stale", "残留", num("stale"), ""],
+  ];
+  const cardsHtml = cards
+    .map(
+      ([key, label, value, extra]) => `<div class="summary-card ${extra}" data-summary="${esc(key)}">
+        <div class="summary-label">${esc(label)}</div>
+        <div class="summary-value">${esc(value)}</div>
+      </div>`,
+    )
+    .join("");
+  const byCli = c.byCli && typeof c.byCli === "object" ? c.byCli : {};
+  const cliKeys = Object.keys(byCli).filter((key) => Number(byCli[key]) > 0);
+  cliKeys.sort((a, b) => {
+    const ia = LOCAL_CLI_ORDER.indexOf(a);
+    const ib = LOCAL_CLI_ORDER.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+  const chips = cliKeys.map(
+    (cli) => `<span class="chip">${esc(localCliMeta(cli).name)} ${esc(byCli[cli])}</span>`,
+  );
+  if (num("external") > 0) {
+    chips.push(`<span class="chip">外部终端 ${esc(num("external"))}</span>`);
+  }
+  const distribution = chips.length
+    ? `<div class="overview-cli-dist muted">CLI 分布：${chips.join("")}</div>`
+    : "";
+  return `<div class="overview-summary-cards">${cardsHtml}</div>${distribution}`;
+}
+
+export function overviewCliOptionsHtml(counts, selected = "all") {
+  const esc = escapeHtml;
+  const current = selected && selected !== "all" ? String(selected) : "all";
+  const byCli = counts?.byCli && typeof counts.byCli === "object" ? counts.byCli : {};
+  const keys = [...LOCAL_CLI_ORDER];
+  for (const key of Object.keys(byCli)) {
+    if (!keys.includes(key)) keys.push(key);
+  }
+  const options = [
+    `<option value="all"${current === "all" ? " selected" : ""}>全部 CLI${counts?.total ? ` (${esc(counts.total)})` : ""}</option>`,
+  ];
+  for (const cli of keys) {
+    const count = Number(byCli[cli]) || 0;
+    options.push(
+      `<option value="${esc(cli)}"${current === cli ? " selected" : ""}>${esc(localCliMeta(cli).name)} (${esc(count)})</option>`,
+    );
+  }
+  return options.join("");
+}
+
+export function overviewCommunicationHint(entry) {
+  const e = entry || {};
+  const raw = e.raw || e.local || {};
+  const extra = raw.extra && typeof raw.extra === "object" ? raw.extra : {};
+  const external = e.kind === "external" || e.source === "external-terminal" || extra.source === "external-terminal";
+  if (external) {
+    return {
+      channel: "approval-only",
+      canSend: false,
+      canImport: false,
+      label: "仅转发审批，不能在此发消息",
+      detail:
+        "原因：会话由外部终端进程托管，控制台不能注入输入（未启用本地 socket 注入）。替代：在此直接审批/回答，或回原终端操作；其他可续聊本机会话可导入后发消息。",
+    };
+  }
+  if (
+    e.kind === "local" ||
+    extra.readOnly === true ||
+    extra.source === "local-discovery" ||
+    extra.origin === "local-discovery"
+  ) {
+    const local = e.local || raw;
+    const resumable = Boolean(local?.resumable && !local?.importBlockedReason);
+    if (resumable) {
+      return {
+        channel: "import-resume",
+        canSend: false,
+        canImport: true,
+        label: "只读发现，导入/续聊后可发消息",
+        detail: "本机发现会话未由控制台托管；点击“导入并续聊”恢复为 Host 会话后即可直接通信。",
+      };
+    }
+    return {
+      channel: "read-only",
+      canSend: false,
+      canImport: false,
+      label: "只读发现，当前无法导入/续聊",
+      detail: local?.importBlockedReason || "当前不可导入/续聊，请查看详情了解原因。",
+    };
+  }
+  return {
+    channel: "host",
+    canSend: true,
+    canImport: false,
+    label: "Host 托管会话，可在此直接发消息",
+    detail: "可在总览或对话中直接发送消息、审批和停止。",
+  };
+}
+
+export function overviewEntryCardHtml(entry, now = Date.now()) {
+  const esc = escapeHtml;
+  const e = entry || {};
+  const meta = localCliMeta(e.cli);
+  const status = e.status || "unknown";
+  const pending = (Array.isArray(e.pendingApprovals) ? e.pendingApprovals : []).filter(
+    (a) => a && a.status === "pending",
+  );
+  const pendingHint = Math.max(Number(e.pendingCountHint) || 0, pending.length);
+  const unsynced = Math.max(0, pendingHint - pending.length);
+  const comm = overviewCommunicationHint(e);
+  const approvalsHtml = pending
+    .map((a) =>
+      approvalCardHtml(
+        {
+          ...a,
+          sessionId: a.sessionId || e.hostSessionId || e.sessionId || "",
+        },
+        now,
+      ),
+    )
+    .join("");
+  const progressText = e.progressText || "";
+  const relative = formatRelativeTime(e.updatedAt, now);
+  const actionLabel =
+    e.kind === "host"
+      ? "进入对话"
+      : e.kind === "external"
+        ? "查看详情"
+        : comm.canImport
+          ? "导入并续聊"
+          : "查看详情";
+  const attrs = `data-action="open-overview" data-entry-id="${esc(e.key || "")}" data-overview-kind="${esc(e.kind || "")}"${e.hostId ? ` data-host-id="${esc(e.hostId)}"` : ""}${e.sessionId ? ` data-session-id="${esc(e.sessionId)}"` : ""}${e.localId ? ` data-local-id="${esc(e.localId)}"` : ""}${e.hostSessionId ? ` data-host-session-id="${esc(e.hostSessionId)}"` : ""}`;
+  return `<article class="overview-card status-${esc(status)}${status === "waiting_approval" ? " needs-approval" : ""}${e.stale ? " stale" : ""}${comm.channel === "approval-only" ? " external-terminal" : ""}" data-overview-key="${esc(e.key || "")}">
+    <div class="overview-card-main" role="button" tabindex="0" ${attrs}>
+      <div class="overview-card-head">
+        <div class="overview-card-id">
+          <span class="cli-icon cli-${esc(e.cli)}">${esc(meta.icon)}</span>
+          <span class="cli-name">${esc(meta.name)}</span>
+          <span class="badge overview-source source-${esc(e.source || "")}">${esc(e.sourceLabel || e.source || "")}</span>
+        </div>
+        <div class="overview-card-badges">
+          ${e.stale ? `<span class="badge local-stale">残留</span>` : ""}
+          <span class="badge status-${esc(status)} overview-status">${esc(overviewStatusLabel(status))}</span>
+          ${pendingHint > 0 ? `<span class="badge danger approval-count">待审批 ${esc(pendingHint)}</span>` : ""}
+        </div>
+      </div>
+      <div class="overview-title">${esc(e.title || "未命名会话")}</div>
+      ${e.cwd ? `<div class="sub muted overview-cwd" title="${esc(e.cwd)}">${esc(e.cwd)}</div>` : `<div class="sub muted">未记录项目路径</div>`}
+      <div class="overview-meta muted">
+        ${progressText ? `<span>进度：${esc(progressText)}</span>` : `<span>暂无进度计数</span>`}
+        <span>最后活动 ${esc(relative || "未知")}</span>
+      </div>
+    </div>
+    <div class="overview-comm comm-${esc(comm.channel)}">
+      <div class="overview-comm-label">${esc(comm.label)}</div>
+      ${comm.detail ? `<div class="overview-comm-detail muted">${esc(comm.detail)}</div>` : ""}
+    </div>
+    ${
+      pending.length > 0
+        ? `<div class="overview-approvals"><div class="local-approval"><span class="alert-mark">!</span>待审批 ${esc(pending.length)} 项</div>${approvalsHtml}</div>`
+        : unsynced > 0
+          ? `<div class="overview-approvals"><div class="local-note">待审批数据尚未同步，连接恢复后可在此审批。</div></div>`
+          : ""
+    }
+    <div class="overview-card-actions">
+      <button type="button" class="btn subtle small" ${attrs}>${esc(actionLabel)}</button>
     </div>
   </article>`;
 }

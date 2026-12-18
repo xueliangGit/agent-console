@@ -508,7 +508,8 @@ docker compose exec -T postgres psql -U agent_console agent_console -c "\d devic
 - **老 token 如何处理**：升级后无需停机清库。已有主机注册（`hosts`、`sessions` 等）完整保留，Host 继续使用本机 `cloud-credentials.json` 中的 hostToken，无需重新注册或重新配对。旧的客户端令牌若仍在 Redis 状态中（Compose 默认 `GATEWAY_STATE=redis`，卷保留即仍有效），升级后的网关在首次鉴权（WS `hello`、`/api/me`、`/api/auth/refresh`、bootstrap/resync）时会自动将其迁移为持久化 `devices` 记录并删除 Redis 中的旧令牌映射，随后即按长期设备凭据（默认 90 天、滑动续期）工作，手机端不需要重新配对。若移动端此前只在内存状态（`GATEWAY_STATE=memory` 且网关进程已重启）持有令牌、旧令牌已过期/被撤销、Redis 数据被清空且未迁移，或设备已被移除，则该令牌无法恢复，需要用最新 6 位配对码重新配对。
 - **是否需要重新配对**：正常保留 Postgres/Redis 卷升级时，**手机端不需要重新配对**，桌面端也无需重新连接；仅上述旧令牌已丢失/过期/被移除的情况需要重新配对。
 - **桌面 APP**：设备列表与移除功能位于桌面端代码中，需要在 Mac 上重新执行构建/打包（例如 `pnpm --filter @agent-console/desktop ...` 或按 `docs/desktop-app.md` 的本地构建步骤生成安装包）并覆盖安装正在使用的本地打包版本，然后重启桌面 APP；Host Agent 与移动端静态资源随新网关镜像/新构建更新。
-- Host Agent 升级：停止服务 → `git pull && pnpm install --frozen-lockfile && pnpm build` → 启动并检查日志（`cloud-credentials.json` 会保留 hostToken；若网关轮换了数据/密钥需重新配对）。Host 新增了 `/api/devices` 本地代理；旧 Host 即使不升级也不影响云端设备凭据与移动端长期连接，但桌面端设备列表需要新版 Host Agent。
+- Host Agent 升级：停止服务 → `git pull && pnpm install --frozen-lockfile && pnpm build` → 启动并检查日志（`cloud-credentials.json` 会保留 hostToken；若网关轮换了数据/密钥需重新配对）。Host 新增了 `/api/devices` 本地代理与本机扫描 `localSessions` 上报（`/api/bootstrap` 可选带 `localSessions`，cloud-link `hello.ok`/周期快照上报）；旧 Host 即使不升级也不影响云端设备凭据与移动端长期连接，但桌面端设备列表需要新版 Host Agent，云端中控台要看到本机发现会话也需新版 Host Agent。
+- 本轮升级（移动端中控台/本机扫描透传）：**需重新构建并部署网关与 Host Agent**（网关新增 `localSessions` 状态存储、bootstrap 聚合与 snapshot/relay 透传；静态 PWA 随网关镜像更新）。**无新增数据库迁移**：仍为 `001_init.sql` 与 `002_devices.sql`（已部署过第四轮 devices 迁移则无需再次执行）。若桌面 APP 内置 Host 本地代理请求 `GET /api/devices` 返回 404 `{"error":"接口不存在"}`，通常是云端网关仍是旧版本未重新构建/部署（Host 本地代理正常透传上游 404；无 token 仍应 401、`DELETE /api/devices/` 缺 deviceId 仍应 400 属预期），按上文重新构建网关镜像并重启即可。
 - PWA 静态资源由网关镜像内置，升级网关即更新；浏览器端 Service Worker 缓存版本为 `agent-console-shell-v1`，如涉及外壳文件变更需在后续版本中提升缓存名，升级后刷新/重装 PWA。
 - 回滚：
   - 应用回滚：切回上一个 Git 提交（或重新构建上一个镜像 tag）并重启网关/Host；
@@ -530,6 +531,7 @@ docker compose exec -T postgres psql -U agent_console agent_console -c "\d devic
 | 令牌过期/设备被移除而重新配对 | 长期设备凭据默认 90 天并在 WS 连接/前台刷新时滑动续期，正常长期使用不会因 2 小时过期；设备凭据持久化在 SQLite/PostgreSQL，网关 memory 状态重启不会丢失。仅在设备被桌面端/接口移除、手动解除配对、凭据过期或网关持久库被清空时需用最新配对码重新配对；若刚执行过撤销/断开开关属预期。 |
 | 审批按钮点不动/提示冲突 | 审批可能已过期（默认 8 分钟）或被其他端更新（revision 变化/`approval_conflict`），页面会刷新最新审批内容；高危需连续长按 1.5s，提前松开不会发送。 |
 | 数据库迁移失败 | 确认已按顺序执行 `packages/gateway/migrations/001_init.sql` 与 `002_devices.sql`（或依赖启动时自动建表）；查看具体报错；确认数据库用户有建表权限；升级前已做备份时可先恢复再重试。 |
+| 桌面端/本地代理调用 `/api/devices` 返回 404 `接口不存在` | 上游云端网关仍为旧版本（未包含 `/api/host/devices` 路由）；重新构建并部署网关后重试。Host 本地代理会透传上游状态码；无 token 返回 401、`DELETE /api/devices/` 缺少 deviceId 返回 400 为预期防护。 |
 | Host 报「宿主已有实例在运行」 | 确认持锁进程是否仍存活（`ps -p <pid>`）；若进程已退出，Host 启动时会自动接管陈旧锁并恢复并发新锁，无需手工删除；若锁文件损坏也会被替换。仅在确认无存活实例但仍无法启动时检查 `<dataDir>/host.lock.json` 内容与权限后手工清理。 |
 | Docker 构建时锁文件/依赖报错 | 在仓库根目录执行 `pnpm install` 更新 `pnpm-lock.yaml` 后再构建；确认 Docker 网络可访问 npm registry；Node 镜像需 22+。 |
 | Host 本地 PWA 打开正常但云端模式不行 | 检查 `AGENT_CONSOLE_GATEWAY_URL` 是否指向 HTTPS 域名而不是本机 8787；确认 Host 已打印 `已连接网关`；网关 `/healthz` 的 `hostsConnected` 应 ≥1。 |

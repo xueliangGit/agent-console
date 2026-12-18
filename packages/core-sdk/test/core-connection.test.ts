@@ -76,6 +76,61 @@ describe("Core connection and bootstrap", () => {
     expect(resyncReq.body).toEqual({ hostId: "*", afterSeq: { s1: 0 } });
   });
 
+  it("applies host localSessions from bootstrap and updates them from snapshot messages", async () => {
+    const { core, recorder } = setup();
+    core.connect();
+    const ws = recorder.latest();
+    ws.open();
+    const baseReport = {
+      generatedAt: 1234,
+      sessions: [
+        {
+          id: "claude:ls1",
+          cli: "claude",
+          sessionId: "ls1",
+          title: "Local discovery",
+          projectPath: "/tmp/ls",
+          status: "waiting_approval",
+          statusSource: "file-mtime",
+          evidence: ["session-jsonl"],
+          resumable: true,
+          updatedAt: 1200,
+          lastActivityAt: 1200,
+        },
+      ],
+      counts: { claude: 1, total: 1 },
+      total: 1,
+    };
+    ws.receive(
+      helloOkEnvelope({
+        snapshot: snapshotPayload(makeHost(), [], {
+          localSessions: [{ hostId: "h1", ...baseReport }],
+        }),
+      }),
+    );
+    await flushMicrotasks();
+    expect(core.getState().localSessions.h1).toMatchObject({
+      hostId: "h1",
+      generatedAt: 1234,
+      total: 1,
+    });
+    expect(core.getState().localSessions.h1?.sessions[0]?.id).toBe("claude:ls1");
+
+    ws.receive(
+      envelope("snapshot", {
+        host: makeHost(),
+        localSessions: {
+          ...baseReport,
+          generatedAt: 5678,
+          sessions: [{ ...baseReport.sessions[0], status: "idle" }],
+        },
+      }),
+    );
+    await flushMicrotasks();
+    expect(core.getState().localSessions.h1?.generatedAt).toBe(5678);
+    expect(core.getState().localSessions.h1?.sessions[0]?.status).toBe("idle");
+  });
+
   it("local mode connects without token and omits token in hello", async () => {
     const recorder = createSocketRecorder();
     const fetch = createFakeFetch();

@@ -384,6 +384,35 @@ describe("Core session commands", () => {
     expect(core.getState().hosts.h1?.sessions.some((s) => s.sessionId === "s-new")).toBe(true);
   });
 
+  it("newSession forwards resumeNativeKey when importing a local session", async () => {
+    const { core, ws } = await connectCore();
+    const p = core.newSession({
+      agent: "claude",
+      projectPath: "/tmp/local",
+      title: "Local session",
+      resumeNativeKey: "claude:local-1",
+    });
+    const cmd = ws.lastCommand();
+    expect(cmd.action).toBe("new_session");
+    expect(cmd.args).toEqual({
+      agent: "claude",
+      projectPath: "/tmp/local",
+      title: "Local session",
+      resumeNativeKey: "claude:local-1",
+    });
+    ws.receive(
+      ackEnvelope({
+        command: {
+          ...cmd,
+          status: "accepted",
+          result: { sessionId: "s-imported" },
+        },
+      }),
+    );
+    await flushMicrotasks();
+    await expect(p).resolves.toMatchObject({ status: "accepted" });
+  });
+
   it("newSession rejects when host cannot be resolved", async () => {
     const { core, ws } = await connectCore({ withSnapshot: false });
     await expect(

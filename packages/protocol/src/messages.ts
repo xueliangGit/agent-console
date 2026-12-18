@@ -8,6 +8,7 @@ import {
   ErrorInfoSchema,
   EventSchema,
   HostSchema,
+  LocalSessionsReportSchema,
   PROTOCOL_VERSION,
   type ErrorInfo,
 } from "./models.js";
@@ -89,6 +90,7 @@ export const SnapshotPayloadSchema = z.object({
   host: HostSchema,
   approvals: z.array(ApprovalSchema).default([]),
   allowRules: z.array(AllowRuleSchema).default([]),
+  localSessions: LocalSessionsReportSchema.optional(),
 });
 export type SnapshotPayload = z.infer<typeof SnapshotPayloadSchema>;
 

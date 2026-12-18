@@ -19,6 +19,7 @@ import { createDefaultRegistry } from "./adapters/register-defaults.js";
 import { loadConfig, type HostConfig } from "./config.js";
 import { HostCore } from "./core.js";
 import { ExternalHookServer } from "./external-hooks/server.js";
+import { collectLocalSessions } from "./local-sessions/collect.js";
 import { HostDatabase } from "./storage/db.js";
 import { HostCloudLink } from "./uplink/cloud-link.js";
 import { LocalGateway } from "./uplink/local-gateway.js";
@@ -306,6 +307,11 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
       channel: config.channel,
       enrollSecret: config.enrollSecret,
       pairingProvider: () => ensurePairingFile(config.dataDir, hostId),
+      localSessionsProvider: () =>
+        collectLocalSessions({
+          overlays: externalHooks.getOverlays(),
+          limit: 300,
+        }),
     });
     cloudLink.start();
     console.log(`[host-agent] cloud gateway=${config.gatewayUrl}`);

@@ -6,10 +6,15 @@ import type {
   CommandAction,
   Event,
   Host,
+  HostLocalSessions,
   ResyncResponse,
   Session,
   SessionStatus,
 } from "@agent-console/protocol";
+import {
+  HostLocalSessionsSchema,
+  LocalSessionsReportSchema,
+} from "@agent-console/protocol/models";
 import {
   canStopSession,
   canSendToSession,
@@ -272,6 +277,7 @@ export class Core {
       sessionData: {},
       approvals: {},
       allowRules: [],
+      localSessions: {},
       lastSeq: {},
       serverLastSeq: {},
       pending: {},
@@ -305,6 +311,7 @@ export class Core {
       sessionData: { ...this.state.sessionData },
       approvals: { ...this.state.approvals },
       allowRules: [...this.state.allowRules],
+      localSessions: { ...this.state.localSessions },
       lastSeq: { ...this.state.lastSeq },
       serverLastSeq: { ...this.state.serverLastSeq },
       pending: { ...this.state.pending },
@@ -364,6 +371,7 @@ export class Core {
       sessionData,
       approvals,
       allowRules: [...this.state.allowRules],
+      localSessions: { ...this.state.localSessions },
       lastSeq: { ...this.state.lastSeq },
       serverLastSeq: { ...this.state.serverLastSeq },
       me: { ...this.state.me },
@@ -405,6 +413,7 @@ export class Core {
       draft.sessionData = sd;
       draft.approvals = clone(cached!.approvals ?? {});
       draft.allowRules = clone(cached!.allowRules ?? []);
+      draft.localSessions = parseHostLocalSessionsMap(cached!.localSessions);
       draft.lastSeq = clone(cached!.lastSeq ?? {});
       draft.serverLastSeq = clone(cached!.serverLastSeq ?? {});
       draft.push = cached!.push === "webpush" ? "webpush" : "none";
@@ -1118,6 +1127,7 @@ export class Core {
         if (existing.optimistic && !nextApprovals[id]) nextApprovals[id] = existing;
       }
       draft.approvals = nextApprovals;
+      draft.localSessions = parseHostLocalSessionsMap(raw.localSessions);
       if (Array.isArray(raw.allowRules)) {
         this.replaceAllowRules(draft, raw.allowRules);
       }
@@ -1187,6 +1197,12 @@ export class Core {
       }
       if (Array.isArray(payload.allowRules)) {
         this.mergeAllowRules(draft, payload.allowRules);
+      }
+      if (payload.localSessions !== undefined && payload.localSessions !== null) {
+        const parsedLocal = LocalSessionsReportSchema.safeParse(payload.localSessions);
+        if (parsedLocal.success) {
+          draft.localSessions[hostId] = { ...parsedLocal.data, hostId };
+        }
       }
     });
   }
@@ -2480,6 +2496,7 @@ export class Core {
     projectPath: string;
     title?: string;
     initialPrompt?: string;
+    resumeNativeKey?: string;
     retry?: boolean;
   }): Promise<CommandAck> {
     this.ensureOnlineForAction();
@@ -2492,6 +2509,9 @@ export class Core {
     const args: Record<string, unknown> = { agent, projectPath };
     if (input.title) args.title = input.title;
     if (input.initialPrompt) args.initialPrompt = input.initialPrompt;
+    const resumeNativeKey =
+      typeof input.resumeNativeKey === "string" ? input.resumeNativeKey.trim() : "";
+    if (resumeNativeKey) args.resumeNativeKey = resumeNativeKey;
     return this.createPending("new_session", hostId, null, args, undefined, { retry: input.retry });
   }
 
@@ -2519,6 +2539,25 @@ export class Core {
   canAlwaysAllow(approvalId: string): boolean {
     return canAlwaysAllowApproval(this.state.approvals[approvalId], this.now());
   }
+}
+
+function parseHostLocalSessionsMap(raw: unknown): Record<string, HostLocalSessions> {
+  const out: Record<string, HostLocalSessions> = {};
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const parsed = HostLocalSessionsSchema.safeParse(item);
+      if (parsed.success) out[parsed.data.hostId] = parsed.data;
+    }
+    return out;
+  }
+  if (raw && typeof raw === "object") {
+    for (const [hostId, value] of Object.entries(raw as Record<string, unknown>)) {
+      const base = value && typeof value === "object" ? value : {};
+      const parsed = HostLocalSessionsSchema.safeParse({ ...base, hostId });
+      if (parsed.success) out[parsed.data.hostId] = parsed.data;
+    }
+  }
+  return out;
 }
 
 export function createCore(options: CoreOptions): Core {

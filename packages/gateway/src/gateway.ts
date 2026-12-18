@@ -15,6 +15,7 @@ import {
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_JITTER_MS,
   HostSchema,
+  LocalSessionsReportSchema,
   PROTOCOL_VERSION,
   ResyncRequestSchema,
   SESSION_SEQ_RETENTION,
@@ -32,6 +33,8 @@ import {
   type ErrorInfo,
   type Event,
   type Host,
+  type HostLocalSessions,
+  type LocalSessionsReport,
   type ProtocolMessage,
   type ResyncRequest,
   type ResyncResponse,
@@ -1236,6 +1239,12 @@ export class CloudGateway {
     const primary =
       (opts?.hostId && hosts.find((h) => h.hostId === opts.hostId)) || hosts[0];
 
+    const localSessions: HostLocalSessions[] = [];
+    for (const host of hosts) {
+      const report = await this.state.getHostLocalSessions(host.hostId);
+      if (report) localSessions.push({ ...report, hostId: host.hostId });
+    }
+
     const approvals = new Map<string, Approval>();
     const persistedApprovals = await this.persistent.listApprovals(activeHostIds);
     for (const a of persistedApprovals) approvals.set(a.approvalId, a);
@@ -1260,6 +1269,7 @@ export class CloudGateway {
       hosts,
       approvals: limitedApprovals,
       allowRules: [...allowRules.values()].sort((a, b) => a.createdAt - b.createdAt),
+      localSessions,
       lastSeq,
       push: "none",
       focusSessionId: opts?.focusSessionId,
@@ -1663,6 +1673,7 @@ export class CloudGateway {
           parsed.data.host,
           parsed.data.approvals ?? [],
           parsed.data.allowRules ?? [],
+          parsed.data.localSessions,
         );
         return;
       }
@@ -1763,6 +1774,7 @@ export class CloudGateway {
     host: Host,
     approvals: Approval[],
     allowRules: AllowRule[] = [],
+    localSessions?: LocalSessionsReport,
   ): Promise<void> {
     const now = this.now();
     const prevSnap = await this.state.getHostSnapshot(hostId);
@@ -1794,6 +1806,11 @@ export class CloudGateway {
     await this.state.setHostSnapshot(appHost);
     await this.state.setHostOnline(hostId, this.config.hostOnlineTtlMs);
     await this.state.setHostApprovals(hostId, nextApprovals);
+    if (localSessions !== undefined) {
+      await this.state.setHostLocalSessions(hostId, localSessions);
+    } else {
+      localSessions = (await this.state.getHostLocalSessions(hostId)) ?? undefined;
+    }
 
     const prevAllowRules = await this.state.getHostAllowRules(hostId);
     const persistedAllowRules = await this.persistent.listAllowRules([hostId]);
@@ -1848,7 +1865,12 @@ export class CloudGateway {
       }
     }
 
-    const outMsg = makeMessage("snapshot", { host: appHost, approvals: nextApprovals, allowRules });
+    const outMsg = makeMessage("snapshot", {
+      host: appHost,
+      approvals: nextApprovals,
+      allowRules,
+      ...(localSessions ? { localSessions } : {}),
+    });
     await this.broadcastToHostClients(hostId, outMsg);
     await this.publishRelay({
       kind: "snapshot",
@@ -1857,6 +1879,7 @@ export class CloudGateway {
       host: appHost,
       approvals: nextApprovals,
       allowRules,
+      ...(localSessions ? { localSessions } : {}),
     });
 
     if (!prevSnap || prevSnap.status !== "online") {
@@ -2187,9 +2210,20 @@ export class CloudGateway {
         const approvals = z.array(ApprovalSchema).safeParse(msg.approvals ?? []);
         const allowRules = z.array(AllowRuleSchema).safeParse(msg.allowRules ?? []);
         if (!hostId || !host.success || !approvals.success || !allowRules.success) return;
+        let localSessions: LocalSessionsReport | undefined;
+        if (msg.localSessions !== undefined && msg.localSessions !== null) {
+          const parsedLocal = LocalSessionsReportSchema.safeParse(msg.localSessions);
+          if (!parsedLocal.success) return;
+          localSessions = parsedLocal.data;
+        }
         await this.broadcastToHostClients(
           hostId,
-          makeMessage("snapshot", { host: host.data, approvals: approvals.data, allowRules: allowRules.data }),
+          makeMessage("snapshot", {
+            host: host.data,
+            approvals: approvals.data,
+            allowRules: allowRules.data,
+            ...(localSessions ? { localSessions } : {}),
+          }),
         );
         return;
       }

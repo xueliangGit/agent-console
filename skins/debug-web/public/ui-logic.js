@@ -608,6 +608,17 @@ export function localSessionCardHtml(session, now = Date.now(), approvals = []) 
     lastApproval && (external || lastApproval.status === "rejected" || lastApproval.status === "expired")
       ? `<div class="local-approval-result approval-status-${esc(lastApproval.status)}">最近审批（${esc(lastApproval.tool || "工具")}）：${esc(approvalResultLabel(lastApproval))}${lastApproval.reason ? ` · 原因 ${esc(lastApproval.reason)}` : ""}${lastApproval.status === "expired" ? " · 已回落终端权限弹窗" : ""}</div>`
       : "";
+  const comm = overviewCommunicationHint({
+    kind: external ? "external" : "local",
+    source: external ? "external-terminal" : "local",
+    local: s,
+    raw: s,
+    cli: s.cli,
+  });
+  const commHtml = `<div class="overview-comm comm-${esc(comm.channel)}">
+      <div class="overview-comm-label">${esc(comm.label)}</div>
+      <div class="overview-comm-detail muted">${esc(comm.detail)}</div>
+    </div>`;
   const externalNote = external
     ? `<div class="local-note">来源：外部终端会话（由终端进程管理，权限请求经本机 hooks 转发）</div>`
     : "";
@@ -631,6 +642,7 @@ export function localSessionCardHtml(session, now = Date.now(), approvals = []) 
     ${cwd ? `<div class="sub local-cwd" title="${esc(cwd)}">${esc(cwd)}</div>` : `<div class="sub muted">未记录项目路径</div>`}
     ${progressText ? `<div class="sub">进度：${esc(progressText)}</div>` : `<div class="sub muted">暂无进度计数</div>`}
     ${externalNote}
+    ${commHtml}
     ${approvalLine}
     ${lastApprovalHtml}
     ${s.stale ? `<div class="local-note">残留记录：不计为运行中或待审批（${esc(evidenceText || "依据不足")}）</div>` : ""}
@@ -929,6 +941,56 @@ export function overviewCliOptionsHtml(counts, selected = "all") {
   return options.join("");
 }
 
+export function overviewCommunicationHint(entry) {
+  const e = entry || {};
+  const raw = e.raw || e.local || {};
+  const extra = raw.extra && typeof raw.extra === "object" ? raw.extra : {};
+  const external =
+    e.kind === "external" || e.source === "external-terminal" || extra.source === "external-terminal";
+  if (external) {
+    return {
+      channel: "approval-only",
+      canSend: false,
+      canImport: false,
+      label: "仅转发审批，不能在此发消息",
+      detail:
+        "原因：会话由外部终端进程托管，控制台不能注入输入（未启用本地 socket 注入）。替代：在此直接审批/回答，或回原终端操作；其他可续聊本机会话可导入后发消息。",
+    };
+  }
+  if (
+    e.kind === "local" ||
+    extra.readOnly === true ||
+    extra.source === "local-discovery" ||
+    extra.origin === "local-discovery"
+  ) {
+    const local = e.local || raw;
+    const resumable = Boolean(local?.resumable && !local?.importBlockedReason);
+    if (resumable) {
+      return {
+        channel: "import-resume",
+        canSend: false,
+        canImport: true,
+        label: "只读发现，导入/续聊后可发消息",
+        detail: "本机发现会话未由控制台托管；点击“导入并续聊”恢复为 Host 会话后即可直接通信。",
+      };
+    }
+    return {
+      channel: "read-only",
+      canSend: false,
+      canImport: false,
+      label: "只读发现，当前无法导入/续聊",
+      detail: local?.importBlockedReason || "当前不可导入/续聊，请查看详情了解原因。",
+    };
+  }
+  return {
+    channel: "host",
+    canSend: true,
+    canImport: false,
+    label: "Host 托管会话，可在此直接发消息",
+    detail: "可在总览或对话中直接发送消息、审批和停止。",
+  };
+}
+
 export function overviewEntryCardHtml(entry, now = Date.now()) {
   const esc = escapeHtml;
   const e = entry || {};
@@ -937,6 +999,8 @@ export function overviewEntryCardHtml(entry, now = Date.now()) {
   const pending = (Array.isArray(e.pendingApprovals) ? e.pendingApprovals : []).filter(
     (a) => a && a.status === "pending",
   );
+  const pendingHint = Math.max(Number(e.pendingCountHint) || 0, pending.length);
+  const comm = overviewCommunicationHint(e);
   const approvalsHtml = pending
     .map((a) =>
       approvalCardHtml({
@@ -948,7 +1012,13 @@ export function overviewEntryCardHtml(entry, now = Date.now()) {
   const progressText = e.progressText || "";
   const relative = formatRelativeTime(e.updatedAt, now);
   const actionLabel =
-    e.kind === "host" ? "进入对话" : e.kind === "external" ? "查看详情" : e.local?.resumable && !e.local?.importBlockedReason ? "导入/续聊" : "查看";
+    e.kind === "host"
+      ? "进入对话"
+      : e.kind === "external"
+        ? "查看详情"
+        : comm.canImport
+          ? "导入并续聊"
+          : "查看";
   const attrs = `data-action="open-overview" data-entry-id="${esc(e.key || "")}" data-overview-kind="${esc(e.kind || "")}"${e.sessionId ? ` data-session-id="${esc(e.sessionId)}"` : ""}${e.localId ? ` data-local-id="${esc(e.localId)}"` : ""}${e.hostSessionId ? ` data-host-session-id="${esc(e.hostSessionId)}"` : ""}`;
   return `<article class="overview-card status-${esc(status)}${status === "waiting_approval" ? " needs-approval" : ""}${e.stale ? " stale" : ""}" data-overview-key="${esc(e.key || "")}">
     <div class="overview-card-main" role="button" tabindex="0" ${attrs}>
@@ -961,7 +1031,7 @@ export function overviewEntryCardHtml(entry, now = Date.now()) {
         <div class="overview-card-badges">
           ${e.stale ? `<span class="badge local-stale">残留</span>` : ""}
           <span class="badge status-${esc(status)} overview-status">${esc(overviewStatusLabel(status))}</span>
-          ${pending.length > 0 ? `<span class="badge approval-count">待审批 ${esc(pending.length)}</span>` : ""}
+          ${pendingHint > 0 ? `<span class="badge approval-count">待审批 ${esc(pendingHint)}</span>` : ""}
         </div>
       </div>
       <div class="overview-title">${esc(e.title || "未命名会话")}</div>
@@ -971,7 +1041,11 @@ export function overviewEntryCardHtml(entry, now = Date.now()) {
         <span>最后活动 ${esc(relative || "未知")}</span>
       </div>
     </div>
-    ${pending.length > 0 ? `<div class="overview-approvals"><div class="local-approval"><span class="alert-mark">!</span>待审批 ${esc(pending.length)} 项</div>${approvalsHtml}</div>` : ""}
+    <div class="overview-comm comm-${esc(comm.channel)}">
+      <div class="overview-comm-label">${esc(comm.label)}</div>
+      <div class="overview-comm-detail muted">${esc(comm.detail)}</div>
+    </div>
+    ${pending.length > 0 ? `<div class="overview-approvals"><div class="local-approval"><span class="alert-mark">!</span>待审批 ${esc(pending.length)} 项</div>${approvalsHtml}</div>` : pendingHint > 0 ? `<div class="overview-approvals"><div class="local-note">待审批数据尚未同步，连接恢复后可在此审批。</div></div>` : ""}
     <div class="overview-card-actions">
       <button type="button" class="ghost" ${attrs}>${esc(actionLabel)}</button>
     </div>

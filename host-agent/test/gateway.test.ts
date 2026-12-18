@@ -273,6 +273,74 @@ describe("LocalGateway", () => {
     expect(calls[1].offset).toBeUndefined();
   });
 
+  it("includes localSessions in /api/bootstrap when local scanning is configured", async () => {
+    const scanner = async (options: LocalSessionScanOptions): Promise<LocalSessionScanResult> => ({
+      generatedAt: 555,
+      sessions: [
+        {
+          id: "claude:boot-1",
+          cli: "claude",
+          cliDisplayName: "Claude Code",
+          sessionId: "boot-1",
+          title: "Bootstrap local",
+          projectPath: "/tmp/boot",
+          status: "running",
+          statusSource: "file-mtime",
+          evidence: ["session-jsonl"],
+          approvalKnown: false,
+          needsApproval: false,
+          stale: false,
+          updatedAt: 500,
+          lastActivityAt: 500,
+          resumable: true,
+        },
+      ],
+      errors: [],
+      counts: { claude: 1, total: 1 },
+      statusCounts: {
+        total: 1,
+        running: 1,
+        waiting_approval: 0,
+        waiting_input: 0,
+        idle: 0,
+        unknown: 0,
+        stale: 0,
+        external: 0,
+      },
+      partial: false,
+      total: 1,
+      returned: 1,
+      offset: options.offset ?? 0,
+      limit: options.limit ?? 0,
+      truncated: false,
+      hasMore: false,
+    });
+    const { info } = await startGateway(5000, {
+      homeDir: "/tmp/fake-home-bootstrap",
+      localSessionsScanner: scanner,
+    });
+    const res = await fetch(`${info.url}/api/bootstrap`, {
+      headers: authHeaders(info.token),
+    });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      localSessions?: Array<{
+        hostId?: string;
+        generatedAt?: number;
+        total?: number;
+        sessions?: Array<{ id?: string }>;
+      }>;
+    };
+    expect(Array.isArray(data.localSessions)).toBe(true);
+    expect(data.localSessions).toHaveLength(1);
+    expect(data.localSessions?.[0]).toMatchObject({
+      hostId: TEST_HOST_ID,
+      generatedAt: 555,
+      total: 1,
+    });
+    expect(data.localSessions?.[0]?.sessions?.[0]?.id).toBe("claude:boot-1");
+  });
+
   it("merges external terminal approval overlays into /api/local-sessions", async () => {
     const now = Date.now();
     const pending = {

@@ -5,7 +5,25 @@ import {
   allowRuleStatus,
   allowRuleStatusLabel,
   allowRulesHtml,
+  aggregateHostLocalReports,
   approvalButtons,
+  buildMobileOverviewEntries,
+  buildOverviewEntries,
+  computeOverviewCounts,
+  filterOverviewEntries,
+  flattenHostLocalSessions,
+  normalizeOverviewStatus,
+  OVERVIEW_PAGE_SIZE,
+  overviewCliOptionsHtml,
+  overviewCommunicationHint,
+  overviewCounts,
+  overviewEntryCardHtml,
+  overviewStatusLabel,
+  overviewSummaryHtml,
+  paginateOverviewEntries,
+  sendBlockedReason,
+  sortOverviewEntries,
+  synchronizeOverviewApprovals,
   approvalCardHtml,
   approvalRiskLabel,
   approvalStatusLabel,
@@ -798,4 +816,372 @@ test("mobile app submits AskUserQuestion answers through core.approve", () => {
   assert.match(app, /请回答全部问题后再提交/);
   assert.match(css, /\.ask-options/);
   assert.match(css, /\.ask-degraded/);
+});
+
+test("sendBlockedReason blocks external terminal and read-only local discovery", () => {
+  assert.match(sendBlockedReason({ status: "running", extra: { source: "external-terminal" } }), /仅转发审批/);
+  assert.match(sendBlockedReason({ status: "idle", extra: { readOnly: true } }), /只读记录/);
+  assert.match(sendBlockedReason({ status: "idle", extra: { source: "local-discovery" } }), /请先导入\/续聊/);
+  assert.match(sendBlockedReason({ status: "idle", extra: { readOnly: "true" } }), /只读记录/);
+  assert.match(sendBlockedReason({ status: "done" }), /已结束/);
+  assert.equal(sendBlockedReason({ status: "running" }), "");
+});
+
+test("mobile overview normalizes statuses and aggregates local reports", () => {
+  assert.equal(normalizeOverviewStatus("running"), "running");
+  assert.equal(normalizeOverviewStatus("starting"), "running");
+  assert.equal(normalizeOverviewStatus("waiting_input"), "running");
+  assert.equal(normalizeOverviewStatus("idle"), "idle");
+  assert.equal(normalizeOverviewStatus("done"), "idle");
+  assert.equal(normalizeOverviewStatus("failed"), "failed");
+  assert.equal(normalizeOverviewStatus("anything", 1), "waiting_approval");
+  assert.equal(normalizeOverviewStatus("running", 0, true), "stale");
+  assert.equal(overviewStatusLabel("waiting_approval"), "等待审批");
+  assert.equal(overviewStatusLabel("stale"), "残留");
+
+  const reports = {
+    h1: {
+      hostId: "h1",
+      total: 3,
+      hasMore: true,
+      generatedAt: 100,
+      counts: { claude: 2, codex: 1 },
+      statusCounts: { total: 3, running: 1, waiting_approval: 1, idle: 1, external: 1 },
+      errors: ["warn-1"],
+      sessions: [
+        { id: "claude:a", cli: "claude" },
+        { id: "codex:b", cli: "codex" },
+      ],
+    },
+  };
+  const flat = flattenHostLocalSessions(reports);
+  assert.equal(flat.length, 2);
+  assert.equal(flat[0].hostId, "h1");
+  assert.equal(flat[1].hostId, "h1");
+  const summary = aggregateHostLocalReports(reports);
+  assert.equal(summary.total, 3);
+  assert.equal(summary.loaded, 2);
+  assert.equal(summary.hasMore, true);
+  assert.equal(summary.generatedAt, 100);
+  assert.deepEqual(summary.errors, ["warn-1"]);
+  assert.equal(summary.counts.claude, 2);
+  assert.equal(summary.statusCounts.waiting_approval, 1);
+  assert.equal(summary.statusCounts.external, 1);
+});
+
+test("mobile overview builds entries from host state, local discovery and external overlays", () => {
+  const now = 2_000_000_000_000;
+  const state = {
+    hostOrder: ["h1"],
+    hosts: { h1: { hostId: "h1", status: "online" } },
+    sessions: {
+      s_wait: {
+        sessionId: "s_wait",
+        hostId: "h1",
+        agent: "claude",
+        title: "等待审批任务",
+        projectPath: "/tmp/wait",
+        status: "waiting_approval",
+        updatedAt: now - 5000,
+        lastSeq: 12,
+        usage: { totalTokens: 42 },
+        step: { kind: "approval", tool: "Bash" },
+      },
+      s_ext_host: {
+        sessionId: "s_ext_host",
+        hostId: "h1",
+        agent: "claude",
+        title: "外部重复",
+        projectPath: "/tmp/ext",
+        status: "running",
+        updatedAt: now - 2000,
+        extra: { source: "external-terminal" },
+      },
+      s_run: {
+        sessionId: "s_run",
+        hostId: "h1",
+        agent: "codex",
+        title: "运行任务",
+        projectPath: "/tmp/run",
+        status: "running",
+        updatedAt: now - 1000,
+      },
+    },
+    approvals: {
+      a_wait: {
+        approvalId: "a_wait",
+        sessionId: "s_wait",
+        tool: "Bash",
+        command: "rm -rf build",
+        risk: "high",
+        status: "pending",
+        revision: 1,
+        expiresAt: now + 60_000,
+      },
+    },
+    localSessions: {
+      h1: {
+        hostId: "h1",
+        sessions: [
+          {
+            id: "claude:ext-1",
+            cli: "claude",
+            sessionId: "ext-1",
+            hostSessionId: "s_ext_host",
+            origin: "external-terminal",
+            title: "外部终端 · deploy",
+            projectPath: "/tmp/deploy",
+            status: "waiting_approval",
+            stale: false,
+            updatedAt: now - 3000,
+            pendingApprovals: [
+              {
+                approvalId: "a_ask",
+                sessionId: "s_ext_host",
+                tool: "AskUserQuestion",
+                command: "选择环境",
+                risk: "low",
+                status: "pending",
+                revision: 1,
+                expiresAt: now + 60_000,
+              },
+            ],
+          },
+          {
+            id: "codex:old-1",
+            cli: "codex",
+            sessionId: "old-1",
+            title: "可续聊旧会话",
+            projectPath: "/tmp/old",
+            status: "idle",
+            resumable: true,
+            stale: false,
+            updatedAt: now - 60_000,
+            pendingApprovals: [],
+          },
+        ],
+      },
+    },
+  };
+  const entries = buildMobileOverviewEntries(state);
+  assert.equal(entries.length, 4);
+  assert.equal(entries.some((entry) => entry.key === "host:s_ext_host"), false);
+  const external = entries.find((entry) => entry.key === "local:h1:claude:ext-1");
+  assert.equal(external.kind, "external");
+  assert.equal(external.hostId, "h1");
+  assert.equal(external.sourceLabel, "外部终端");
+  assert.equal(external.pendingApprovals.length, 1);
+  const host = entries.find((entry) => entry.key === "host:s_wait");
+  assert.equal(host.status, "waiting_approval");
+  assert.equal(host.pendingApprovals.length, 1);
+  assert.match(host.progressText, /seq 12/);
+  assert.match(host.progressText, /tokens 42/);
+  const local = entries.find((entry) => entry.key === "local:h1:codex:old-1");
+  assert.equal(local.kind, "local");
+
+  const sorted = sortOverviewEntries(entries);
+  assert.equal(sorted[0].status, "waiting_approval");
+  assert.equal(sorted[1].status, "waiting_approval");
+  assert.equal(sorted[2].status, "running");
+  assert.equal(sorted[3].status, "idle");
+
+  assert.equal(filterOverviewEntries(entries, { status: "waiting_approval" }).length, 2);
+  assert.equal(filterOverviewEntries(entries, { cli: "codex" }).length, 2);
+  assert.equal(filterOverviewEntries(entries, { search: "/tmp/deploy" }).length, 1);
+  assert.equal(filterOverviewEntries(entries, { search: "旧会话" }).length, 1);
+
+  const counts = overviewCounts(entries);
+  assert.equal(counts.total, 4);
+  assert.equal(counts.waiting_approval, 2);
+  assert.equal(counts.external, 1);
+  assert.equal(counts.byCli.claude, 2);
+  assert.equal(counts.byCli.codex, 2);
+});
+
+test("mobile overview merges local report meta counts and paginates", () => {
+  const entries = [
+    { key: "host:a", kind: "host", status: "running", cli: "claude", source: "host" },
+    { key: "host:b", kind: "host", status: "waiting_approval", cli: "codex", source: "host" },
+  ];
+  const meta = {
+    total: 10,
+    hasMore: true,
+    counts: { claude: 4, codex: 2 },
+    statusCounts: {
+      total: 10,
+      running: 5,
+      waiting_approval: 2,
+      waiting_input: 1,
+      idle: 1,
+      unknown: 1,
+      external: 2,
+    },
+  };
+  const counts = computeOverviewCounts(entries, meta);
+  assert.equal(counts.total, 12);
+  assert.equal(counts.running, 1 + 5 + 1);
+  assert.equal(counts.waiting_approval, 1 + 2);
+  assert.equal(counts.external, 2);
+  assert.equal(counts.unknown, 1);
+  assert.equal(counts.byCli.claude, 1 + 4);
+  assert.equal(counts.byCli.codex, 1 + 2);
+
+  const summary = overviewSummaryHtml(counts);
+  assert.match(summary, /总会话数/);
+  assert.match(summary, /等待审批/);
+  assert.match(summary, /highlight alert/);
+  assert.match(summary, /Claude Code 5/);
+  assert.match(summary, /外部终端 2/);
+  const options = overviewCliOptionsHtml(counts, "codex");
+  assert.match(options, /value="codex" selected/);
+  assert.match(options, /Codex CLI \(3\)/);
+
+  const many = Array.from({ length: 120 }, (_, i) => ({ key: `k${i}` }));
+  const first = paginateOverviewEntries(many, OVERVIEW_PAGE_SIZE);
+  assert.equal(first.items.length, 50);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.remaining, 70);
+  assert.equal(paginateOverviewEntries(many, 200).hasMore, false);
+});
+
+test("mobile overview synchronizes approvals and renders communication hints per source", () => {
+  const now = 2_000_000_000_000;
+  const entry = {
+    key: "local:h1:claude:ext-1",
+    kind: "external",
+    source: "external-terminal",
+    sourceLabel: "外部终端",
+    hostId: "h1",
+    sessionId: "s_ext",
+    hostSessionId: "s_ext",
+    localId: "claude:ext-1",
+    cli: "claude",
+    title: "Deploy <prod>",
+    cwd: "/tmp/deploy",
+    status: "waiting_approval",
+    updatedAt: now - 1000,
+    pendingApprovals: [
+      { approvalId: "a_ask", sessionId: "", tool: "AskUserQuestion", command: "选择环境", risk: "low", status: "pending", revision: 1, expiresAt: now + 60_000 },
+    ],
+    local: { resumable: false, importBlockedReason: "外部终端会话由终端进程管理，无法直接导入" },
+  };
+  const synced = synchronizeOverviewApprovals(entry, {
+    a_ask: { approvalId: "a_ask", sessionId: "s_ext", tool: "AskUserQuestion", command: "选择环境", risk: "low", status: "pending", revision: 2, expiresAt: now + 60_000 },
+  });
+  assert.equal(synced.pendingApprovals.length, 1);
+  assert.equal(synced.pendingApprovals[0].revision, 2);
+  assert.equal(synced.pendingApprovals[0].sessionId, "s_ext");
+  assert.equal(synced.pendingCountHint, 1);
+
+  const staleHint = synchronizeOverviewApprovals(entry, {});
+  assert.equal(staleHint.pendingApprovals.length, 0);
+  assert.equal(staleHint.pendingCountHint, 1);
+
+  const externalHint = overviewCommunicationHint(entry);
+  assert.equal(externalHint.channel, "approval-only");
+  assert.equal(externalHint.canSend, false);
+  assert.match(externalHint.detail, /未启用本地 socket 注入/);
+  assert.match(externalHint.detail, /替代：在此直接审批\/回答，或回原终端操作/);
+
+  const importHint = overviewCommunicationHint({
+    kind: "local",
+    source: "local",
+    raw: { resumable: true },
+    local: { resumable: true },
+  });
+  assert.equal(importHint.channel, "import-resume");
+  assert.equal(importHint.canImport, true);
+  assert.match(importHint.label, /导入\/续聊后可发消息/);
+
+  const readOnlyHint = overviewCommunicationHint({
+    kind: "local",
+    source: "local",
+    local: { resumable: false, importBlockedReason: "缺少项目路径或会话 ID，无法续聊" },
+  });
+  assert.equal(readOnlyHint.channel, "read-only");
+  assert.equal(readOnlyHint.canImport, false);
+  assert.match(readOnlyHint.detail, /缺少项目路径或会话 ID/);
+
+  const hostHint = overviewCommunicationHint({ kind: "host", source: "host" });
+  assert.equal(hostHint.channel, "host");
+  assert.equal(hostHint.canSend, true);
+
+  const card = overviewEntryCardHtml(synced, now);
+  assert.match(card, /comm-approval-only/);
+  assert.match(card, /external-terminal/);
+  assert.match(card, /仅转发审批，不能在此发消息/);
+  assert.match(card, /data-approval-id="a_ask"/);
+  assert.match(card, /data-action="open-overview"/);
+  assert.match(card, /Deploy &lt;prod&gt;/);
+  assert.match(card, /待审批 1/);
+
+  const unsyncedCard = overviewEntryCardHtml(staleHint, now);
+  assert.match(unsyncedCard, /待审批数据尚未同步/);
+  assert.match(unsyncedCard, /待审批 1/);
+
+  const localCard = overviewEntryCardHtml(
+    {
+      key: "local:h1:codex:old-1",
+      kind: "local",
+      source: "local",
+      sourceLabel: "本机发现",
+      hostId: "h1",
+      sessionId: "old-1",
+      localId: "codex:old-1",
+      cli: "codex",
+      title: "旧会话",
+      cwd: "/tmp/old",
+      status: "idle",
+      updatedAt: now - 60_000,
+      local: { resumable: true },
+    },
+    now,
+  );
+  assert.match(localCard, /comm-import-resume/);
+  assert.match(localCard, /导入并续聊/);
+  assert.match(localCard, /只读发现，导入\/续聊后可发消息/);
+});
+
+test("mobile overview UI wiring renders filters, local polling and resume import", () => {
+  const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+  assert.match(html, /id="main-tabs"/);
+  assert.match(html, /data-action="switch-main-view" data-main-view="overview">中控台/);
+  assert.match(html, /data-action="switch-main-view" data-main-view="sessions">会话/);
+  assert.match(html, /id="overview-view"/);
+  assert.match(html, /id="overview-summary"/);
+  assert.match(html, /id="overview-status-filter"/);
+  assert.match(html, /id="overview-cli-filter"/);
+  assert.match(html, /id="overview-search"/);
+  assert.match(html, /id="overview-scan-meta"/);
+  assert.match(html, /id="overview-list"/);
+  assert.match(html, /id="overview-load-more"/);
+  assert.match(html, /data-action="refresh-overview"/);
+  assert.match(html, /id="list-view"/);
+  assert.match(app, /renderOverview/);
+  assert.match(app, /refreshOverviewLocal/);
+  assert.match(app, /loadMoreOverviewLocal/);
+  assert.match(app, /scheduleOverviewLocalRefresh/);
+  assert.match(app, /\/api\/local-sessions/);
+  assert.match(app, /resumeNativeKey: `\$\{local\.cli\}:\$\{local\.sessionId\}`/);
+  assert.match(app, /openOverviewEntry/);
+  assert.match(app, /importLocalSession/);
+  assert.match(app, /buildMobileOverviewEntries/);
+  assert.match(app, /synchronizeOverviewApprovals/);
+  assert.match(app, /switch-main-view/);
+  assert.match(app, /refresh-overview/);
+  assert.match(app, /load-more-overview/);
+  assert.match(app, /open-overview/);
+  assert.match(app, /overview-search/);
+  assert.match(app, /overview-status-filter/);
+  assert.match(app, /overview-cli-filter/);
+  assert.match(app, /mainListMode/);
+  assert.match(app, /overviewEntryCardHtml/);
+  assert.match(css, /\.main-tabs/);
+  assert.match(css, /\.overview-summary-cards/);
+  assert.match(css, /\.overview-card/);
+  assert.match(css, /\.overview-comm/);
+  assert.match(css, /\.comm-approval-only/);
+  assert.match(css, /\.overview-approvals/);
 });

@@ -537,6 +537,121 @@ export const CommandAckSchema = z.object({
 });
 export type CommandAck = z.infer<typeof CommandAckSchema>;
 
+export const LocalSessionStatusSchema = z.enum([
+  "running",
+  "waiting_approval",
+  "waiting_input",
+  "idle",
+  "unknown",
+]);
+export type LocalSessionStatus = z.infer<typeof LocalSessionStatusSchema>;
+
+export const LocalSessionProgressSchema = z
+  .object({
+    messageCount: z.number().int().nonnegative().optional(),
+    userMessageCount: z.number().int().nonnegative().optional(),
+    assistantMessageCount: z.number().int().nonnegative().optional(),
+    stepCount: z.number().int().nonnegative().optional(),
+    toolCallCount: z.number().int().nonnegative().optional(),
+    totalTokens: z.number().int().nonnegative().optional(),
+    estimatedCostUsd: z.number().nonnegative().optional(),
+    lastSeq: z.number().int().nonnegative().optional(),
+  })
+  .passthrough();
+export type LocalSessionProgress = z.infer<typeof LocalSessionProgressSchema>;
+
+export const LocalSessionApprovalInfoSchema = z
+  .object({
+    approvalId: z.string().min(1),
+    sessionId: z.string().default(""),
+    tool: z.string().min(1),
+    command: z.string().default(""),
+    risk: z.string().default("low"),
+    status: z.string().default("pending"),
+    revision: z.number().int().positive().default(1),
+    expiresAt: z.number().int().nonnegative().default(0),
+    createdAt: z.number().int().nonnegative().default(0),
+    reason: z.string().optional(),
+    decidedOn: z.string().optional(),
+    questions: z.array(AskUserQuestionItemSchema).optional(),
+    answers: z.record(z.string(), z.string()).optional(),
+  })
+  .passthrough();
+export type LocalSessionApprovalInfo = z.infer<typeof LocalSessionApprovalInfoSchema>;
+
+export const LocalSessionSchema = z
+  .object({
+    id: z.string().min(1),
+    cli: z.string().min(1),
+    cliDisplayName: z.string().default(""),
+    sessionId: z.string().default(""),
+    title: z.string().default(""),
+    projectPath: z.string().optional(),
+    cwd: z.string().optional(),
+    status: LocalSessionStatusSchema.default("unknown"),
+    statusSource: z.string().default(""),
+    evidence: z.array(z.string()).default([]),
+    approvalKnown: z.boolean().default(false),
+    needsApproval: z.boolean().default(false),
+    approvalHint: z.string().optional(),
+    stale: z.boolean().default(false),
+    updatedAt: z.number().int().nonnegative().default(0),
+    lastActivityAt: z.number().int().nonnegative().default(0),
+    createdAt: z.number().int().nonnegative().optional(),
+    sourcePath: z.string().optional(),
+    progress: LocalSessionProgressSchema.optional(),
+    resumable: z.boolean().default(false),
+    importBlockedReason: z.string().optional(),
+    notes: z.string().optional(),
+    origin: z.enum(["external-terminal"]).optional(),
+    hostSessionId: z.string().optional(),
+    pendingApprovals: z.array(LocalSessionApprovalInfoSchema).default([]),
+    lastApproval: LocalSessionApprovalInfoSchema.optional(),
+  })
+  .passthrough();
+export type LocalSession = z.infer<typeof LocalSessionSchema>;
+
+export const LocalSessionScanErrorSchema = z.object({
+  cli: z.string(),
+  message: z.string(),
+});
+export type LocalSessionScanError = z.infer<typeof LocalSessionScanErrorSchema>;
+
+export const LocalSessionStatusCountsSchema = z.object({
+  total: z.number().int().nonnegative().default(0),
+  running: z.number().int().nonnegative().default(0),
+  waiting_approval: z.number().int().nonnegative().default(0),
+  waiting_input: z.number().int().nonnegative().default(0),
+  idle: z.number().int().nonnegative().default(0),
+  unknown: z.number().int().nonnegative().default(0),
+  stale: z.number().int().nonnegative().default(0),
+  external: z.number().int().nonnegative().default(0),
+});
+export type LocalSessionStatusCounts = z.infer<typeof LocalSessionStatusCountsSchema>;
+
+export const LocalSessionsReportSchema = z
+  .object({
+    generatedAt: z.number().int().nonnegative().default(0),
+    sessions: z.array(LocalSessionSchema).default([]),
+    errors: z.array(LocalSessionScanErrorSchema).default([]),
+    counts: z.record(z.string(), z.number()).default({}),
+    statusCounts: LocalSessionStatusCountsSchema.optional(),
+    partial: z.boolean().default(false),
+    total: z.number().int().nonnegative().default(0),
+    returned: z.number().int().nonnegative().default(0),
+    offset: z.number().int().nonnegative().default(0),
+    limit: z.number().int().nonnegative().default(0),
+    truncated: z.boolean().default(false),
+    hasMore: z.boolean().default(false),
+  })
+  .passthrough();
+export type LocalSessionsReport = z.infer<typeof LocalSessionsReportSchema>;
+
+export const HostLocalSessionsSchema = LocalSessionsReportSchema.extend({
+  hostId: z.string().min(1),
+});
+export type HostLocalSessions = z.infer<typeof HostLocalSessionsSchema>;
+
 export const BootstrapSnapshotSchema = z.object({
   protocolVersion: z.literal(PROTOCOL_VERSION),
   serverTs: z.number().int().nonnegative(),
@@ -544,6 +659,7 @@ export const BootstrapSnapshotSchema = z.object({
   hosts: z.array(HostSchema),
   approvals: z.array(ApprovalSchema).default([]),
   allowRules: z.array(AllowRuleSchema).default([]),
+  localSessions: z.array(HostLocalSessionsSchema).default([]),
   lastSeq: z.record(z.number().int().nonnegative()).default({}),
   push: z.enum(["webpush", "none"]).default("none"),
   focusSessionId: z.string().optional(),

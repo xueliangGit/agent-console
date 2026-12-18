@@ -6,13 +6,16 @@ import {
   HEARTBEAT_JITTER_MS,
   PROTOCOL_VERSION,
   encodeMessage,
+  LocalSessionsReportSchema,
   makeMessage,
   protocolMismatchError,
   safeParseMessage,
   type Event,
+  type LocalSessionsReport,
   type ProtocolMessage,
 } from "@agent-console/protocol";
 import type { HostCore } from "../core.js";
+import type { LocalSessionScanResult } from "../local-sessions/types.js";
 
 export interface PairingInfo {
   code: string;
@@ -34,6 +37,8 @@ export interface HostCloudLinkOptions {
   heartbeatJitterMs?: number;
   uploadBatchMs?: number;
   snapshotThrottleMs?: number;
+  localSessionsProvider?: () => Promise<LocalSessionScanResult> | LocalSessionScanResult;
+  localSessionsIntervalMs?: number;
   fetchImpl?: typeof fetch;
   WebSocketImpl?: typeof WebSocket;
   now?: () => number;
@@ -81,6 +86,9 @@ export class HostCloudLink {
   private uploadTimer?: NodeJS.Timeout;
   private snapshotTimer?: NodeJS.Timeout;
   private pairingTimer?: NodeJS.Timeout;
+  private localSessionsTimer?: NodeJS.Timeout;
+  private localSessions: LocalSessionsReport | null = null;
+  private localSessionsRefreshing = false;
   private lastGatewaySeen = 0;
   private lastUploadedPairingKey = "";
   private pendingEvents: Event[] = [];
@@ -131,6 +139,15 @@ export class HostCloudLink {
       void this.refreshPairing().catch(() => {});
     }, 10_000);
     this.pairingTimer.unref?.();
+    if (this.options.localSessionsProvider) {
+      const intervalMs = Math.max(1000, this.options.localSessionsIntervalMs ?? 15_000);
+      this.localSessionsTimer = setInterval(() => {
+        void this.refreshLocalSessions().then(() => {
+          if (this.isConnected) this.scheduleSnapshot();
+        });
+      }, intervalMs);
+      this.localSessionsTimer.unref?.();
+    }
     void this.connect().catch(() => {});
   }
 
@@ -141,6 +158,10 @@ export class HostCloudLink {
     if (this.uploadTimer) clearTimeout(this.uploadTimer);
     if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
     if (this.pairingTimer) clearInterval(this.pairingTimer);
+    if (this.localSessionsTimer) clearInterval(this.localSessionsTimer);
+    this.pairingTimer = undefined;
+    this.localSessionsTimer = undefined;
+    this.localSessions = null;
     this.unsubscribeStore?.();
     this.unsubscribeStore = undefined;
     this.outbox.clear();
@@ -442,12 +463,34 @@ export class HostCloudLink {
     this.snapshotTimer.unref?.();
   }
 
+  private async refreshLocalSessions(): Promise<void> {
+    const provider = this.options.localSessionsProvider;
+    if (!provider || this.localSessionsRefreshing) return;
+    this.localSessionsRefreshing = true;
+    try {
+      const result = await provider();
+      if (!result) return;
+      this.localSessions = LocalSessionsReportSchema.parse(result);
+    } catch (err) {
+      this.log(`刷新本机会话失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.localSessionsRefreshing = false;
+    }
+  }
+
   private sendSnapshot(): void {
     if (!this.isConnected) return;
     const host = this.options.core.store.hostInfo();
     const approvals = this.options.core.store.listApprovals();
     const allowRules = this.options.core.store.listAllowRules();
-    this.send(makeMessage("snapshot", { host, approvals, allowRules }));
+    this.send(
+      makeMessage("snapshot", {
+        host,
+        approvals,
+        allowRules,
+        ...(this.localSessions ? { localSessions: this.localSessions } : {}),
+      }),
+    );
   }
 
   private async connect(): Promise<void> {
@@ -596,6 +639,9 @@ export class HostCloudLink {
         this.log(`已连接网关 connectionId=${message.payload.connectionId}`);
         if (message.payload.replay) this.replayEvents(message.payload.replay);
         this.flushUpload();
+        if (this.options.localSessionsProvider) {
+          await this.refreshLocalSessions();
+        }
         this.sendSnapshot();
         void this.refreshPairing().catch(() => {});
         this.startHeartbeat();
