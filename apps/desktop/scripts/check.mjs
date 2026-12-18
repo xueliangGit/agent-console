@@ -32,7 +32,14 @@ if (!updater?.endpoints?.some((url) => url.includes("github.com/xueliangGit/agen
   throw new Error("tauri.conf.json updater endpoint 缺失或错误");
 }
 
-const requiredIcons = ["32x32.png", "128x128.png", "128x128@2x.png", "icon.icns", "icon.ico"];
+const requiredIcons = [
+  "32x32.png",
+  "128x128.png",
+  "128x128@2x.png",
+  "icon.icns",
+  "icon.ico",
+  "tray-template.png",
+];
 for (const icon of requiredIcons) {
   if (!existsSync(path.join(appDir, "src-tauri", "icons", icon))) {
     throw new Error(`缺少图标: ${icon}`);

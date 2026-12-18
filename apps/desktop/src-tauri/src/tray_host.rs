@@ -1,4 +1,23 @@
 pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const TRAY_ID: &str = "agent-console-tray";
+pub const TRAY_AUTOSAVE_NAME: &str = "com.agentconsole.desktop.tray";
+pub const TRAY_OPEN_SETTINGS_ID: &str = "open-settings";
+pub const TRAY_OPEN_SETTINGS_LABEL: &str = "打开设置";
+pub const TRAY_OPEN_CONSOLE_ID: &str = "open-console";
+pub const TRAY_OPEN_CONSOLE_LABEL: &str = "打开控制台";
+pub const TRAY_OPEN_CONSOLE_BROWSER_ID: &str = "open-console-browser";
+pub const TRAY_OPEN_CONSOLE_BROWSER_LABEL: &str = "在浏览器中打开控制台";
+pub const TRAY_SHOW_PAIRING_ID: &str = "show-pairing";
+pub const TRAY_SHOW_PAIRING_LABEL: &str = "显示配对码";
+pub const TRAY_CHECK_UPDATE_ID: &str = "check-update";
+pub const TRAY_CHECK_UPDATE_LABEL: &str = "检查更新";
+pub const TRAY_QUIT_ID: &str = "quit";
+pub const TRAY_QUIT_LABEL: &str = "退出";
+pub const MACOS_ACTIVATION_SWITCH_DELAY_MS: u64 = 250;
+
+pub fn macos_should_hide_dock(tray_created: bool) -> bool {
+    tray_created
+}
 
 pub fn hides_console_with_settings(label: &str) -> bool {
     label == MAIN_WINDOW_LABEL
@@ -132,5 +151,54 @@ mod tests {
         assert!(!should_prevent_exit(true, true, false));
         assert!(!should_prevent_exit(false, false, false));
         assert!(!should_prevent_exit(false, true, true));
+    }
+
+    #[test]
+    fn tray_menu_exposes_open_settings_and_quit() {
+        assert_eq!(TRAY_OPEN_SETTINGS_ID, "open-settings");
+        assert_eq!(TRAY_OPEN_SETTINGS_LABEL, "打开设置");
+        assert_eq!(TRAY_QUIT_ID, "quit");
+        assert_eq!(TRAY_QUIT_LABEL, "退出");
+        let labels = [
+            TRAY_OPEN_SETTINGS_LABEL,
+            TRAY_OPEN_CONSOLE_LABEL,
+            TRAY_OPEN_CONSOLE_BROWSER_LABEL,
+            TRAY_SHOW_PAIRING_LABEL,
+            TRAY_CHECK_UPDATE_LABEL,
+            TRAY_QUIT_LABEL,
+        ];
+        assert!(labels.contains(&"打开设置"));
+        assert!(labels.contains(&"退出"));
+        let ids = [
+            TRAY_OPEN_SETTINGS_ID,
+            TRAY_OPEN_CONSOLE_ID,
+            TRAY_OPEN_CONSOLE_BROWSER_ID,
+            TRAY_SHOW_PAIRING_ID,
+            TRAY_CHECK_UPDATE_ID,
+            TRAY_QUIT_ID,
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            assert!(!id.is_empty());
+            assert!(!ids[..index].contains(id));
+        }
+    }
+
+    #[test]
+    fn macos_only_hides_dock_after_tray_is_created() {
+        assert!(macos_should_hide_dock(true));
+        assert!(!macos_should_hide_dock(false));
+        assert!(MACOS_ACTIVATION_SWITCH_DELAY_MS >= 100);
+        assert!(!TRAY_AUTOSAVE_NAME.is_empty());
+    }
+
+    #[test]
+    fn tray_template_icon_is_non_blank_and_transparent() {
+        let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
+            .expect("template tray icon should decode");
+        assert!(icon.width() >= 32);
+        assert_eq!(icon.width(), icon.height());
+        let pixels = icon.rgba();
+        assert!(pixels.chunks_exact(4).any(|px| px[3] == 0));
+        assert!(pixels.chunks_exact(4).any(|px| px[3] >= 200));
     }
 }

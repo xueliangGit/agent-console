@@ -257,6 +257,40 @@ fn reveal_window(app: &AppHandle, window: &tauri::WebviewWindow) {
     let _ = app;
 }
 
+#[cfg(target_os = "macos")]
+fn schedule_macos_tray_policy(app: &AppHandle, tray_created: bool) {
+    let handle = app.clone();
+    let hide_dock = tray_host::macos_should_hide_dock(tray_created);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(tray_host::MACOS_ACTIVATION_SWITCH_DELAY_MS));
+        let inner = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if hide_dock {
+                if let Err(err) =
+                    inner.set_activation_policy(tauri::ActivationPolicy::Accessory)
+                {
+                    if let Some(state) = inner.try_state::<Arc<AppState>>() {
+                        append_log(
+                            &state.paths.desktop_log,
+                            &format!("设置菜单栏托盘模式失败: {err}"),
+                        );
+                    }
+                    return;
+                }
+                let _ = inner.set_dock_visibility(false);
+                if let Some(state) = inner.try_state::<Arc<AppState>>() {
+                    append_log(&state.paths.desktop_log, "macOS 菜单栏托盘模式已启用");
+                }
+            } else if let Some(state) = inner.try_state::<Arc<AppState>>() {
+                append_log(
+                    &state.paths.desktop_log,
+                    "托盘创建失败，保持 Dock 图标显示",
+                );
+            }
+        });
+    });
+}
+
 pub(crate) fn show_settings_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(tray_host::MAIN_WINDOW_LABEL) {
         reveal_window(app, &window);
@@ -354,14 +388,49 @@ fn cleanup_and_exit(app: &AppHandle, state: &AppState) {
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
-    let settings_item = MenuItem::with_id(app, "open-settings", "打开设置", true, None::<&str>)?;
-    let open_item = MenuItem::with_id(app, "open-console", "打开控制台", true, None::<&str>)?;
-    let open_browser_item =
-        MenuItem::with_id(app, "open-console-browser", "在浏览器中打开控制台", true, None::<&str>)?;
-    let pairing_item = MenuItem::with_id(app, "show-pairing", "显示配对码", true, None::<&str>)?;
-    let update_item = MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(
+        app,
+        tray_host::TRAY_OPEN_SETTINGS_ID,
+        tray_host::TRAY_OPEN_SETTINGS_LABEL,
+        true,
+        None::<&str>,
+    )?;
+    let open_item = MenuItem::with_id(
+        app,
+        tray_host::TRAY_OPEN_CONSOLE_ID,
+        tray_host::TRAY_OPEN_CONSOLE_LABEL,
+        true,
+        None::<&str>,
+    )?;
+    let open_browser_item = MenuItem::with_id(
+        app,
+        tray_host::TRAY_OPEN_CONSOLE_BROWSER_ID,
+        tray_host::TRAY_OPEN_CONSOLE_BROWSER_LABEL,
+        true,
+        None::<&str>,
+    )?;
+    let pairing_item = MenuItem::with_id(
+        app,
+        tray_host::TRAY_SHOW_PAIRING_ID,
+        tray_host::TRAY_SHOW_PAIRING_LABEL,
+        true,
+        None::<&str>,
+    )?;
+    let update_item = MenuItem::with_id(
+        app,
+        tray_host::TRAY_CHECK_UPDATE_ID,
+        tray_host::TRAY_CHECK_UPDATE_LABEL,
+        true,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        tray_host::TRAY_QUIT_ID,
+        tray_host::TRAY_QUIT_LABEL,
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[
@@ -374,20 +443,19 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
             &quit_item,
         ],
     )?;
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
-    let tray = TrayIconBuilder::with_id("agent-console-tray")
-        .icon(icon)
+    let builder = TrayIconBuilder::with_id(tray_host::TRAY_ID)
         .tooltip("Agent Console")
         .menu(&menu)
+        .autosave_name(tray_host::TRAY_AUTOSAVE_NAME)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open-settings" => {
+            tray_host::TRAY_OPEN_SETTINGS_ID => {
                 show_settings_window(app);
             }
-            "open-console" => {
+            tray_host::TRAY_OPEN_CONSOLE_ID => {
                 console_window::spawn_show_console(app.clone());
             }
-            "open-console-browser" => {
+            tray_host::TRAY_OPEN_CONSOLE_BROWSER_ID => {
                 if let Err(err) = open_console_external_internal(app) {
                     let state = app.state::<Arc<AppState>>();
                     append_log(
@@ -396,15 +464,15 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
                     );
                 }
             }
-            "show-pairing" => {
+            tray_host::TRAY_SHOW_PAIRING_ID => {
                 show_settings_window(app);
                 let _ = app.emit("show-pairing", ());
             }
-            "check-update" => {
+            tray_host::TRAY_CHECK_UPDATE_ID => {
                 let state = app.state::<Arc<AppState>>();
                 state.updater.check_now(true);
             }
-            "quit" => {
+            tray_host::TRAY_QUIT_ID => {
                 let state = app.state::<Arc<AppState>>();
                 cleanup_and_exit(app, state.inner());
             }
@@ -419,8 +487,18 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
             {
                 show_settings_window(tray.app_handle());
             }
-        })
-        .build(app)?;
+        });
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
+        builder.icon_templated(icon)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
+        builder.icon(icon)
+    };
+    let tray = builder.build(app)?;
     Ok(tray)
 }
 
@@ -660,18 +738,6 @@ pub fn run() {
                 console_url: Mutex::new(None),
             });
             app.manage(state.clone());
-            #[cfg(target_os = "macos")]
-            {
-                if let Err(err) =
-                    app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory)
-                {
-                    append_log(
-                        &state.paths.desktop_log,
-                        &format!("设置菜单栏托盘模式失败: {err}"),
-                    );
-                }
-                let _ = app_handle.set_dock_visibility(false);
-            }
             start_host(&state);
             if config.auto_start {
                 if let Err(err) = apply_autostart(&app_handle, true) {
@@ -684,6 +750,7 @@ pub fn run() {
                     if let Ok(mut guard) = state.tray.lock() {
                         *guard = Some(tray);
                     }
+                    append_log(&state.paths.desktop_log, "托盘图标已创建");
                     true
                 }
                 Err(err) => {
@@ -703,6 +770,8 @@ pub fn run() {
                     "未检测到系统托盘宿主，关闭窗口将最小化到任务栏",
                 );
             }
+            #[cfg(target_os = "macos")]
+            schedule_macos_tray_policy(&app_handle, tray_created);
             if let Some(window) = app_handle.get_webview_window(tray_host::MAIN_WINDOW_LABEL) {
                 attach_close_handler(&window, &app_handle);
             }
