@@ -1185,3 +1185,23 @@ test("mobile overview UI wiring renders filters, local polling and resume import
   assert.match(css, /\.comm-approval-only/);
   assert.match(css, /\.overview-approvals/);
 });
+
+test("mobile PWA busts cache per build and refreshes once after update", () => {
+  const sw = readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  assert.match(sw, /__AC_SW_VERSION__/);
+  assert.match(sw, /CACHE_PREFIX = "agent-console-shell-"/);
+  assert.match(sw, /CACHE_NAME = `\$\{CACHE_PREFIX\}\$\{CACHE_VERSION\}`/);
+  assert.doesNotMatch(sw, /cacheFirst/);
+  assert.match(sw, /networkFirst/);
+  assert.match(sw, /cache: "no-store"/);
+  assert.match(sw, /self\.skipWaiting\(\)/);
+  assert.match(sw, /self\.clients\.claim\(\)/);
+  assert.match(sw, /SKIP_WAITING/);
+  assert.match(sw, /caches\.delete/);
+  assert.match(app, /updateViaCache: "none"/);
+  assert.match(app, /registration\.update\(\)/);
+  assert.match(app, /controllerchange/);
+  assert.match(app, /window\.location\.reload\(\)/);
+  assert.match(app, /visibilitychange/);
+});

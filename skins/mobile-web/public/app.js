@@ -2804,11 +2804,69 @@ function bindEvents() {
 function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
   if (!window.isSecureContext) return;
-  const register = () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  let registration = null;
+  let refreshing = false;
+  let updateInFlight = false;
+  let hadController = Boolean(navigator.serviceWorker.controller);
+
+  const activateWaiting = (reg) => {
+    if (reg && reg.waiting) reg.waiting.postMessage({ type: "SKIP_WAITING" });
   };
-  if (document.readyState === "complete") register();
-  else window.addEventListener("load", register, { once: true });
+  const checkForUpdate = async () => {
+    if (!registration || updateInFlight) return;
+    updateInFlight = true;
+    try {
+      await registration.update();
+      activateWaiting(registration);
+    } catch {
+      // 离线或暂时不可达时，下次恢复前台再检查
+    } finally {
+      updateInFlight = false;
+    }
+  };
+  const register = async () => {
+    try {
+      registration = await navigator.serviceWorker.register("/sw.js", {
+        updateViaCache: "none",
+      });
+    } catch {
+      return;
+    }
+    activateWaiting(registration);
+    registration.addEventListener("updatefound", () => {
+      const installing = registration?.installing;
+      if (!installing) return;
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed" && navigator.serviceWorker.controller) {
+          installing.postMessage({ type: "SKIP_WAITING" });
+        }
+      });
+    });
+    void checkForUpdate();
+  };
+
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController) {
+      hadController = true;
+      return;
+    }
+    if (refreshing) return;
+    refreshing = true;
+    window.location.reload();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void checkForUpdate();
+  });
+  window.addEventListener("online", () => void checkForUpdate());
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) void checkForUpdate();
+  });
+  window.setInterval(() => {
+    if (!document.hidden) void checkForUpdate();
+  }, 5 * 60 * 1000);
+
+  if (document.readyState === "complete") void register();
+  else window.addEventListener("load", () => void register(), { once: true });
 }
 
 async function tryAutoConnect() {

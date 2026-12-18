@@ -1,6 +1,6 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import {
@@ -70,6 +70,52 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
   ".ico": "image/x-icon",
 };
+
+const SW_VERSION_PLACEHOLDER = "__AC_SW_VERSION__";
+
+async function computeStaticVersion(dir: string): Promise<string> {
+  const hash = createHash("sha256");
+  const visit = async (current: string, prefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        await visit(full, rel);
+      } else if (entry.isFile()) {
+        hash.update(rel);
+        hash.update("\0");
+        try {
+          hash.update(await readFile(full));
+        } catch {
+          hash.update("unreadable");
+        }
+        hash.update("\0");
+      }
+    }
+  };
+  await visit(dir, "");
+  return hash.digest("hex").slice(0, 16);
+}
+
+function isNoCacheStaticAsset(rel: string, resolved: string): boolean {
+  const ext = path.extname(resolved).toLowerCase();
+  return (
+    ext === ".html" ||
+    ext === ".js" ||
+    ext === ".mjs" ||
+    ext === ".css" ||
+    ext === ".webmanifest" ||
+    rel === "/sw.js" ||
+    path.basename(resolved) === "sw.js"
+  );
+}
 
 function escapeHtmlAttribute(value: string): string {
   return value
@@ -493,13 +539,17 @@ export class LocalGateway {
       try {
         const data = await readFile(resolved);
         const ext = path.extname(resolved);
-        const body =
-          ext === ".html"
-            ? this.injectLocalToken(data.toString("utf8"))
-            : data;
+        let body: Buffer | string = data;
+        if (ext === ".html") {
+          body = this.injectLocalToken(data.toString("utf8"));
+        } else if (path.basename(resolved) === "sw.js" && data.includes(SW_VERSION_PLACEHOLDER)) {
+          body = data
+            .toString("utf8")
+            .replaceAll(SW_VERSION_PLACEHOLDER, await computeStaticVersion(base));
+        }
         res.writeHead(200, {
           "content-type": MIME[ext] ?? "application/octet-stream",
-          "cache-control": rel === "/index.html" || rel === "/sw.js" ? "no-cache" : "public, max-age=300",
+          "cache-control": isNoCacheStaticAsset(rel, resolved) ? "no-cache" : "public, max-age=300",
           "x-content-type-options": "nosniff",
         });
         res.end(body);

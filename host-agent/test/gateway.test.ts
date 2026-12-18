@@ -578,7 +578,8 @@ describe("LocalGateway", () => {
     dirs.push(path.dirname(staticDir));
     mkdirSync(staticDir, { recursive: true });
     writeFileSync(path.join(staticDir, "index.html"), "<!doctype html><title>Mobile Shell</title>");
-    writeFileSync(path.join(staticDir, "sw.js"), "self.addEventListener('fetch', () => {});");
+    writeFileSync(path.join(staticDir, "sw.js"), 'const VERSION = "__AC_SW_VERSION__";');
+    writeFileSync(path.join(staticDir, "app.js"), "console.log('mobile app');");
     const sdkPath = path.join(staticDir, "sdk-test.js");
     writeFileSync(sdkPath, "window.CoreSDK = {};");
 
@@ -594,6 +595,15 @@ describe("LocalGateway", () => {
     expect(sw.status).toBe(200);
     expect(sw.headers.get("content-type")).toContain("text/javascript");
     expect(sw.headers.get("cache-control")).toBe("no-cache");
+    const swBody = await sw.text();
+    expect(swBody).not.toContain("__AC_SW_VERSION__");
+
+    const app = await fetch(`${info.url}/app.js`);
+    expect(app.status).toBe(200);
+    expect(app.headers.get("cache-control")).toBe("no-cache");
+    writeFileSync(path.join(staticDir, "app.js"), "console.log('mobile app v2');");
+    const nextSwBody = await fetch(`${info.url}/sw.js`).then((r) => r.text());
+    expect(nextSwBody).not.toBe(swBody);
 
     const sdk = await fetch(`${info.url}/sdk/core-sdk.js`);
     expect(sdk.status).toBe(200);

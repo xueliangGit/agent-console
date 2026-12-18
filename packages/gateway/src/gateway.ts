@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { readFile, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { z } from "zod";
@@ -149,6 +149,52 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
   "access-control-allow-headers": "authorization,content-type,x-enroll-secret",
 };
+
+const SW_VERSION_PLACEHOLDER = "__AC_SW_VERSION__";
+
+async function computeStaticVersion(dir: string): Promise<string> {
+  const hash = createHash("sha256");
+  const visit = async (current: string, prefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        await visit(full, rel);
+      } else if (entry.isFile()) {
+        hash.update(rel);
+        hash.update("\0");
+        try {
+          hash.update(await readFile(full));
+        } catch {
+          hash.update("unreadable");
+        }
+        hash.update("\0");
+      }
+    }
+  };
+  await visit(dir, "");
+  return hash.digest("hex").slice(0, 16);
+}
+
+function isNoCacheStaticAsset(rel: string, resolved: string): boolean {
+  const ext = path.extname(resolved).toLowerCase();
+  return (
+    ext === ".html" ||
+    ext === ".js" ||
+    ext === ".mjs" ||
+    ext === ".css" ||
+    ext === ".webmanifest" ||
+    rel === "/sw.js" ||
+    path.basename(resolved) === "sw.js"
+  );
+}
 
 export interface CloudGatewayOptions {
   config: GatewayConfig;
@@ -1079,9 +1125,15 @@ export class CloudGateway {
     try {
       const data = await readFile(resolved);
       const ext = path.extname(resolved);
-      const cacheControl = rel === "/sw.js" || resolved.endsWith("sw.js") || rel === "/index.html" || resolved.endsWith("index.html")
-        ? "no-cache"
-        : "public, max-age=300";
+      const body =
+        path.basename(resolved) === "sw.js" && data.includes(SW_VERSION_PLACEHOLDER)
+          ? Buffer.from(
+              data
+                .toString("utf8")
+                .replaceAll(SW_VERSION_PLACEHOLDER, await computeStaticVersion(base)),
+            )
+          : data;
+      const cacheControl = isNoCacheStaticAsset(rel, resolved) ? "no-cache" : "public, max-age=300";
       res.writeHead(200, {
         "content-type": MIME[ext] ?? "application/octet-stream",
         "cache-control": cacheControl,
@@ -1089,7 +1141,7 @@ export class CloudGateway {
         "referrer-policy": "no-referrer",
         ...CORS_HEADERS,
       });
-      res.end(data);
+      res.end(body);
     } catch {
       res.writeHead(404, { "content-type": "text/plain; charset=utf-8", ...CORS_HEADERS });
       res.end("not found");

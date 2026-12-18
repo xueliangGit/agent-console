@@ -170,6 +170,7 @@ describe("gateway HTTP API", () => {
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     writeFileSync(path.join(dir, "index.html"), "<html>mobile console</html>");
     writeFileSync(path.join(dir, "app.js"), "console.log('app')");
+    writeFileSync(path.join(dir, "sw.js"), 'const VERSION = "__AC_SW_VERSION__";');
     const sdkFile = path.join(dir, "core-sdk.js");
     writeFileSync(sdkFile, "window.CoreSDK = {};");
 
@@ -193,6 +194,16 @@ describe("gateway HTTP API", () => {
     const js = await fetch(`${addr.url}/app.js`);
     expect(js.status).toBe(200);
     expect(js.headers.get("content-type")).toContain("javascript");
+    expect(js.headers.get("cache-control")).toBe("no-cache");
+
+    const sw1 = await fetch(`${addr.url}/sw.js`);
+    const sw1Body = await sw1.text();
+    expect(sw1.status).toBe(200);
+    expect(sw1.headers.get("cache-control")).toBe("no-cache");
+    expect(sw1Body).not.toContain("__AC_SW_VERSION__");
+    writeFileSync(path.join(dir, "app.js"), "console.log('app v2')");
+    const sw2Body = await fetch(`${addr.url}/sw.js`).then((r) => r.text());
+    expect(sw2Body).not.toBe(sw1Body);
 
     const sdk = await fetch(`${addr.url}/sdk/core-sdk.js`);
     expect(sdk.status).toBe(200);
