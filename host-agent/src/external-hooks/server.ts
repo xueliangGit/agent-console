@@ -517,7 +517,14 @@ export class ExternalHookServer {
   }
 
   getOverlays(now = this.now()): LocalExternalSessionOverlay[] {
-    const sessions = this.core.store.listSessions().filter(isExternalSession);
+    const sessions = this.core.store
+      .listSessions()
+      .filter(
+        (session) =>
+          isExternalSession(session) &&
+          session.status !== "done" &&
+          session.status !== "failed",
+      );
     if (sessions.length === 0) return [];
     const approvals = this.core.store.listApprovals();
     const overlays: LocalExternalSessionOverlay[] = [];

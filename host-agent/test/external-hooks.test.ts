@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildHookOutput } from "../src/adapters/hook-format.js";
 import { ExternalHookServer, redactSensitiveText } from "../src/external-hooks/server.js";
+import { collectLocalSessions } from "../src/local-sessions/collect.js";
 import {
   cleanupDir,
   createCore,
@@ -474,6 +475,72 @@ describe("ExternalHookServer", () => {
       decidedOn: "reject",
     });
     expect(server.getOverlays(Date.now() + 20 * 60 * 1000)).toEqual([]);
+  });
+
+  it("stops exposing overlays and synthetic sessions after external host sessions finish", async () => {
+    const { core } = setupCore();
+    const { server, addr, token } = await startServer(core);
+    const emptyScanner = async () => ({
+      generatedAt: 1,
+      sessions: [],
+      errors: [],
+      counts: {},
+      partial: false,
+      total: 0,
+      returned: 0,
+      offset: 0,
+      limit: 100,
+      truncated: false,
+      hasMore: false,
+    });
+
+    const doneReq = postHook(addr.url, token, permissionPayload({ session_id: "ext-ended-done" }));
+    const doneApproval = await waitFor(() => core.store.listPendingApprovals()[0]);
+    await core.handleCommand(
+      makeCommand(
+        { action: "reject", args: { approvalId: doneApproval.approvalId, reason: "no" } },
+        doneApproval.sessionId,
+      ),
+    );
+    await doneReq;
+    expect(server.getOverlays()).toHaveLength(1);
+    const beforeDone = await collectLocalSessions({
+      clis: ["claude"],
+      overlays: server.getOverlays(),
+      scanner: emptyScanner,
+    });
+    expect(beforeDone.sessions).toMatchObject([
+      { id: "claude:ext-ended-done", origin: "external-terminal", status: "running" },
+    ]);
+    await core.handleCommand(makeCommand({ action: "stop" }, doneApproval.sessionId));
+    expect(core.store.getSession(doneApproval.sessionId)?.status).toBe("done");
+    expect(server.getOverlays()).toEqual([]);
+    const afterDone = await collectLocalSessions({
+      clis: ["claude"],
+      overlays: server.getOverlays(),
+      scanner: emptyScanner,
+    });
+    expect(afterDone.sessions).toEqual([]);
+
+    const failedReq = postHook(addr.url, token, permissionPayload({ session_id: "ext-ended-failed" }));
+    const failedApproval = await waitFor(() => core.store.listPendingApprovals()[0]);
+    await core.handleCommand(
+      makeCommand(
+        { action: "reject", args: { approvalId: failedApproval.approvalId, reason: "no" } },
+        failedApproval.sessionId,
+      ),
+    );
+    await failedReq;
+    expect(server.getOverlays()).toMatchObject([{ externalSessionId: "ext-ended-failed" }]);
+    core.store.emit(failedApproval.sessionId, "session.ended", { reason: "error", summary: "boom" });
+    expect(core.store.getSession(failedApproval.sessionId)?.status).toBe("failed");
+    expect(server.getOverlays()).toEqual([]);
+    const afterFailed = await collectLocalSessions({
+      clis: ["claude"],
+      overlays: server.getOverlays(),
+      scanner: emptyScanner,
+    });
+    expect(afterFailed.sessions).toEqual([]);
   });
 
   it("expires pending approvals on stop and cleans discovery/token files", async () => {
