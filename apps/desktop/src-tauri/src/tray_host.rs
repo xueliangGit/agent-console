@@ -1,3 +1,13 @@
+pub const MAIN_WINDOW_LABEL: &str = "main";
+
+pub fn hides_console_with_settings(label: &str) -> bool {
+    label == MAIN_WINDOW_LABEL
+}
+
+pub fn should_prevent_exit(quitting: bool, tray_ready: bool, any_window_visible: bool) -> bool {
+    !quitting && tray_ready && !any_window_visible
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
     AllowClose,
@@ -107,5 +117,20 @@ mod tests {
         assert!(!effective_tray_ready(true, false));
         assert!(!effective_tray_ready(false, true));
         assert!(!effective_tray_ready(false, false));
+    }
+
+    #[test]
+    fn settings_close_hides_console_window() {
+        assert!(hides_console_with_settings(MAIN_WINDOW_LABEL));
+        assert!(!hides_console_with_settings("console"));
+        assert!(!hides_console_with_settings("other"));
+    }
+
+    #[test]
+    fn exit_is_prevented_only_when_tray_resident_with_hidden_windows() {
+        assert!(should_prevent_exit(false, true, false));
+        assert!(!should_prevent_exit(true, true, false));
+        assert!(!should_prevent_exit(false, false, false));
+        assert!(!should_prevent_exit(false, true, true));
     }
 }

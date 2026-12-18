@@ -1,7 +1,7 @@
 use crate::browser;
 use crate::health::fetch_health;
 use crate::logs::append_log;
-use crate::{config_or_default, show_main_window, AppState};
+use crate::{config_or_default, show_settings_window, AppState};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -90,7 +90,7 @@ pub fn create_console_window(app: &AppHandle) -> Result<WebviewWindow, String> {
                 NavigationDecision::OpenSettings => {
                     let handle = nav_handle.clone();
                     let _ = nav_handle.run_on_main_thread(move || {
-                        show_main_window(&handle);
+                        show_settings_window(&handle);
                     });
                     false
                 }
@@ -148,7 +148,7 @@ pub fn spawn_show_console(app: AppHandle) {
             }
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
-                show_main_window(&handle);
+                show_settings_window(&handle);
             });
         }
     });
@@ -247,7 +247,7 @@ pub fn wait_for_host_then_show_console(app: AppHandle, port: u16, autoshow: bool
                 let _ = app.run_on_main_thread(move || {
                     let state = handle.state::<Arc<AppState>>();
                     if !state.quitting.load(Ordering::SeqCst) {
-                        show_main_window(&handle);
+                        show_settings_window(&handle);
                     }
                 });
             }
