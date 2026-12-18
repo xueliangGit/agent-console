@@ -16,7 +16,7 @@ import {
   canDecideApproval,
   canAlwaysAllowApproval,
 } from "./derived.js";
-import { extractErrorInfo, defaultFetch, toCoreErrorCode } from "./pair.js";
+import { extractErrorInfo, defaultFetch, parseDeviceInfo, toCoreErrorCode } from "./pair.js";
 import { newId, normalizeBaseUrl } from "./url.js";
 import {
   CoreActionError,
@@ -28,6 +28,7 @@ import {
   type CoreMode,
   type CoreOptions,
   type CoreState,
+  type DeviceInfo,
   type FetchLike,
   type InternalPendingCommand,
   type MessageRecord,
@@ -427,6 +428,9 @@ export class Core {
     clientName?: string;
     hostIds?: string[];
     tokenExpiresAt?: number;
+    deviceId?: string;
+    pairedAt?: number;
+    lastSeenAt?: number;
   }): void {
     this.token = creds.token;
     this.manualStop = false;
@@ -440,6 +444,9 @@ export class Core {
       draft.me.clientName = creds.clientName ?? draft.me.clientName;
       if (creds.hostIds) draft.me.hostIds = [...creds.hostIds];
       if (creds.tokenExpiresAt !== undefined) draft.me.tokenExpiresAt = creds.tokenExpiresAt;
+      if (creds.deviceId !== undefined) draft.me.deviceId = creds.deviceId;
+      if (creds.pairedAt !== undefined) draft.me.pairedAt = creds.pairedAt;
+      if (creds.lastSeenAt !== undefined) draft.me.lastSeenAt = creds.lastSeenAt;
     });
   }
 
@@ -447,7 +454,82 @@ export class Core {
     this.token = undefined;
     this.mutate((draft) => {
       draft.me.tokenExpiresAt = undefined;
+      draft.me.deviceId = undefined;
+      draft.me.pairedAt = undefined;
+      draft.me.lastSeenAt = undefined;
     });
+  }
+
+  async refreshSession(): Promise<DeviceInfo | undefined> {
+    if (this.mode === "cloud" && !this.token) {
+      this.handleAuthRequired({ code: "auth_expired", message: "尚未配对网关", at: this.now() });
+      return undefined;
+    }
+    const result = await this.httpJson("POST", "/api/auth/refresh");
+    if (!result.ok) {
+      const info = extractErrorInfo(result.data, result.status);
+      if (result.status === 401 || info.code === "auth_expired") {
+        this.handleAuthRequired({
+          code: "auth_expired",
+          message: info.message,
+          details: info.details,
+          at: this.now(),
+        });
+        return undefined;
+      }
+      throw new CoreActionError(toCoreErrorCode(info.code), info.message, info.details);
+    }
+    const obj =
+      result.data && typeof result.data === "object"
+        ? (result.data as Record<string, unknown>)
+        : {};
+    const device = parseDeviceInfo(obj.device);
+    const expiresAt =
+      typeof obj.expiresAt === "number"
+        ? obj.expiresAt
+        : device && typeof device.expiresAt === "number"
+          ? device.expiresAt
+          : undefined;
+    this.mutate((draft) => {
+      if (device) {
+        draft.me.deviceId = device.deviceId;
+        if (device.clientId !== undefined) draft.me.clientId = device.clientId;
+        if (device.clientName !== undefined && device.clientName !== null) {
+          draft.me.clientName = device.clientName;
+        }
+        if (device.pairedAt !== undefined) draft.me.pairedAt = device.pairedAt;
+        if (device.lastSeenAt !== undefined) draft.me.lastSeenAt = device.lastSeenAt;
+      } else if (typeof obj.deviceId === "string") {
+        draft.me.deviceId = obj.deviceId;
+      }
+      if (expiresAt !== undefined) draft.me.tokenExpiresAt = expiresAt;
+    });
+    return device;
+  }
+
+  async revokeSession(): Promise<void> {
+    let failure: unknown = null;
+    try {
+      if (this.token) {
+        const result = await this.httpJson("POST", "/api/auth/revoke");
+        if (!result.ok) {
+          const info = extractErrorInfo(result.data, result.status);
+          if (result.status !== 401 && info.code !== "auth_expired") {
+            failure = new CoreActionError(
+              toCoreErrorCode(info.code),
+              info.message,
+              info.details,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      failure = err;
+    } finally {
+      this.disconnect();
+      this.clearCredentials();
+    }
+    if (failure) throw failure;
   }
 
   clearError(): void {
@@ -681,9 +763,21 @@ export class Core {
         });
         return;
       }
+      let message = reason || "令牌无效或已过期，请重新配对";
+      if (reason === "device revoked") {
+        const previous = this.state.lastError;
+        message =
+          previous?.code === "auth_expired"
+            ? previous.message
+            : "此设备已被移除，配对凭据已失效，请重新配对";
+      } else if (reason === "token rotated") {
+        message = "配对凭据已被新的配对替换，请重新连接";
+      } else if (reason === "token expired") {
+        message = "配对凭据已过期，请重新配对";
+      }
       this.handleAuthRequired({
         code: "auth_expired",
-        message: reason || "令牌无效或已过期，请重新配对",
+        message,
         at: this.now(),
       });
       return;
@@ -799,6 +893,9 @@ export class Core {
       draft.resyncInFlight = false;
       draft.lastError = error;
       draft.me.tokenExpiresAt = undefined;
+      draft.me.deviceId = undefined;
+      draft.me.pairedAt = undefined;
+      draft.me.lastSeenAt = undefined;
     });
     try {
       this.onAuthRequired?.(error);
@@ -896,6 +993,7 @@ export class Core {
     if (payload.snapshot && typeof payload.snapshot === "object") {
       this.applyBootstrap(payload.snapshot);
     }
+    const device = parseDeviceInfo(payload.device);
     this.failureCount = 0;
     this.wasOnline = true;
     this.lastPongAt = this.now();
@@ -906,6 +1004,16 @@ export class Core {
       draft.lastError = null;
       draft.push = payload.push === "webpush" ? "webpush" : draft.push;
       draft.resyncInFlight = false;
+      if (device) {
+        draft.me.deviceId = device.deviceId;
+        if (device.clientId !== undefined) draft.me.clientId = device.clientId;
+        if (device.clientName !== undefined && device.clientName !== null) {
+          draft.me.clientName = device.clientName;
+        }
+        if (device.pairedAt !== undefined) draft.me.pairedAt = device.pairedAt;
+        if (device.lastSeenAt !== undefined) draft.me.lastSeenAt = device.lastSeenAt;
+        if (device.expiresAt !== undefined) draft.me.tokenExpiresAt = device.expiresAt;
+      }
     });
     this.startHeartbeat();
     await this.runResync("hello");

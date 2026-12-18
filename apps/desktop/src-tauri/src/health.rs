@@ -1,5 +1,5 @@
 use crate::logs::now_ms;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -154,6 +154,150 @@ pub fn read_pairing_now(data_dir: &Path) -> Option<PairingInfo> {
     read_pairing(data_dir, now_ms())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub client_id: String,
+    pub client_name: Option<String>,
+    pub paired_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+    pub online: bool,
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "HTTP 响应格式无效".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("HTTP 响应状态行无效: {status_line}"))?;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("transfer-encoding") && value.to_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        }
+    }
+    let body_bytes = &raw[split + 4..];
+    let body = if chunked {
+        decode_chunked(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+    Ok((status, body))
+}
+
+fn read_local_token(data_dir: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(data_dir.join("local-token"))
+        .map_err(|e| format!("读取本地鉴权令牌失败: {e}"))?;
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err("本地鉴权令牌为空".to_string());
+    }
+    Ok(token.to_string())
+}
+
+fn http_json_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .map_err(|e| format!("连接 Host 失败: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("请求 Host 失败: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取 Host 响应失败: {e}"))?;
+    parse_http_response(&raw)
+}
+
+fn error_message_from_body(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match value.get("error") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(serde_json::Value::Object(obj)) => obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_devices_body(body: &[u8]) -> Result<Vec<DeviceInfo>, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("设备列表 JSON 无效: {e}"))?;
+    let raw_list = value.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut devices = Vec::new();
+    for raw in raw_list {
+        match serde_json::from_value::<DeviceInfo>(raw) {
+            Ok(device) if !device.device_id.is_empty() => devices.push(device),
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    Ok(devices)
+}
+
+pub fn fetch_devices(port: u16, data_dir: &Path) -> Result<Vec<DeviceInfo>, String> {
+    let token = read_local_token(data_dir)?;
+    let (status, body) = http_json_request(port, "GET", "/api/devices", &token)?;
+    if status != 200 {
+        let message = error_message_from_body(&body)
+            .unwrap_or_else(|| format!("获取已连接设备失败 HTTP {status}"));
+        return Err(message);
+    }
+    parse_devices_body(&body)
+}
+
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::new();
+    for byte in input.as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+pub fn revoke_device(port: u16, data_dir: &Path, device_id: &str) -> Result<(), String> {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return Err("缺少 deviceId".to_string());
+    }
+    let token = read_local_token(data_dir)?;
+    let path = format!("/api/devices/{}", percent_encode_path_segment(id));
+    let (status, body) = http_json_request(port, "DELETE", &path, &token)?;
+    if status != 200 {
+        let message = error_message_from_body(&body)
+            .unwrap_or_else(|| format!("移除设备失败 HTTP {status}"));
+        return Err(message);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +364,34 @@ mod tests {
         assert!(expired.expired);
         assert_eq!(expired.remaining_ms, 0);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_generic_http_response_and_devices_body() {
+        let body = r#"{"devices":[{"deviceId":"dev_1","clientId":"c1","clientName":"iPhone","pairedAt":1000,"lastSeenAt":2000,"expiresAt":3000,"online":true}]}"#;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            body
+        );
+        let (status, parsed_body) = parse_http_response(raw.as_bytes()).unwrap();
+        assert_eq!(status, 200);
+        let devices = parse_devices_body(&parsed_body).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, "dev_1");
+        assert_eq!(devices[0].client_name.as_deref(), Some("iPhone"));
+        assert!(devices[0].online);
+        let (err_status, err_body) =
+            parse_http_response("HTTP/1.1 404 Not Found\r\n\r\n{\"error\":\"设备不存在\"}".as_bytes())
+                .unwrap();
+        assert_eq!(err_status, 404);
+        assert_eq!(error_message_from_body(&err_body).as_deref(), Some("设备不存在"));
+    }
+
+    #[test]
+    fn encodes_path_segments() {
+        assert_eq!(percent_encode_path_segment("dev_abc-1.2"), "dev_abc-1.2");
+        assert_eq!(percent_encode_path_segment("a/b c"), "a%2Fb%20c");
     }
 
     #[test]

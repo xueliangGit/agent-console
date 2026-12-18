@@ -83,7 +83,7 @@ h2 { font-size: 15px; margin: 0; font-weight: 650; }
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22);
 }
 
-.status-card, .config-card, .update-card, .logs-card { grid-column: span 2; }
+.status-card, .config-card, .update-card, .logs-card, .devices-card { grid-column: span 2; }
 
 .card-head {
   display: flex;
@@ -262,3 +262,25 @@ h2 { font-size: 15px; margin: 0; font-weight: 650; }
   .form-grid { grid-template-columns: 1fr; }
   .field.wide { grid-column: span 1; }
 }
+
+.devices-list { display: flex; flex-direction: column; gap: 10px; }
+.devices-empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+.device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.device-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.device-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.device-name { font-weight: 600; }
+.device-pill.online { color: var(--ok); border-color: rgba(62, 207, 142, 0.45); }
+.device-pill.offline { color: var(--muted); }
+.device-meta { color: var(--muted); font-size: 12px; }
+.device-id { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.btn.danger { color: var(--err); border-color: rgba(255, 107, 107, 0.45); }
+.btn.danger:hover:not(:disabled) { background: rgba(255, 107, 107, 0.12); border-color: var(--err); }

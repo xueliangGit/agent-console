@@ -4,10 +4,12 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  describeDevice,
   describeGatewaySummary,
   describeHostStatus,
   describePairing,
   describeUpdateStatus,
+  formatDeviceTime,
   formatDuration,
   formatUptime,
   updateProgress,
@@ -153,12 +155,39 @@ test("describeGatewaySummary 描述当前模式", () => {
   );
 });
 
+test("describeDevice 与 formatDeviceTime 展示已配对设备信息", () => {
+  const ts = new Date(2026, 0, 2, 3, 4, 5).getTime();
+  assert.equal(formatDeviceTime(ts), "2026-01-02 03:04");
+  assert.equal(formatDeviceTime(null), "-");
+  assert.equal(formatDeviceTime(0), "-");
+  const online = describeDevice({
+    deviceId: "dev_abc",
+    clientId: "c1",
+    clientName: "iPhone 16",
+    pairedAt: ts,
+    lastSeenAt: ts,
+    online: true,
+  });
+  assert.equal(online.name, "iPhone 16");
+  assert.equal(online.tone, "online");
+  assert.equal(online.statusLabel, "在线");
+  assert.equal(online.pairedAt, "2026-01-02 03:04");
+  const fallback = describeDevice({ deviceId: "dev_xyz", clientId: "client-2", online: false });
+  assert.equal(fallback.name, "client-2");
+  assert.equal(fallback.tone, "offline");
+  const missing = describeDevice(null);
+  assert.equal(missing.name, "未知设备");
+});
+
 test("界面包含必需功能入口与命令绑定", () => {
   const html = readFileSync(path.join(appDir, "ui", "index.html"), "utf8");
   const js = readFileSync(path.join(appDir, "ui", "app.js"), "utf8");
   for (const id of [
     "pairing-code",
     "pairing-remaining",
+    "devices-card",
+    "devices-list",
+    "devices-error",
     "btn-open-console",
     "btn-open-console-browser",
     "field-mode",
@@ -180,6 +209,7 @@ test("界面包含必需功能入口与命令绑定", () => {
     "get_desktop_state",
     "save_config",
     "restart_host",
+    "revoke_device",
     "open_console",
     "open_console_external",
     "read_log",

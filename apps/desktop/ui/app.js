@@ -1,4 +1,5 @@
 import {
+  describeDevice,
   describeGatewaySummary,
   describeHostStatus,
   describePairing,
@@ -110,6 +111,88 @@ function renderHost() {
   }
 }
 
+async function removeDevice(deviceId) {
+  const target = state?.host?.devices?.find((d) => d.deviceId === deviceId);
+  const label = target
+    ? describeDevice(target).name
+    : deviceId;
+  if (!window.confirm(`移除设备“${label}”后将立即撤销其配对凭据并断开连接，是否继续？`)) return;
+  try {
+    await invoke("revoke_device", { deviceId });
+    showToast("设备已移除", "ok");
+    state = await invoke("get_desktop_state");
+    renderState();
+  } catch (err) {
+    showToast(`移除设备失败：${err}`, "error");
+  }
+}
+
+function renderDevices() {
+  const host = state?.host;
+  const listNode = el("devices-list");
+  const errorNode = el("devices-error");
+  const hintNode = el("devices-hint");
+  if (!listNode) return;
+  const isGateway = state?.config?.mode === "gateway";
+  if (hintNode) {
+    hintNode.textContent = isGateway ? "移动端配对后长期保持连接" : "仅网关模式可查看";
+  }
+  if (!host) {
+    listNode.textContent = "";
+    return;
+  }
+  if (host.devicesError) {
+    errorNode.textContent = host.devicesError;
+    errorNode.classList.remove("hidden");
+  } else {
+    errorNode.textContent = "";
+    errorNode.classList.add("hidden");
+  }
+  const devices = Array.isArray(host.devices) ? host.devices : [];
+  listNode.textContent = "";
+  if (devices.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "devices-empty";
+    empty.textContent = isGateway ? "暂无已连接的移动设备" : "切换到网关模式后可管理已配对设备";
+    listNode.appendChild(empty);
+    return;
+  }
+  for (const device of devices) {
+    const info = describeDevice(device);
+    const row = document.createElement("div");
+    row.className = "device-row";
+    const main = document.createElement("div");
+    main.className = "device-main";
+    const title = document.createElement("div");
+    title.className = "device-title";
+    const name = document.createElement("span");
+    name.className = "device-name";
+    name.textContent = info.name;
+    const pill = document.createElement("span");
+    pill.className = `pill device-pill ${info.tone}`;
+    pill.textContent = info.statusLabel;
+    title.appendChild(name);
+    title.appendChild(pill);
+    const meta = document.createElement("div");
+    meta.className = "device-meta";
+    meta.textContent = `配对时间：${info.pairedAt} · 最近活跃：${info.lastSeenAt}`;
+    const idLine = document.createElement("div");
+    idLine.className = "device-id mono";
+    idLine.textContent = info.id || "";
+    main.appendChild(title);
+    main.appendChild(meta);
+    main.appendChild(idLine);
+    const remove = document.createElement("button");
+    remove.className = "btn small danger";
+    remove.type = "button";
+    remove.textContent = "移除";
+    remove.addEventListener("click", () => removeDevice(device.deviceId));
+    row.appendChild(main);
+    row.appendChild(remove);
+    listNode.appendChild(row);
+  }
+}
+
 function renderUpdate() {
   const update = state?.update;
   if (!update) return;
@@ -158,6 +241,7 @@ function renderState() {
   setText("host-data-dir", state.paths?.hostDataDir);
   renderHost();
   renderPairing();
+  renderDevices();
   renderUpdate();
   applyConfigForm(state.config, false);
 }

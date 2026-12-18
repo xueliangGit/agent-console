@@ -30,7 +30,7 @@ apps/desktop/
         ├── paths.rs          # 平台用户数据目录（可用 AGENT_CONSOLE_DESKTOP_USER_DATA 覆盖）
         ├── config.rs         # desktop-config.json 读写/校验、Host 环境变量映射
         ├── logs.rs           # host/desktop/update 日志追加与截取
-        ├── health.rs         # 通过 TcpStream 读取 Host /api/health 与 pairing.json
+        ├── health.rs         # 通过 TcpStream 读取 Host /api/health、pairing.json 与本地网关 /api/devices
         ├── sidecar.rs        # 启动/停止 Host sidecar（内置 Node + 进程组/进程树清理）
         ├── browser.rs        # 外部浏览器打开控制台 fallback 链与中文友好失败提示
         ├── tray_host.rs      # Linux 托盘宿主探测、关窗策略
@@ -60,7 +60,7 @@ apps/desktop/
 - 托盘与关窗：启动时保存托盘句柄并同时检查托盘创建与 Linux 真实托盘宿主（Session DBus 上 `org.kde.StatusNotifierWatcher`/`org.freedesktop.StatusNotifierWatcher`，或 X11 `_NET_SYSTEM_TRAY_S{screen}` selection owner）。有宿主时关闭主窗口或控制台窗口仅隐藏并确保托盘可见，托盘菜单：显示主窗口、打开控制台、在浏览器中打开控制台、显示配对码、检查更新、退出，左键单击托盘唤起内嵌控制台。无托盘宿主（如部分 XFCE 面板未启用 Status Tray/AppIndicator 插件、精简 Linux、无 DBus/X11 会话）时**不会隐身**：关闭窗口改为最小化到任务栏，界面显示提示并可由“退出”按钮退出，日志记录降级原因。真实桌面若看不到托盘图标，可给 XFCE panel 添加 Status Tray 插件，或直接最小化后通过任务栏/界面按钮操作。
 - 外部浏览器降级：界面「在浏览器中打开」按钮（命令 `open_console_external`）和托盘「在浏览器中打开控制台」仍保留原有外部浏览器打开链：URL 固定为回环 `http://127.0.0.1:{port}/`，优先 `xdg-open`/`gio open`（macOS `open`、Windows `cmd start`/`rundll32`），失败后探测常见浏览器（chromium/chromium-browser/google-chrome/chrome/microsoft-edge/firefox/firefox-esr/brave/vivaldi/opera/epiphany/falkon 等，root 运行 Chromium 类自动加 `--no-sandbox`）。全部失败时界面只显示中文友好提示「没找到默认浏览器，请手动打开 http://127.0.0.1:8787/」，原始尝试细节写入 `desktop.log`；界面提供“复制地址”和“复制配对码”按钮。
 - 开机自启使用 `tauri-plugin-autostart`（macOS LaunchAgent 传 `--hidden`，带参数时启动只在托盘可用时驻留托盘；无托盘时会显示主窗口）。应用自启设置失败时写入 `desktop.log` 并在设置卡片显示中文警告「开机自启设置失败，请检查系统权限后重试（详见 desktop.log）」。
-- 界面每 1.5s 轮询 `get_desktop_state` 展示 Host 状态、本地地址、配对码与剩余时间、运行时长、网关摘要、更新状态、日志与数据目录；可切换本地/网关模式并保存网关地址与 `ENROLL_SECRET`（原子写入配置，Unix 下 0600，网关 URL 要求 http/https 且无空白/可解析主机名）、复制配对码/复制本地地址、打开内嵌控制台、在浏览器中打开、重启 Host、检查更新/重启安装更新、退出。自动更新卡片与日志卡整行对齐；未启用更新器时点击“检查更新”如实提示「自动更新未启用（开发构建或未配置签名公钥）」，启用后提示“已开始检查更新”。
+- 界面每 1.5s 轮询 `get_desktop_state` 展示 Host 状态、本地地址、配对码与剩余时间、运行时长、网关摘要、更新状态、日志与数据目录；可切换本地/网关模式并保存网关地址与 `ENROLL_SECRET`（原子写入配置，Unix 下 0600，网关 URL 要求 http/https 且无空白/可解析主机名）、复制配对码/复制本地地址、打开内嵌控制台、在浏览器中打开、重启 Host、检查更新/重启安装更新、退出。自动更新卡片与日志卡整行对齐；未启用更新器时点击“检查更新”如实提示「自动更新未启用（开发构建或未配置签名公钥）」，启用后提示“已开始检查更新”。网关模式下还会展示「已连接设备」列表（名称、配对时间、最近活跃、在线状态），通过本地 Host `GET /api/devices` 读取并可用 `revoke_device`（Tauri 命令，内部调用 `DELETE /api/devices/:deviceId`）移除设备，移除失败时在卡片内展示错误。
 
 ### 自动更新
 
@@ -97,15 +97,21 @@ pnpm --filter @agent-console/desktop exec tauri build \
   --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
-也可一次执行 `pnpm --filter @agent-console/desktop desktop:build`（prepare-host + tauri build；若启用更新签名需配置下方环境变量）。
+也可一次执行 `pnpm --filter @agent-console/desktop desktop:build`（prepare-host + tauri build；若启用更新签名需配置下方环境变量）。macOS 本地重打包可用：
+
+```bash
+pnpm --filter @agent-console/desktop exec tauri build \
+  --bundles app,dmg \
+  --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
 
 检查与测试：
 
 ```bash
 pnpm --filter @agent-console/desktop typecheck       # 语法/Tauri 配置/图标/界面元素引用/清单版本检查
-pnpm --filter @agent-console/desktop test            # 前端逻辑/配置/脚本与 workflow 结构测试（17 个）
+pnpm --filter @agent-console/desktop test            # 前端逻辑/配置/脚本与 workflow 结构测试（18 个）
 pnpm --filter @agent-console/desktop check:resources # 校验已生成的随包资源
-pnpm --filter @agent-console/desktop test:rust       # Rust 单元测试（48 个，含 PATH 注入内置 Node 目录）
+pnpm --filter @agent-console/desktop test:rust       # Rust 单元测试（50 个，含 PATH 注入内置 Node 目录与设备列表解析）
 pnpm --filter @agent-console/desktop set-version v0.2.0 # 手动同步三个版本清单（发版 workflow 自动调用）
 ```
 
@@ -115,7 +121,7 @@ pnpm --filter @agent-console/desktop set-version v0.2.0 # 手动同步三个版�
 
 仓库提供两个 GitHub Actions 工作流：
 
-- **持续集成**（`.github/workflows/ci.yml`）：`push` 到 `master`/`main` 或提交 PR 时在 `ubuntu-latest` 上执行：安装 pnpm 12.18.0、Node 22、Rust stable 与 Linux WebKit/GTK 依赖 → `pnpm install --frozen-lockfile` → `pnpm typecheck` → `pnpm test`（含桌面端 17 个 `node:test` 与其余 338 个用例，共 355 个）→ `pnpm build` → `pnpm check:kernel` → `pnpm --filter @agent-console/desktop prepare:host` → `check:resources` → `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（桌面 Rust 48 个测试）。Rust 构建缓存使用 `rust-cache`。macOS/Windows 的跨平台 CI 可按需在矩阵中追加 `macos-latest`/`windows-latest`（需对应的系统依赖与 node-pty 原生构建环境）。
+- **持续集成**（`.github/workflows/ci.yml`）：`push` 到 `master`/`main` 或提交 PR 时在 `ubuntu-latest` 上执行：安装 pnpm 12.18.0、Node 22、Rust stable 与 Linux WebKit/GTK 依赖 → `pnpm install --frozen-lockfile` → `pnpm typecheck` → `pnpm test`（含桌面端 18 个 `node:test` 与其余 361 个用例，共 379 个；host-agent 2 个既有时间敏感 local-sessions 用例受当前日期影响）→ `pnpm build` → `pnpm check:kernel` → `pnpm --filter @agent-console/desktop prepare:host` → `check:resources` → `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（桌面 Rust 50 个测试）。Rust 构建缓存使用 `rust-cache`。macOS/Windows 的跨平台 CI 可按需在矩阵中追加 `macos-latest`/`windows-latest`（需对应的系统依赖与 node-pty 原生构建环境）。
 - **桌面发版**（`.github/workflows/release-desktop.yml`）：推送 `v*` tag，或 `workflow_dispatch` 手动填写**必填** tag（必须形如 `v0.2.0`）→ 先解析并校验 tag，再执行 `set-version.mjs` 把 `vX.Y.Z` 的版本同步写入 `tauri.conf.json`、`Cargo.toml`、`package.json` → 矩阵在 `macos-15-intel`（x64）、`macos-15`（arm64）、`windows-latest`（x64）、`ubuntu-latest`（x64）上安装依赖、`pnpm build`、`prepare:host`、`check:resources`，再由 `tauri-apps/tauri-action@v0` 构建安装包（mac dmg/app、win NSIS/MSI、Linux deb/AppImage），创建/更新 GitHub Release 并上传全部安装包，同时生成 `latest.json` 与 `.sig`（需配置签名密钥，见下）→ 客户端定时检查该 `latest.json` 发现新版本后后台下载并提示重启安装，实现自动更新。
 
 发版流程约定：**改版本号 → 打 `vX.Y.Z` tag → push**（或手动 dispatch 填 tag）。workflow 会以 tag 为准覆盖三个清单版本，保证安装包版本号与 `latest.json` 一致，避免客户端因本地版本号未更新而无法识别新版本。

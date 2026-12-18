@@ -321,6 +321,9 @@ describe("gateway HTTP API", () => {
     expect(first.body.clientId).toBe("cli_fixed");
     expect(first.body.hostIds).toEqual(["h_1"]);
     expect(first.body.expiresAt).toBeGreaterThan(Date.now());
+    expect(first.body.deviceId).toMatch(/^dev_/);
+    expect(first.body.device.deviceId).toBe(first.body.deviceId);
+    expect(first.body.device.clientName).toBe("phone");
     expect(first.body.host.hostId).toBe("h_1");
 
     const reuse = await pairClient(addr.url, "111111");
@@ -331,6 +334,8 @@ describe("gateway HTTP API", () => {
     expect(second.body.clientId).toBe("cli_fixed");
     expect(second.body.hostIds).toEqual(["h_1", "h_2"]);
     expect(second.body.token).not.toBe(first.body.token);
+    expect(second.body.deviceId).toBe(first.body.deviceId);
+    expect((await persistent.listDevices()).length).toBe(1);
 
     // old token rotated out after merging
     const oldMe = await fetchJson(`${addr.url}/api/me`, {
@@ -519,6 +524,9 @@ describe("gateway WS protocol", () => {
     if (clientHello.type === "hello.ok") {
       expect(clientHello.payload.snapshot?.host.hostId).toBe("h_1");
       expect(clientHello.payload.snapshot?.protocolVersion).toBe(PROTOCOL_VERSION);
+      expect(clientHello.payload.device?.deviceId).toBe(pair.body.deviceId);
+      expect(clientHello.payload.device?.online).toBe(true);
+      expect(clientHello.payload.device?.clientName).toBe("test-phone");
     }
 
     const session = makeSession("s_1", "h_1", { lastSeq: 4 });
@@ -797,12 +805,15 @@ describe("gateway WS protocol", () => {
     expect(audits.some((a) => a.action === "new_session" && a.outcome === "forwarded")).toBe(true);
     expect(audits.some((a) => a.action === "new_session" && a.outcome === "host_offline")).toBe(true);
 
-    // token invalidated mid-connection -> error + close on next command
-    await state.deleteClientToken(hashToken(clientToken));
+    // device revoked mid-connection -> error + close on next command
+    const pairedDevice = await persistent.findDeviceByTokenHash(hashToken(clientToken));
+    expect(pairedDevice?.deviceId).toMatch(/^dev_/);
+    await persistent.revokeDevice(pairedDevice!.deviceId, Date.now());
     const staleEnv = makeMessage("command", { ...cmd, cmdId: "cmd_stale", idempotencyKey: "idem_stale" });
     clientWs.send(JSON.stringify(staleEnv));
     const staleErr = await clientC.wait((m) => m.type === "error");
     expect(staleErr.type === "error" && staleErr.payload.code).toBe("auth_expired");
+    expect(staleErr.type === "error" && staleErr.payload.message).toContain("此设备已被移除");
     expect((await waitClose(clientWs)).code).toBe(4003);
     expect(reg2.token).toMatch(/^ac_host_/);
   });
@@ -1493,5 +1504,229 @@ describe("gateway WS protocol", () => {
     const closed = await waitClose(clientWs);
     expect(closed.code).toBe(4003);
     expect(closed.reason).toBe("host revoked");
+  });
+
+  it("lists paired devices, refreshes sliding credentials and revokes with disconnect notice", async () => {
+    const { gateway, addr, persistent } = await startTestGateway({
+      config: { clientTokenTtlMs: 5000 },
+    });
+    cleanup.push(() => gateway.stop());
+    const reg = await registerHost(addr.url, "h_dev");
+    const regOther = await registerHost(addr.url, "h_other");
+    await putPairingCode(addr.url, reg.token!, "610001");
+    const pair = await pairClient(addr.url, "610001");
+    expect(pair.status).toBe(200);
+    const token = pair.body.token as string;
+    const deviceId = pair.body.deviceId as string;
+    expect(deviceId).toMatch(/^dev_/);
+
+    const stored = await persistent.findDeviceByTokenHash(hashToken(token));
+    expect(stored?.deviceId).toBe(deviceId);
+    expect(stored?.clientName).toBe("test-phone");
+    expect(stored?.pairedAt).toBeGreaterThan(0);
+    expect(stored?.expiresAt).toBeGreaterThan(stored!.pairedAt);
+
+    const listBefore = await fetchJson(`${addr.url}/api/host/devices`, {
+      headers: { authorization: `Bearer ${reg.token}` },
+    });
+    expect(listBefore.status).toBe(200);
+    expect(listBefore.body.devices).toHaveLength(1);
+    expect(listBefore.body.devices[0]).toMatchObject({
+      deviceId,
+      clientId: pair.body.clientId,
+      clientName: "test-phone",
+      online: false,
+    });
+    expect(listBefore.body.devices[0].pairedAt).toBe(stored?.pairedAt);
+    expect(listBefore.body.devices[0].lastSeenAt).toBeGreaterThanOrEqual(stored!.pairedAt);
+
+    const unauthList = await fetchJson(`${addr.url}/api/host/devices`);
+    expect(unauthList.status).toBe(401);
+    const otherDelete = await fetchJson(`${addr.url}/api/host/devices/${deviceId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${regOther.token}` },
+    });
+    expect(otherDelete.status).toBe(404);
+    expect(otherDelete.body.error.code).toBe("invalid_command");
+
+    const ws = trackWs(await connectWs(addr.wsUrl));
+    const c = collect(ws);
+    ws.send(JSON.stringify(makeMessage("hello", { role: "client", token })));
+    const hello = await c.wait((m) => m.type === "hello.ok");
+    expect(hello.type === "hello.ok" && hello.payload.device?.deviceId).toBe(deviceId);
+    expect(hello.type === "hello.ok" && hello.payload.device?.online).toBe(true);
+
+    const listOnline = await fetchJson(`${addr.url}/api/host/devices`, {
+      headers: { authorization: `Bearer ${reg.token}` },
+    });
+    expect(listOnline.body.devices[0].online).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 15));
+    const refresh = await fetchJson(`${addr.url}/api/auth/refresh`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(refresh.status).toBe(200);
+    expect(refresh.body.deviceId).toBe(deviceId);
+    expect(refresh.body.expiresAt).toBeGreaterThan(stored!.expiresAt);
+
+    const me = await fetchJson(`${addr.url}/api/me`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(me.status).toBe(200);
+    expect(me.body.deviceId).toBe(deviceId);
+    expect(me.body.expiresAt).toBe(refresh.body.expiresAt);
+
+    const remove = await fetchJson(`${addr.url}/api/host/devices/${deviceId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${reg.token}` },
+    });
+    expect(remove.status).toBe(200);
+    expect(remove.body.ok).toBe(true);
+    expect(remove.body.deviceId).toBe(deviceId);
+
+    const err = await c.wait((m) => m.type === "error");
+    expect(err.type === "error" && err.payload.code).toBe("auth_expired");
+    expect(err.type === "error" && err.payload.message).toContain("此设备已被移除");
+    expect(
+      err.type === "error" && (err.payload.details as { reason?: string })?.reason,
+    ).toBe("device_revoked");
+    const closed = await waitClose(ws);
+    expect(closed.code).toBe(4003);
+    expect(closed.reason).toBe("device revoked");
+
+    const after = await fetchJson(`${addr.url}/api/me`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(after.status).toBe(401);
+    expect(after.body.error.details).toMatchObject({ reason: "device_revoked", deviceId });
+
+    const listAfter = await fetchJson(`${addr.url}/api/host/devices`, {
+      headers: { authorization: `Bearer ${reg.token}` },
+    });
+    expect(listAfter.status).toBe(200);
+    expect(listAfter.body.devices).toEqual([]);
+
+    const removeAgain = await fetchJson(`${addr.url}/api/host/devices/${deviceId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${reg.token}` },
+    });
+    expect(removeAgain.status).toBe(200);
+    expect(removeAgain.body.alreadyRevoked).toBe(true);
+  });
+
+  it("migrates legacy state-store client tokens into persistent devices", async () => {
+    const { gateway, addr, state, persistent } = await startTestGateway();
+    cleanup.push(() => gateway.stop());
+    const reg = await registerHost(addr.url, "h_legacy");
+    const legacyToken = "ac_cli_legacy_token";
+    const legacyHash = hashToken(legacyToken);
+    const now = Date.now();
+    await state.saveClientToken(
+      legacyHash,
+      {
+        clientId: "cli_legacy",
+        clientName: "old-phone",
+        hostIds: ["h_legacy"],
+        createdAt: now,
+        expiresAt: now + 60_000,
+      },
+      60_000,
+    );
+    const me = await fetchJson(`${addr.url}/api/me`, {
+      headers: { authorization: `Bearer ${legacyToken}` },
+    });
+    expect(me.status).toBe(200);
+    expect(me.body.clientId).toBe("cli_legacy");
+    expect(me.body.clientName).toBe("old-phone");
+    expect(me.body.deviceId).toMatch(/^dev_/);
+    const migrated = await persistent.findDeviceByTokenHash(legacyHash);
+    expect(migrated?.deviceId).toBe(me.body.deviceId);
+    expect(migrated?.clientName).toBe("old-phone");
+    expect(migrated?.hostIds).toEqual(["h_legacy"]);
+    expect(await state.getClientToken(legacyHash)).toBeNull();
+
+    const refresh = await fetchJson(`${addr.url}/api/auth/refresh`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${legacyToken}` },
+    });
+    expect(refresh.status).toBe(200);
+    expect(refresh.body.deviceId).toBe(me.body.deviceId);
+    expect(refresh.body.expiresAt).toBeGreaterThan(now + 60_000);
+
+    const list = await fetchJson(`${addr.url}/api/host/devices`, {
+      headers: { authorization: `Bearer ${reg.token}` },
+    });
+    expect(list.status).toBe(200);
+    expect(list.body.devices).toHaveLength(1);
+    expect(list.body.devices[0].clientName).toBe("old-phone");
+  });
+
+  it("persists device credentials across gateway restart with sqlite store", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "gw-devices-"));
+    const file = path.join(dir, "gateway.sqlite");
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const store1 = new SqlitePersistentStore(file);
+    const first = await startTestGateway({
+      persistent: store1,
+      config: { clientTokenTtlMs: 60_000 },
+    });
+    cleanup.push(() => first.gateway.stop());
+    const reg = await registerHost(first.addr.url, "h_restart");
+    await putPairingCode(first.addr.url, reg.token!, "620001");
+    const pair = await pairClient(first.addr.url, "620001");
+    expect(pair.status).toBe(200);
+    const token = pair.body.token as string;
+    const deviceId = pair.body.deviceId as string;
+    await first.gateway.stop();
+
+    const store2 = new SqlitePersistentStore(file);
+    const second = await startTestGateway({ persistent: store2 });
+    cleanup.push(() => second.gateway.stop());
+    const me = await fetchJson(`${second.addr.url}/api/me`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(me.status).toBe(200);
+    expect(me.body.deviceId).toBe(deviceId);
+    expect(me.body.clientName).toBe("test-phone");
+    const list = await fetchJson(`${second.addr.url}/api/host/devices`, {
+      headers: { authorization: `Bearer ${reg.token}` },
+    });
+    expect(list.status).toBe(200);
+    expect(list.body.devices).toHaveLength(1);
+    expect(list.body.devices[0].deviceId).toBe(deviceId);
+  });
+
+  it("broadcasts device revocation across gateway instances via relay", async () => {
+    const state = new MemoryStateStore();
+    const persistent = new MemoryPersistentStore();
+    const a = await startTestGateway({ state, persistent });
+    const b = await startTestGateway({ state, persistent });
+    cleanup.push(() => b.gateway.stop());
+    cleanup.push(() => a.gateway.stop());
+
+    const reg = await registerHost(a.addr.url, "h_dev_relay");
+    await putPairingCode(a.addr.url, reg.token!, "630001");
+    const pair = await pairClient(b.addr.url, "630001");
+    expect(pair.status).toBe(200);
+    const token = pair.body.token as string;
+    const deviceId = pair.body.deviceId as string;
+
+    const clientWs = trackWs(await connectWs(b.addr.wsUrl));
+    const clientC = collect(clientWs);
+    clientWs.send(JSON.stringify(makeMessage("hello", { role: "client", token })));
+    await clientC.wait((m) => m.type === "hello.ok");
+
+    const remove = await fetchJson(`${a.addr.url}/api/host/devices/${deviceId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${reg.token}` },
+    });
+    expect(remove.status).toBe(200);
+
+    const err = await clientC.wait((m) => m.type === "error" && m.payload.code === "auth_expired");
+    expect(err.type === "error" && err.payload.message).toContain("此设备已被移除");
+    const closed = await waitClose(clientWs);
+    expect(closed.code).toBe(4003);
+    expect(closed.reason).toBe("device revoked");
   });
 });

@@ -9,7 +9,7 @@ import { constantTimeEqual, generateToken, hashToken, isValidPairingCode } from 
 import { MemoryPersistentStore } from "../src/storage/memory.js";
 import { MemoryStateStore } from "../src/storage/memory-state.js";
 import { SqlitePersistentStore } from "../src/storage/sqlite.js";
-import type { ClientTokenInfo, PersistentStore } from "../src/storage/index.js";
+import type { ClientTokenInfo, PersistedDevice, PersistentStore } from "../src/storage/index.js";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
@@ -269,6 +269,61 @@ function exercisePersistentStore(store: PersistentStore, label: string) {
       expect(await store.listAllowRules([])).toEqual([]);
     });
 
+    it("stores devices with token lookup, host filtering, touch and revoke", async () => {
+      const device: PersistedDevice = {
+        deviceId: "dev_p",
+        clientId: "cli_p",
+        clientName: "phone",
+        tokenHash: "devhash1",
+        hostIds: ["h_p"],
+        pairedAt: now,
+        lastSeenAt: now,
+        expiresAt: now + 1000,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await store.saveDevice(device);
+      expect((await store.getDevice("dev_p"))?.clientName).toBe("phone");
+      expect((await store.findDeviceByTokenHash("devhash1"))?.deviceId).toBe("dev_p");
+      expect(await store.findDeviceByTokenHash("missing")).toBeNull();
+
+      await store.saveDevice({
+        ...device,
+        tokenHash: "devhash2",
+        clientName: "phone2",
+        hostIds: ["h_p", "h_2"],
+      });
+      expect(await store.findDeviceByTokenHash("devhash1")).toBeNull();
+      expect((await store.findDeviceByTokenHash("devhash2"))?.clientName).toBe("phone2");
+      expect((await store.getDevice("dev_p"))?.hostIds).toEqual(["h_p", "h_2"]);
+
+      await store.saveDevice({
+        ...device,
+        deviceId: "dev_other",
+        clientId: "cli_o",
+        clientName: null,
+        tokenHash: "devhash3",
+        hostIds: ["h_other"],
+      });
+      expect((await store.listDevices("h_p")).map((d) => d.deviceId)).toEqual(["dev_p"]);
+      expect((await store.listDevices()).map((d) => d.deviceId).sort()).toEqual(["dev_other", "dev_p"]);
+
+      await store.touchDevice("dev_p", now + 50, now + 5000);
+      let updated = await store.getDevice("dev_p");
+      expect(updated?.lastSeenAt).toBe(now + 50);
+      expect(updated?.expiresAt).toBe(now + 5000);
+      await store.touchDevice("dev_p", now + 60);
+      updated = await store.getDevice("dev_p");
+      expect(updated?.lastSeenAt).toBe(now + 60);
+      expect(updated?.expiresAt).toBe(now + 5000);
+
+      await store.revokeDevice("dev_p", now + 70);
+      expect((await store.getDevice("dev_p"))?.revokedAt).toBe(now + 70);
+      await store.revokeDevice("dev_p", now + 100);
+      expect((await store.getDevice("dev_p"))?.revokedAt).toBe(now + 70);
+      expect((await store.listDevices("h_p")).map((d) => d.revokedAt)).toEqual([now + 70]);
+    });
+
     it("appends audit records in order and honors limit", async () => {
       await store.appendAudit({
         ts: now,
@@ -319,7 +374,7 @@ describe("SqlitePersistentStore", () => {
       .map((r) => r.name)
       .sort();
     expect(tables).toEqual(
-      expect.arrayContaining(["allow_rules", "approvals", "audit_logs", "hosts", "sessions"]),
+      expect.arrayContaining(["allow_rules", "approvals", "audit_logs", "devices", "hosts", "sessions"]),
     );
     raw.close();
 
@@ -370,9 +425,9 @@ describe("SqlitePersistentStore", () => {
 }
 
 describe("PG schema shape", () => {
-  it("declares hosts, sessions, approvals, allow_rules and audit_logs tables", async () => {
+  it("declares hosts, sessions, approvals, allow_rules, devices and audit_logs tables", async () => {
     const { PG_SCHEMA_SQL } = await import("../src/storage/schema.js");
-    for (const table of ["hosts", "sessions", "approvals", "allow_rules", "audit_logs"]) {
+    for (const table of ["hosts", "sessions", "approvals", "allow_rules", "devices", "audit_logs"]) {
       expect(PG_SCHEMA_SQL).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
     }
     expect(PG_SCHEMA_SQL).toContain("token_hash TEXT NOT NULL UNIQUE");

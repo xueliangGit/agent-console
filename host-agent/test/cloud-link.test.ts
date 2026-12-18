@@ -1,7 +1,9 @@
+import { writeFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Event } from "@agent-console/protocol";
 import type { HostCore } from "../src/core.js";
-import { HostCloudLink } from "../src/uplink/cloud-link.js";
+import { HostCloudLink, HostCloudRequestError } from "../src/uplink/cloud-link.js";
 import { cleanupDir, tempDir } from "./helpers.js";
 
 const dirs: string[] = [];
@@ -49,5 +51,195 @@ describe("HostCloudLink event outbox ack handling", () => {
     internals.outbox.set("b2", batch);
     internals.handleAck({ refId: "b2", ok: true, result: { accepted: 1, deduped: 1 } });
     expect(internals.outbox.has("b2")).toBe(false);
+  });
+});
+
+interface FetchCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+function jsonResponse(status: number, data: unknown): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => data,
+    text: async () => JSON.stringify(data),
+  } as unknown as Response;
+}
+
+function createLinkWithFetch(
+  dir: string,
+  responses: Array<Response | ((call: FetchCall) => Response)>,
+  options: { enrollSecret?: string; hostTokenInFile?: string } = {},
+) {
+  const calls: FetchCall[] = [];
+  if (options.hostTokenInFile) {
+    writeFileSync(
+      path.join(dir, "cloud-credentials.json"),
+      JSON.stringify({
+        gatewayUrl: "http://127.0.0.1:8787",
+        hostId: "h_test",
+        hostToken: options.hostTokenInFile,
+      }),
+    );
+  }
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    const call: FetchCall = {
+      url: String(url),
+      method: init?.method ?? "GET",
+      headers: (init?.headers as Record<string, string>) ?? {},
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    };
+    calls.push(call);
+    const entry = responses.shift();
+    if (!entry) throw new Error(`unexpected fetch ${call.method} ${call.url}`);
+    return typeof entry === "function" ? entry(call) : entry;
+  }) as typeof fetch;
+  const core = {
+    hostId: "h_test",
+    store: {
+      hostInfo: () => ({
+        hostId: "h_test",
+        name: "Test Host",
+        os: "linux",
+        arch: "x64",
+        tags: [],
+      }),
+    },
+  } as unknown as HostCore;
+  const link = new HostCloudLink({
+    core,
+    gatewayUrl: "http://127.0.0.1:8787",
+    dataDir: dir,
+    agentVersion: "0.1.0",
+    channel: "stable",
+    fetchImpl,
+    ...(options.enrollSecret ? { enrollSecret: options.enrollSecret } : {}),
+    log: () => {},
+  });
+  return { link, calls };
+}
+
+describe("HostCloudLink device management", () => {
+  it("listDevices fetches /api/host/devices and normalizes entries", async () => {
+    const dir = tempDir();
+    dirs.push(dir);
+    const { link, calls } = createLinkWithFetch(
+      dir,
+      [
+        jsonResponse(200, {
+          devices: [
+            {
+              deviceId: "dev_1",
+              clientId: "cid-1",
+              clientName: "iPhone",
+              pairedAt: 100,
+              lastSeenAt: 200,
+              expiresAt: 300,
+              online: true,
+            },
+            { deviceId: "dev_2" },
+            { clientId: "missing-id" },
+            null,
+          ],
+        }),
+      ],
+      { hostTokenInFile: "host-tok" },
+    );
+    const devices = await link.listDevices();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      url: "http://127.0.0.1:8787/api/host/devices",
+      method: "GET",
+    });
+    expect(calls[0].headers.authorization).toBe("Bearer host-tok");
+    expect(devices).toEqual([
+      {
+        deviceId: "dev_1",
+        clientId: "cid-1",
+        clientName: "iPhone",
+        pairedAt: 100,
+        lastSeenAt: 200,
+        expiresAt: 300,
+        online: true,
+      },
+      {
+        deviceId: "dev_2",
+        clientId: "",
+        clientName: null,
+        pairedAt: 0,
+        lastSeenAt: 0,
+        expiresAt: 0,
+        online: false,
+      },
+    ]);
+  });
+
+  it("listDevices retries once after 401 by re-registering the host", async () => {
+    const dir = tempDir();
+    dirs.push(dir);
+    const { link, calls } = createLinkWithFetch(
+      dir,
+      [
+        jsonResponse(401, { error: { code: "auth_expired", message: "host token expired" } }),
+        jsonResponse(200, { hostToken: "new-host-tok", hostId: "h_test" }),
+        jsonResponse(200, { devices: [] }),
+      ],
+      { hostTokenInFile: "stale-tok", enrollSecret: "sec" },
+    );
+    const devices = await link.listDevices();
+    expect(devices).toEqual([]);
+    expect(calls).toHaveLength(3);
+    expect(calls[0].headers.authorization).toBe("Bearer stale-tok");
+    expect(calls[1]).toMatchObject({
+      url: "http://127.0.0.1:8787/api/host/register",
+      method: "POST",
+    });
+    expect(calls[1].headers["x-enroll-secret"]).toBe("sec");
+    expect(calls[1].body).toMatchObject({ hostId: "h_test", enrollSecret: "sec" });
+    expect(calls[2].headers.authorization).toBe("Bearer new-host-tok");
+  });
+
+  it("revokeDevice sends encoded DELETE and throws HostCloudRequestError on non-2xx", async () => {
+    const dir = tempDir();
+    dirs.push(dir);
+    const success = createLinkWithFetch(
+      dir,
+      [jsonResponse(200, { ok: true, deviceId: "dev_x/1", revokedAt: 123 })],
+      { hostTokenInFile: "host-tok" },
+    );
+    const result = await success.link.revokeDevice(" dev_x/1 ");
+    expect(result).toEqual({ ok: true, deviceId: "dev_x/1", revokedAt: 123 });
+    expect(success.calls[0]).toMatchObject({
+      url: "http://127.0.0.1:8787/api/host/devices/dev_x%2F1",
+      method: "DELETE",
+    });
+    expect(success.calls[0].headers.authorization).toBe("Bearer host-tok");
+
+    const dir2 = tempDir();
+    dirs.push(dir2);
+    const failure = createLinkWithFetch(
+      dir2,
+      [jsonResponse(404, { error: { code: "invalid_command", message: "设备不存在" } })],
+      { hostTokenInFile: "host-tok" },
+    );
+    await expect(failure.link.revokeDevice("dev_missing")).rejects.toMatchObject({
+      name: "HostCloudRequestError",
+      status: 404,
+      message: "设备不存在",
+    });
+    await expect(failure.link.revokeDevice("   ")).rejects.toMatchObject({
+      status: 400,
+      message: "缺少 deviceId",
+    });
+    expect(failure.calls).toHaveLength(1);
+    await expect(
+      (async () => {
+        throw new HostCloudRequestError(502, "x");
+      })(),
+    ).rejects.toBeInstanceOf(HostCloudRequestError);
   });
 });

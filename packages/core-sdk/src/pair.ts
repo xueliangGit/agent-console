@@ -1,4 +1,4 @@
-import type { FetchLike, PairResponse } from "./types.js";
+import type { DeviceInfo, FetchLike, PairResponse } from "./types.js";
 import { CoreActionError } from "./types.js";
 import { normalizeBaseUrl } from "./url.js";
 
@@ -107,6 +107,13 @@ export async function pairDevice(options: PairDeviceOptions): Promise<PairRespon
   const hostIds = Array.isArray(obj.hostIds)
     ? obj.hostIds.filter((id): id is string => typeof id === "string")
     : [];
+  const device = parseDeviceInfo(obj.device);
+  const deviceId =
+    typeof obj.deviceId === "string"
+      ? obj.deviceId
+      : device && typeof device.deviceId === "string"
+        ? device.deviceId
+        : undefined;
   return {
     token: obj.token as string,
     tokenType: "Bearer",
@@ -114,5 +121,27 @@ export async function pairDevice(options: PairDeviceOptions): Promise<PairRespon
     hostIds,
     expiresAt: typeof obj.expiresAt === "number" ? obj.expiresAt : Date.now(),
     ...(obj.host && typeof obj.host === "object" ? { host: obj.host as PairResponse["host"] } : {}),
+    ...(deviceId ? { deviceId } : {}),
+    ...(device ? { device } : {}),
+  };
+}
+
+export function parseDeviceInfo(raw: unknown): DeviceInfo | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.deviceId !== "string" || !obj.deviceId) return undefined;
+  return {
+    deviceId: obj.deviceId,
+    ...(typeof obj.clientId === "string" ? { clientId: obj.clientId } : {}),
+    ...(typeof obj.clientName === "string" || obj.clientName === null
+      ? { clientName: obj.clientName as string | null }
+      : {}),
+    ...(typeof obj.pairedAt === "number" ? { pairedAt: obj.pairedAt } : {}),
+    ...(typeof obj.lastSeenAt === "number" ? { lastSeenAt: obj.lastSeenAt } : {}),
+    ...(typeof obj.expiresAt === "number" ? { expiresAt: obj.expiresAt } : {}),
+    ...(typeof obj.online === "boolean" ? { online: obj.online } : {}),
+    ...(Array.isArray(obj.hostIds)
+      ? { hostIds: obj.hostIds.filter((id): id is string => typeof id === "string") }
+      : {}),
   };
 }

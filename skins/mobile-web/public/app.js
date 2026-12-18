@@ -17,6 +17,7 @@ import {
   blockedReasonLabel,
   isApprovalExpired,
   formatCountdown,
+  formatDeviceTime,
   formatTime,
   statusLabel,
   shortPath,
@@ -84,7 +85,6 @@ let pendingScrollToBottom = false;
 const messageFollow = createFollowBottomController();
 let toastTimer = null;
 let holdCleanup = null;
-let hiddenAt = 0;
 let modalDraft = { hostId: "", agent: "", projectPath: "", title: "", initialPrompt: "" };
 const approvalBusy = new Set();
 const revokeBusy = new Set();
@@ -926,6 +926,10 @@ function renderModal(state) {
       Object.keys(state.hosts ?? {}).length,
       state.mode,
       state.me?.tokenExpiresAt ?? 0,
+      state.me?.deviceId ?? "",
+      state.me?.pairedAt ?? 0,
+      state.me?.lastSeenAt ?? 0,
+      state.me?.clientName ?? "",
       (Array.isArray(state.allowRules) ? state.allowRules : [])
         .map((rule) => `${rule?.ruleId ?? ""}:${rule?.revokedAt ?? ""}:${rule?.expiresAt ?? ""}`)
         .join(","),
@@ -960,6 +964,26 @@ function connectionModalHtml(state) {
   const allowRulesSection = allowRulesHtml(state.allowRules ?? [], Date.now(), {
     includeSession: true,
   });
+  const device = state.me ?? {};
+  const deviceName = String(device.clientName || device.clientId || "").trim();
+  const deviceHtml =
+    state.mode === "cloud" && (device.deviceId || deviceName)
+      ? `<div><dt>当前设备</dt><dd>${escapeHtml(deviceName || "未命名设备")}${
+          device.deviceId
+            ? ` <span class="mono muted">(${escapeHtml(device.deviceId)})</span>`
+            : ""
+        }</dd></div>
+        ${
+          device.pairedAt
+            ? `<div><dt>配对时间</dt><dd>${escapeHtml(formatDeviceTime(device.pairedAt))}</dd></div>`
+            : ""
+        }
+        ${
+          device.lastSeenAt
+            ? `<div><dt>最近活跃</dt><dd>${escapeHtml(formatDeviceTime(device.lastSeenAt))}</dd></div>`
+            : ""
+        }`
+      : "";
   return `<div class="modal-backdrop" data-modal="connection">
     <div class="modal-card" role="dialog" aria-label="连接状态">
       <div class="modal-head">
@@ -975,8 +999,9 @@ function connectionModalHtml(state) {
         <div><dt>主机数</dt><dd>${escapeHtml(Object.keys(state.hosts ?? {}).length)}</dd></div>
         <div><dt>推送</dt><dd>${escapeHtml(pushLabel)}</dd></div>
         <div><dt>同步</dt><dd>${escapeHtml(syncLabel)}</dd></div>
+        ${deviceHtml}
         ${pendingCount > 0 ? `<div><dt>待确认指令</dt><dd>${pendingCount}</dd></div>` : ""}
-        ${expiresHtml ? `<div><dt>配对有效期</dt><dd>${expiresHtml}</dd></div>` : ""}
+        ${expiresHtml ? `<div><dt>凭据有效期</dt><dd>${expiresHtml}</dd></div>` : ""}
         ${
           state.lastError
             ? `<div><dt>最近错误</dt><dd class="danger-text">${escapeHtml(
@@ -997,7 +1022,7 @@ function connectionModalHtml(state) {
       </div>
       <p class="hint muted">${
         state.mode === "cloud"
-          ? "令牌仅在本设备加密保存（WebCrypto + IndexedDB），退出会清除配对凭据；应用在后台超过 5 分钟会自动锁定并清除配对。"
+          ? "配对凭据仅在本设备加密保存（WebCrypto + IndexedDB），长期有效并自动续期；退到后台不会清除配对，点击“解除配对并退出”会撤销网关侧本设备凭据并清除本机凭据。"
           : "本机模式不保存令牌；请勿将本机 HTTP 端口暴露到不可信网络。"
       }</p>
     </div>
@@ -1598,7 +1623,11 @@ function onDocumentClick(event) {
     }
     if (action === "conn-logout") {
       event.preventDefault();
-      void logout("已断开连接。");
+      void logout(
+        currentMode === "cloud"
+          ? "已解除配对并退出，本设备配对凭据已撤销。"
+          : "已断开连接。",
+      );
       return;
     }
     if (action === "revoke-allow") {
@@ -1675,20 +1704,18 @@ function onDocumentInput(event) {
 }
 
 function onVisibilityChange() {
-  if (document.hidden) {
-    hiddenAt = Date.now();
-    return;
-  }
-  const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
-  hiddenAt = 0;
+  if (document.hidden) return;
   if (!core) return;
-  if (awayMs >= 5 * 60 * 1000) {
-    void lockApp("应用在后台超过 5 分钟，已自动锁定并清除本地配对凭据，请重新连接或配对。");
-    return;
-  }
   const state = core.getState();
   if (["online", "reconnecting", "connecting"].includes(state.connection)) {
     core.resume();
+  }
+  if (
+    state.mode === "cloud" &&
+    state.connection === "online" &&
+    typeof core.refreshSession === "function"
+  ) {
+    void core.refreshSession().catch(() => {});
   }
   scheduleRender();
 }
@@ -1762,31 +1789,17 @@ async function handleAuthRequiredNow(error) {
   );
 }
 
-async function lockApp(reason) {
-  const mode = currentMode;
-  const baseUrl = currentBaseUrl;
-  await disposeCore();
-  if (mode === "cloud" && baseUrl) {
-    try {
-      await clearCredentials(baseUrl);
-    } catch {
-      // ignore
-    }
-  }
-  currentMode = null;
-  currentBaseUrl = null;
-  selectedSessionId = null;
-  activeHostId = null;
-  settings.mode = "";
-  saveSettings(settings);
-  uiMode = mode === "local" ? "local" : "cloud";
-  showConnectView();
-  showConnectNotice(reason);
-}
-
 async function logout(message) {
   const mode = currentMode;
   const baseUrl = currentBaseUrl;
+  const activeCore = core;
+  if (mode === "cloud" && activeCore && typeof activeCore.revokeSession === "function") {
+    try {
+      await activeCore.revokeSession();
+    } catch {
+      // 即使服务端撤销失败也继续清理本地凭据
+    }
+  }
   await disposeCore();
   if (mode === "cloud" && baseUrl) {
     try {
@@ -1859,13 +1872,16 @@ async function startCoreConnection({ mode, baseUrl, creds }) {
     // ignore
   }
   if (seq !== connectionSeq || core !== nextCore) return;
-  if (token && creds && creds.tokenExpiresAt !== undefined) {
+  if (token && creds && (creds.tokenExpiresAt !== undefined || creds.deviceId)) {
     nextCore.setCredentials({
       token,
       clientId,
       clientName,
       ...(Array.isArray(creds.hostIds) ? { hostIds: creds.hostIds } : {}),
       tokenExpiresAt: creds.tokenExpiresAt,
+      ...(creds.deviceId ? { deviceId: creds.deviceId } : {}),
+      ...(creds.pairedAt !== undefined ? { pairedAt: creds.pairedAt } : {}),
+      ...(creds.lastSeenAt !== undefined ? { lastSeenAt: creds.lastSeenAt } : {}),
     });
   }
   scheduleRender();
@@ -1940,12 +1956,16 @@ async function onCloudSubmit(event) {
     settings.cloudUrl = normalized;
     settings.mode = "cloud";
     saveSettings(settings);
+    const deviceId = pair.deviceId || pair.device?.deviceId || "";
     const creds = {
       token: pair.token,
       clientId: settings.clientId,
       ...(settings.clientName ? { clientName: settings.clientName } : {}),
       hostIds: Array.isArray(pair.hostIds) ? pair.hostIds : [],
       tokenExpiresAt: pair.expiresAt,
+      ...(deviceId ? { deviceId } : {}),
+      ...(pair.device?.pairedAt !== undefined ? { pairedAt: pair.device.pairedAt } : {}),
+      ...(pair.device?.lastSeenAt !== undefined ? { lastSeenAt: pair.device.lastSeenAt } : {}),
     };
     let persisted = false;
     let storageNote = "";

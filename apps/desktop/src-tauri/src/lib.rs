@@ -12,7 +12,7 @@ use config::{
     backup_corrupt_config, host_config_changed, load_config, save_config as save_config_file,
     DesktopConfig,
 };
-use health::{fetch_health, read_pairing_now, PairingInfo};
+use health::{fetch_devices, fetch_health, read_pairing_now, revoke_device as revoke_remote_device, DeviceInfo, PairingInfo};
 use logs::{append_log, tail_lines};
 use paths::UserPaths;
 use sidecar::{resolve_resource_root, HostLaunchSpec, SidecarManager};
@@ -69,6 +69,8 @@ pub struct HostRuntimeState {
     pub protocol_version: Option<String>,
     pub adapters: serde_json::Value,
     pub pairing: Option<PairingInfo>,
+    pub devices: Vec<DeviceInfo>,
+    pub devices_error: Option<String>,
     pub last_error: Option<String>,
     pub uptime_ms: Option<i64>,
 }
@@ -165,6 +167,14 @@ fn build_state(state: &AppState) -> DesktopState {
         }
     }
     let pairing = read_pairing_now(&state.paths.host_data_dir);
+    let mut devices = Vec::new();
+    let mut devices_error = None;
+    if healthy && config.mode == "gateway" {
+        match fetch_devices(config.port, &state.paths.host_data_dir) {
+            Ok(list) => devices = list,
+            Err(err) => devices_error = Some(err),
+        }
+    }
     let start_error = state.start_error.lock().ok().and_then(|g| g.clone());
     let last_error = if !process_running {
         start_error
@@ -197,6 +207,8 @@ fn build_state(state: &AppState) -> DesktopState {
             protocol_version,
             adapters,
             pairing,
+            devices,
+            devices_error,
             last_error,
             uptime_ms,
         },
@@ -412,6 +424,23 @@ fn restart_host(app: AppHandle, state: State<'_, Arc<AppState>>) -> DesktopState
 }
 
 #[tauri::command]
+fn revoke_device(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<(), String> {
+    let config = config_or_default(state.inner());
+    if config.mode != "gateway" {
+        return Err("仅网关模式可管理已连接设备".to_string());
+    }
+    revoke_remote_device(config.port, &state.paths.host_data_dir, &device_id)?;
+    append_log(
+        &state.paths.desktop_log,
+        &format!("已移除已连接设备 deviceId={}", device_id.trim()),
+    );
+    Ok(())
+}
+
+#[tauri::command]
 async fn open_console(app: AppHandle) -> Result<(), String> {
     console_window::show_console_window(&app)
 }
@@ -505,6 +534,7 @@ pub fn run() {
             get_desktop_state,
             save_config,
             restart_host,
+            revoke_device,
             open_console,
             open_console_external,
             open_data_dir,

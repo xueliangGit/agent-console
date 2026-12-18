@@ -1,7 +1,7 @@
 import { Pool, type PoolConfig } from "pg";
 import type { AllowRule, Approval, Session } from "@agent-console/protocol";
 import { PG_SCHEMA_SQL } from "./schema.js";
-import type { AuditRecord, HostRecordStatus, PersistedHost, PersistentStore } from "./types.js";
+import type { AuditRecord, HostRecordStatus, PersistedDevice, PersistedHost, PersistentStore } from "./types.js";
 
 function toNumber(value: unknown): number {
   return typeof value === "number" ? value : Number(value);
@@ -205,6 +205,76 @@ export class PgPersistentStore implements PersistentStore {
         )
       : await this.pool.query("SELECT json FROM allow_rules ORDER BY created_at ASC");
     return res.rows.map((r) => parseMaybeJson<AllowRule>(r.json));
+  }
+
+  private rowToDevice(row: Record<string, unknown>): PersistedDevice {
+    return {
+      deviceId: String(row.device_id),
+      clientId: String(row.client_id),
+      clientName: row.client_name == null ? null : String(row.client_name),
+      tokenHash: String(row.token_hash),
+      hostIds: parseMaybeJson<string[]>(row.host_ids),
+      pairedAt: toNumber(row.paired_at),
+      lastSeenAt: toNumber(row.last_seen_at),
+      expiresAt: toNumber(row.expires_at),
+      revokedAt: row.revoked_at == null ? null : toNumber(row.revoked_at),
+      createdAt: toNumber(row.created_at),
+      updatedAt: toNumber(row.updated_at),
+    };
+  }
+
+  async saveDevice(device: PersistedDevice): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO devices(device_id, client_id, client_name, token_hash, host_ids, paired_at, last_seen_at, expires_at, revoked_at, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10,$11)
+       ON CONFLICT(device_id) DO UPDATE SET
+         client_id = EXCLUDED.client_id, client_name = EXCLUDED.client_name, token_hash = EXCLUDED.token_hash,
+         host_ids = EXCLUDED.host_ids, paired_at = EXCLUDED.paired_at, last_seen_at = EXCLUDED.last_seen_at,
+         expires_at = EXCLUDED.expires_at, revoked_at = EXCLUDED.revoked_at, updated_at = EXCLUDED.updated_at`,
+      [
+        device.deviceId,
+        device.clientId,
+        device.clientName ?? null,
+        device.tokenHash,
+        JSON.stringify(device.hostIds),
+        device.pairedAt,
+        device.lastSeenAt,
+        device.expiresAt,
+        device.revokedAt ?? null,
+        device.createdAt,
+        device.updatedAt,
+      ],
+    );
+  }
+
+  async getDevice(deviceId: string): Promise<PersistedDevice | null> {
+    const res = await this.pool.query("SELECT * FROM devices WHERE device_id = $1", [deviceId]);
+    return res.rows[0] ? this.rowToDevice(res.rows[0]) : null;
+  }
+
+  async findDeviceByTokenHash(tokenHash: string): Promise<PersistedDevice | null> {
+    const res = await this.pool.query("SELECT * FROM devices WHERE token_hash = $1", [tokenHash]);
+    return res.rows[0] ? this.rowToDevice(res.rows[0]) : null;
+  }
+
+  async listDevices(hostId?: string): Promise<PersistedDevice[]> {
+    const res = await this.pool.query("SELECT * FROM devices ORDER BY last_seen_at DESC, paired_at DESC");
+    const devices = res.rows.map((r) => this.rowToDevice(r));
+    return hostId ? devices.filter((d) => d.hostIds.includes(hostId)) : devices;
+  }
+
+  async revokeDevice(deviceId: string, revokedAt: number): Promise<void> {
+    await this.pool.query(
+      `UPDATE devices SET revoked_at = COALESCE(revoked_at, $1), updated_at = $2 WHERE device_id = $3`,
+      [revokedAt, Date.now(), deviceId],
+    );
+  }
+
+  async touchDevice(deviceId: string, lastSeenAt: number, expiresAt?: number): Promise<void> {
+    await this.pool.query(
+      `UPDATE devices SET last_seen_at = $1, expires_at = COALESCE($2, expires_at), updated_at = $3 WHERE device_id = $4`,
+      [lastSeenAt, expiresAt ?? null, Date.now(), deviceId],
+    );
   }
 
   async appendAudit(record: AuditRecord): Promise<void> {

@@ -112,11 +112,25 @@ export interface PendingCommandState {
   lastSentAt?: number;
 }
 
+export interface DeviceInfo {
+  deviceId: string;
+  clientId?: string;
+  clientName?: string | null;
+  pairedAt?: number;
+  lastSeenAt?: number;
+  expiresAt?: number;
+  online?: boolean;
+  hostIds?: string[];
+}
+
 export interface CoreMe {
   mode: CoreMode;
   baseUrl: string;
   clientId?: string;
   clientName?: string;
+  deviceId?: string;
+  pairedAt?: number;
+  lastSeenAt?: number;
   hostIds: string[];
   tokenExpiresAt?: number;
 }
@@ -225,6 +239,8 @@ export interface PairResponse {
   hostIds: string[];
   expiresAt: number;
   host?: Host;
+  deviceId?: string;
+  device?: DeviceInfo;
 }
 
 export interface SendMessageInput {

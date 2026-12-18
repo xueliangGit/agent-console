@@ -240,6 +240,7 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     port: config.externalHookPort ?? 0,
   });
 
+  let cloudLink: HostCloudLink | undefined;
   const gateway = new LocalGateway({
     core,
     host: config.host,
@@ -250,6 +251,24 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     allowedOrigins: config.allowedOrigins,
     heartbeatIntervalMs: config.heartbeatIntervalMs,
     externalSessionOverlay: () => externalHooks.getOverlays(),
+    ...(config.gatewayUrl
+      ? {
+          remoteDevices: {
+            listDevices: async () => {
+              if (!cloudLink) {
+                throw Object.assign(new Error("云网关连接尚未就绪"), { status: 503 });
+              }
+              return cloudLink.listDevices();
+            },
+            revokeDevice: async (deviceId: string) => {
+              if (!cloudLink) {
+                throw Object.assign(new Error("云网关连接尚未就绪"), { status: 503 });
+              }
+              return cloudLink.revokeDevice(deviceId);
+            },
+          },
+        }
+      : {}),
   });
 
   let addr;
@@ -278,7 +297,6 @@ export async function startHost(config: HostConfig = loadConfig()): Promise<{
     throw err;
   }
 
-  let cloudLink: HostCloudLink | undefined;
   if (config.gatewayUrl) {
     cloudLink = new HostCloudLink({
       core,

@@ -40,6 +40,10 @@ export interface LocalGatewayOptions {
   homeDir?: string;
   localSessionsScanner?: (options: LocalSessionScanOptions) => Promise<LocalSessionScanResult>;
   externalSessionOverlay?: () => LocalExternalSessionOverlay[];
+  remoteDevices?: {
+    listDevices: () => Promise<unknown[]>;
+    revokeDevice: (deviceId: string) => Promise<{ ok: boolean; deviceId?: string; revokedAt?: number }>;
+  };
 }
 
 const EXTERNAL_SESSION_BLOCK_REASON = "外部终端会话由终端进程管理，无法直接导入";
@@ -388,7 +392,7 @@ export class LocalGateway {
     if (!this.isTrustedOrigin(req)) return;
     res.setHeader("access-control-allow-origin", origin);
     res.setHeader("vary", "Origin");
-    res.setHeader("access-control-allow-methods", "GET, POST, PUT, OPTIONS");
+    res.setHeader("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS");
     res.setHeader(
       "access-control-allow-headers",
       "content-type, authorization, x-agent-console-token",
@@ -447,7 +451,9 @@ export class LocalGateway {
       url.pathname === "/api/probes" ||
       url.pathname === "/api/local-sessions" ||
       url.pathname === "/api/bootstrap" ||
-      url.pathname === "/api/resync"
+      url.pathname === "/api/resync" ||
+      url.pathname === "/api/devices" ||
+      url.pathname.startsWith("/api/devices/")
     ) {
       if (!this.isValidToken(this.tokenFromRequest(req, url))) {
         res.writeHead(401, { "content-type": "application/json" });
@@ -528,6 +534,63 @@ export class LocalGateway {
       const result = this.options.core.store.resync(parsed.data);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(result));
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/devices") {
+      if (!this.options.remoteDevices) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "未配置云网关连接，无法获取已连接设备" }));
+        return;
+      }
+      try {
+        const devices = await this.options.remoteDevices.listDevices();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ devices }));
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof (err as { status?: unknown }).status === "number"
+            ? ((err as { status: number }).status >= 400 && (err as { status: number }).status < 600
+                ? (err as { status: number }).status
+                : 502)
+            : 502;
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
+    }
+    if (req.method === "DELETE" && url.pathname.startsWith("/api/devices/")) {
+      if (!this.options.remoteDevices) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "未配置云网关连接，无法移除设备" }));
+        return;
+      }
+      let deviceId: string;
+      try {
+        deviceId = decodeURIComponent(url.pathname.slice("/api/devices/".length));
+      } catch {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "deviceId 无效" }));
+        return;
+      }
+      if (!deviceId.trim()) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "缺少 deviceId" }));
+        return;
+      }
+      try {
+        const result = await this.options.remoteDevices.revokeDevice(deviceId);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof (err as { status?: unknown }).status === "number"
+            ? ((err as { status: number }).status >= 400 && (err as { status: number }).status < 600
+                ? (err as { status: number }).status
+                : 502)
+            : 502;
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      }
       return;
     }
     if (req.method === "GET" && url.pathname === "/sdk/core-sdk.js") {

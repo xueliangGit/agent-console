@@ -48,6 +48,26 @@ interface StoredCredentials {
 
 export type CloudLinkStatus = "disconnected" | "connecting" | "connected" | "auth_error";
 
+export interface RemoteDeviceInfo {
+  deviceId: string;
+  clientId: string;
+  clientName: string | null;
+  pairedAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  online: boolean;
+}
+
+export class HostCloudRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HostCloudRequestError";
+    this.status = status;
+  }
+}
+
 const CREDENTIALS_FILE = "cloud-credentials.json";
 
 export class HostCloudLink {
@@ -254,6 +274,106 @@ export class HostCloudLink {
     } catch (err) {
       this.log(`上传配对码失败: ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+
+  private async hostRequest(
+    method: string,
+    pathname: string,
+    body?: unknown,
+  ): Promise<{ status: number; ok: boolean; data: unknown }> {
+    if (!this.hostToken) await this.ensureRegistered(this.forceRegister);
+    const send = async () =>
+      this.fetchImpl(`${this.httpBase}${pathname}`, {
+        method,
+        headers: {
+          accept: "application/json",
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...(this.hostToken ? { authorization: `Bearer ${this.hostToken}` } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+    let res = await send();
+    if (res.status === 401) {
+      await this.ensureRegistered(true);
+      res = await send();
+    }
+    let data: unknown = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    return { status: res.status, ok: res.ok, data };
+  }
+
+  private static requestErrorMessage(status: number, data: unknown, fallback: string): string {
+    if (data && typeof data === "object") {
+      const obj = data as Record<string, unknown>;
+      const err = obj.error;
+      if (err && typeof err === "object") {
+        const e = err as Record<string, unknown>;
+        if (typeof e.message === "string" && e.message) return e.message;
+      } else if (typeof err === "string" && err) {
+        return err;
+      }
+      if (typeof obj.message === "string" && obj.message) return obj.message;
+    }
+    return `${fallback}（HTTP ${status}）`;
+  }
+
+  async listDevices(): Promise<RemoteDeviceInfo[]> {
+    const result = await this.hostRequest("GET", "/api/host/devices");
+    if (!result.ok) {
+      throw new HostCloudRequestError(
+        result.status,
+        HostCloudLink.requestErrorMessage(result.status, result.data, "获取已连接设备失败"),
+      );
+    }
+    const rawList =
+      result.data && typeof result.data === "object"
+        ? (result.data as { devices?: unknown }).devices
+        : undefined;
+    if (!Array.isArray(rawList)) return [];
+    const devices: RemoteDeviceInfo[] = [];
+    for (const raw of rawList) {
+      if (!raw || typeof raw !== "object") continue;
+      const d = raw as Record<string, unknown>;
+      if (typeof d.deviceId !== "string" || !d.deviceId) continue;
+      devices.push({
+        deviceId: d.deviceId,
+        clientId: typeof d.clientId === "string" ? d.clientId : "",
+        clientName: typeof d.clientName === "string" ? d.clientName : null,
+        pairedAt: typeof d.pairedAt === "number" ? d.pairedAt : 0,
+        lastSeenAt: typeof d.lastSeenAt === "number" ? d.lastSeenAt : 0,
+        expiresAt: typeof d.expiresAt === "number" ? d.expiresAt : 0,
+        online: d.online === true,
+      });
+    }
+    return devices;
+  }
+
+  async revokeDevice(deviceId: string): Promise<{ ok: true; deviceId: string; revokedAt?: number }> {
+    const trimmed = deviceId.trim();
+    if (!trimmed) throw new HostCloudRequestError(400, "缺少 deviceId");
+    const result = await this.hostRequest(
+      "DELETE",
+      `/api/host/devices/${encodeURIComponent(trimmed)}`,
+    );
+    if (!result.ok) {
+      throw new HostCloudRequestError(
+        result.status,
+        HostCloudLink.requestErrorMessage(result.status, result.data, "移除设备失败"),
+      );
+    }
+    const obj =
+      result.data && typeof result.data === "object"
+        ? (result.data as Record<string, unknown>)
+        : {};
+    return {
+      ok: true,
+      deviceId: typeof obj.deviceId === "string" ? obj.deviceId : trimmed,
+      ...(typeof obj.revokedAt === "number" ? { revokedAt: obj.revokedAt } : {}),
+    };
   }
 
   private send(message: ProtocolMessage): void {

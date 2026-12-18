@@ -50,6 +50,7 @@ import {
   type AuditRecord,
   type ClientTokenInfo,
   type GatewayStateStore,
+  type PersistedDevice,
   type PersistentStore,
 } from "./storage/index.js";
 
@@ -98,11 +99,17 @@ interface ClientConn {
   ws: WebSocket;
   connectionId: string;
   clientId: string;
+  deviceId: string | null;
   tokenHash: string;
   token: ClientTokenInfo;
   lastSeen: number;
+  lastDeviceTouch?: number;
   authed: true;
 }
+
+type ClientAuthResult =
+  | { ok: true; tokenHash: string; info: ClientTokenInfo; device: PersistedDevice | null }
+  | { ok: false; reason: "missing" | "invalid" | "expired" | "revoked"; device?: PersistedDevice | null };
 
 interface PendingCommand {
   clientWs: WebSocket;
@@ -136,7 +143,7 @@ const MIME: Record<string, string> = {
 
 const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET,POST,PUT,OPTIONS",
+  "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
   "access-control-allow-headers": "authorization,content-type,x-enroll-secret",
 };
 
@@ -377,28 +384,104 @@ export class CloudGateway {
     return { hostId: host.hostId, tokenHash };
   }
 
-  private async authenticateClientToken(token: string | undefined): Promise<{ tokenHash: string; info: ClientTokenInfo } | null> {
-    if (!token) return null;
-    const tokenHash = hashToken(token);
-    const info = await this.state.getClientToken(tokenHash);
-    if (!info) return null;
-    if (info.expiresAt <= this.now()) {
-      await this.state.deleteClientToken(tokenHash);
-      return null;
-    }
-    return { tokenHash, info };
+  private deviceToTokenInfo(device: PersistedDevice): ClientTokenInfo {
+    return {
+      clientId: device.clientId,
+      clientName: device.clientName ?? undefined,
+      hostIds: [...device.hostIds],
+      createdAt: device.pairedAt,
+      expiresAt: device.expiresAt,
+      deviceId: device.deviceId,
+      pairedAt: device.pairedAt,
+      lastSeenAt: device.lastSeenAt,
+    };
   }
 
-  private async requireClient(req: IncomingMessage): Promise<{ tokenHash: string; info: ClientTokenInfo }> {
+  private deviceView(device: PersistedDevice, online?: boolean) {
+    const isOnline =
+      online ?? [...this.clientConns.values()].some((conn) => conn.deviceId === device.deviceId);
+    return {
+      deviceId: device.deviceId,
+      clientId: device.clientId,
+      clientName: device.clientName ?? null,
+      pairedAt: device.pairedAt,
+      lastSeenAt: device.lastSeenAt,
+      expiresAt: device.expiresAt,
+      online: isOnline,
+      hostIds: [...device.hostIds],
+    };
+  }
+
+  private async migrateStateToken(tokenHash: string, info: ClientTokenInfo): Promise<PersistedDevice | null> {
+    const now = this.now();
+    const device: PersistedDevice = {
+      deviceId: info.deviceId ?? `dev_${randomBytes(6).toString("hex")}`,
+      clientId: info.clientId,
+      clientName: info.clientName ?? null,
+      tokenHash,
+      hostIds: [...info.hostIds],
+      pairedAt: info.pairedAt ?? info.createdAt ?? now,
+      lastSeenAt: info.lastSeenAt ?? now,
+      expiresAt: info.expiresAt,
+      revokedAt: null,
+      createdAt: info.createdAt ?? now,
+      updatedAt: now,
+    };
+    try {
+      await this.persistent.saveDevice(device);
+    } catch {
+      return null;
+    }
+    await this.state.deleteClientToken(tokenHash).catch(() => {});
+    return device;
+  }
+
+  private async authenticateClientToken(token: string | undefined): Promise<ClientAuthResult> {
+    if (!token) return { ok: false, reason: "missing" };
+    const tokenHash = hashToken(token);
+    const now = this.now();
+    const device = await this.persistent.findDeviceByTokenHash(tokenHash);
+    if (device) {
+      if (device.revokedAt) return { ok: false, reason: "revoked", device };
+      if (device.expiresAt <= now) return { ok: false, reason: "expired", device };
+      return { ok: true, tokenHash, info: this.deviceToTokenInfo(device), device };
+    }
+    const info = await this.state.getClientToken(tokenHash);
+    if (!info) return { ok: false, reason: "invalid" };
+    if (info.expiresAt <= now) {
+      await this.state.deleteClientToken(tokenHash);
+      return { ok: false, reason: "expired" };
+    }
+    const migrated = await this.migrateStateToken(tokenHash, info);
+    if (migrated) {
+      return { ok: true, tokenHash, info: this.deviceToTokenInfo(migrated), device: migrated };
+    }
+    return { ok: true, tokenHash, info, device: null };
+  }
+
+  private async requireClient(req: IncomingMessage): Promise<{ tokenHash: string; info: ClientTokenInfo; device: PersistedDevice | null }> {
     const token = this.requireBearer(req);
     const auth = await this.authenticateClientToken(token);
-    if (!auth) throw new HttpError(401, "auth_expired", "客户端会话令牌无效或已过期，请重新配对");
+    if (!auth.ok) {
+      if (auth.reason === "revoked") {
+        throw new HttpError(401, "auth_expired", "此设备已被移除，配对凭据已失效，请重新配对", {
+          reason: "device_revoked",
+          ...(auth.device ? { deviceId: auth.device.deviceId } : {}),
+        });
+      }
+      throw new HttpError(401, "auth_expired", "客户端会话令牌无效或已过期，请重新配对");
+    }
     return auth;
   }
 
-  private closeClientConn(conn: ClientConn, message: string, closeReason: string): void {
+  private closeClientConn(conn: ClientConn, message: string, closeReason: string, details?: unknown): void {
     this.clientConns.delete(conn.ws);
-    this.sendError(conn.ws, { code: "auth_expired", message });
+    this.connections.delete(conn.ws);
+    this.sendError(conn.ws, {
+      code: "auth_expired",
+      message,
+      ...(details !== undefined ? { details } : {}),
+    });
     try {
       conn.ws.close(4003, closeReason);
     } catch {
@@ -411,17 +494,61 @@ export class CloudGateway {
     _code: "auth_expired",
     message: string,
     closeReason: string,
+    details?: unknown,
   ): void {
     for (const conn of [...this.clientConns.values()]) {
       if (conn.tokenHash === tokenHash) {
-        this.closeClientConn(conn, message, closeReason);
+        this.closeClientConn(conn, message, closeReason, details);
+      }
+    }
+  }
+
+  private closeClientConnsForDevice(
+    deviceId: string,
+    message: string,
+    closeReason: string,
+    details?: unknown,
+  ): void {
+    for (const conn of [...this.clientConns.values()]) {
+      if (conn.deviceId === deviceId) {
+        this.closeClientConn(conn, message, closeReason, details);
       }
     }
   }
 
   private async ensureClientConnValid(conn: ClientConn): Promise<boolean> {
+    const now = this.now();
+    if (conn.deviceId) {
+      const device = await this.persistent.getDevice(conn.deviceId);
+      if (!device) {
+        this.closeClientConn(conn, "会话令牌已过期或已失效，请重新配对", "token revoked");
+        return false;
+      }
+      if (device.revokedAt) {
+        this.closeClientConn(conn, "此设备已被移除，配对凭据已失效，请重新配对", "device revoked", {
+          reason: "device_revoked",
+          deviceId: device.deviceId,
+        });
+        return false;
+      }
+      if (device.expiresAt <= now) {
+        this.closeClientConn(conn, "会话令牌已过期或已失效，请重新配对", "token expired");
+        return false;
+      }
+      if (device.tokenHash !== conn.tokenHash) {
+        this.closeClientConn(conn, "令牌已被新配对替换", "token rotated");
+        return false;
+      }
+      if (!conn.lastDeviceTouch || now - conn.lastDeviceTouch > 30_000) {
+        conn.lastDeviceTouch = now;
+        await this.persistent.touchDevice(device.deviceId, now).catch(() => {});
+        device.lastSeenAt = now;
+      }
+      conn.token = this.deviceToTokenInfo(device);
+      return true;
+    }
     const stillValid = await this.state.getClientToken(conn.tokenHash);
-    if (!stillValid || stillValid.expiresAt <= this.now()) {
+    if (!stillValid || stillValid.expiresAt <= now) {
       if (stillValid) await this.state.deleteClientToken(conn.tokenHash).catch(() => {});
       this.closeClientConn(
         conn,
@@ -563,7 +690,8 @@ export class CloudGateway {
       if (!body.success || !isValidPairingCode(body.data.code)) {
         throw new HttpError(400, "invalid_command", "配对码需为 6 位数字");
       }
-      const existingAuth = await this.authenticateClientToken(this.bearerToken(req) ?? undefined);
+      const authAttempt = await this.authenticateClientToken(this.bearerToken(req) ?? undefined);
+      const existingAuth = authAttempt.ok ? authAttempt : null;
       const peekedHostId = await this.state.peekPairingCode(body.data.code);
       if (!peekedHostId) {
         await this.audit({
@@ -594,22 +722,58 @@ export class CloudGateway {
         throw new HttpError(401, "auth_expired", "配对码无效或已过期");
       }
       const now = this.now();
-      const clientId =
-        existingAuth?.info.clientId ?? body.data.clientId ?? `cli_${randomBytes(4).toString("hex")}`;
-      const hostIds = Array.from(new Set([...(existingAuth?.info.hostIds ?? []), hostId]));
+      const ttlMs = this.config.clientTokenTtlMs;
+      const expiresAt = now + ttlMs;
       const token = generateToken("ac_cli");
       const tokenHash = hashToken(token);
-      const expiresAt = now + this.config.clientTokenTtlMs;
-      const info: ClientTokenInfo = {
-        clientId,
-        clientName: body.data.clientName ?? existingAuth?.info.clientName,
-        hostIds,
-        createdAt: now,
-        expiresAt,
-      };
-      await this.state.saveClientToken(tokenHash, info, this.config.clientTokenTtlMs);
+      let device: PersistedDevice;
       if (existingAuth) {
-        await this.state.deleteClientToken(existingAuth.tokenHash);
+        const existingDevice =
+          existingAuth.device ??
+          (existingAuth.info.deviceId ? await this.persistent.getDevice(existingAuth.info.deviceId) : null);
+        if (existingDevice && !existingDevice.revokedAt) {
+          device = {
+            ...existingDevice,
+            clientName: body.data.clientName ?? existingDevice.clientName ?? null,
+            tokenHash,
+            hostIds: Array.from(new Set([...existingDevice.hostIds, hostId])),
+            lastSeenAt: now,
+            expiresAt,
+            updatedAt: now,
+          };
+        } else {
+          device = {
+            deviceId: existingAuth.info.deviceId ?? `dev_${randomBytes(6).toString("hex")}`,
+            clientId: existingAuth.info.clientId,
+            clientName: body.data.clientName ?? existingAuth.info.clientName ?? null,
+            tokenHash,
+            hostIds: Array.from(new Set([...existingAuth.info.hostIds, hostId])),
+            pairedAt: existingAuth.info.pairedAt ?? existingAuth.info.createdAt ?? now,
+            lastSeenAt: now,
+            expiresAt,
+            revokedAt: null,
+            createdAt: existingAuth.info.createdAt ?? now,
+            updatedAt: now,
+          };
+        }
+      } else {
+        device = {
+          deviceId: `dev_${randomBytes(6).toString("hex")}`,
+          clientId: body.data.clientId ?? `cli_${randomBytes(4).toString("hex")}`,
+          clientName: body.data.clientName ?? null,
+          tokenHash,
+          hostIds: [hostId],
+          pairedAt: now,
+          lastSeenAt: now,
+          expiresAt,
+          revokedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+      }
+      await this.persistent.saveDevice(device);
+      if (existingAuth) {
+        await this.state.deleteClientToken(existingAuth.tokenHash).catch(() => {});
         this.closeClientConnsForToken(
           existingAuth.tokenHash,
           "auth_expired",
@@ -619,20 +783,22 @@ export class CloudGateway {
       }
       await this.audit({
         ts: now,
-        actor: clientId,
+        actor: device.clientId,
         actorType: "client",
         hostId,
         action: "pair",
         outcome: "ok",
-        detail: { clientName: info.clientName ?? null },
+        detail: { clientName: device.clientName ?? null, deviceId: device.deviceId },
       });
       const hostView = await this.getHostView(hostId);
       this.sendJson(res, 200, {
         token,
         tokenType: "Bearer",
-        clientId,
-        hostIds,
+        clientId: device.clientId,
+        hostIds: device.hostIds,
         expiresAt,
+        deviceId: device.deviceId,
+        device: this.deviceView(device, false),
         host: hostView,
       });
       return;
@@ -640,11 +806,26 @@ export class CloudGateway {
 
     if (req.method === "GET" && url.pathname === "/api/me") {
       const auth = await this.requireClient(req);
+      if (auth.device) {
+        const now = this.now();
+        auth.device.lastSeenAt = now;
+        auth.info.lastSeenAt = now;
+        await this.persistent.touchDevice(auth.device.deviceId, now).catch(() => {});
+        for (const conn of this.clientConns.values()) {
+          if (conn.deviceId === auth.device.deviceId) {
+            conn.token.lastSeenAt = now;
+            conn.lastDeviceTouch = now;
+          }
+        }
+      }
       const visibleHostIds = await this.filterActiveHostIds(auth.info.hostIds);
       const hosts = await this.listHostViews(visibleHostIds);
       this.sendJson(res, 200, {
         clientId: auth.info.clientId,
         clientName: auth.info.clientName,
+        deviceId: auth.info.deviceId,
+        pairedAt: auth.info.pairedAt,
+        lastSeenAt: auth.info.lastSeenAt,
         hostIds: visibleHostIds,
         expiresAt: auth.info.expiresAt,
         hosts: hosts.map((h) => ({
@@ -664,16 +845,129 @@ export class CloudGateway {
 
     if (req.method === "POST" && url.pathname === "/api/auth/revoke") {
       const auth = await this.requireClient(req);
-      await this.state.deleteClientToken(auth.tokenHash);
-      this.closeClientConnsForToken(auth.tokenHash, "auth_expired", "令牌已撤销", "revoked");
+      const now = this.now();
+      if (auth.device) {
+        await this.persistent.revokeDevice(auth.device.deviceId, now);
+        await this.state.deleteClientToken(auth.tokenHash).catch(() => {});
+        this.closeClientConnsForDevice(auth.device.deviceId, "令牌已撤销", "revoked", {
+          reason: "device_revoked",
+          deviceId: auth.device.deviceId,
+        });
+      } else {
+        await this.state.deleteClientToken(auth.tokenHash);
+        this.closeClientConnsForToken(auth.tokenHash, "auth_expired", "令牌已撤销", "revoked");
+      }
       await this.audit({
-        ts: this.now(),
+        ts: now,
         actor: auth.info.clientId,
         actorType: "client",
         action: "revoke_token",
         outcome: "ok",
+        ...(auth.device ? { detail: { deviceId: auth.device.deviceId } } : {}),
       });
-      this.sendJson(res, 200, { ok: true });
+      this.sendJson(res, 200, { ok: true, deviceId: auth.device?.deviceId ?? null, revokedAt: now });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/auth/refresh") {
+      const auth = await this.requireClient(req);
+      const now = this.now();
+      const expiresAt = now + this.config.clientTokenTtlMs;
+      let device = auth.device;
+      if (!device) {
+        device = await this.migrateStateToken(auth.tokenHash, auth.info);
+      }
+      if (!device) {
+        throw new HttpError(401, "auth_expired", "客户端会话令牌无效或已过期，请重新配对");
+      }
+      const updated: PersistedDevice = {
+        ...device,
+        lastSeenAt: now,
+        expiresAt,
+        updatedAt: now,
+      };
+      await this.persistent.saveDevice(updated);
+      for (const conn of this.clientConns.values()) {
+        if (conn.deviceId === updated.deviceId) {
+          conn.token = this.deviceToTokenInfo(updated);
+          conn.lastDeviceTouch = now;
+        }
+      }
+      await this.audit({
+        ts: now,
+        actor: updated.clientId,
+        actorType: "client",
+        action: "refresh_token",
+        outcome: "ok",
+        detail: { deviceId: updated.deviceId },
+      });
+      this.sendJson(res, 200, {
+        ok: true,
+        deviceId: updated.deviceId,
+        expiresAt,
+        device: this.deviceView(updated),
+      });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/host/devices") {
+      const host = await this.requireHost(req);
+      const now = this.now();
+      const devices = (await this.persistent.listDevices(host.hostId))
+        .filter((d) => d.hostIds.includes(host.hostId) && !d.revokedAt && d.expiresAt > now)
+        .sort((a, b) => b.lastSeenAt - a.lastSeenAt || b.pairedAt - a.pairedAt);
+      this.sendJson(res, 200, {
+        devices: devices.map((d) => ({
+          deviceId: d.deviceId,
+          clientId: d.clientId,
+          clientName: d.clientName ?? null,
+          pairedAt: d.pairedAt,
+          lastSeenAt: d.lastSeenAt,
+          expiresAt: d.expiresAt,
+          online: [...this.clientConns.values()].some((conn) => conn.deviceId === d.deviceId),
+        })),
+      });
+      return;
+    }
+
+    if (req.method === "DELETE" && url.pathname.startsWith("/api/host/devices/")) {
+      const host = await this.requireHost(req);
+      let deviceId: string;
+      try {
+        deviceId = decodeURIComponent(url.pathname.slice("/api/host/devices/".length));
+      } catch {
+        throw new HttpError(400, "invalid_command", "deviceId 无效");
+      }
+      if (!deviceId || deviceId.includes("/")) {
+        throw new HttpError(400, "invalid_command", "缺少 deviceId");
+      }
+      const device = await this.persistent.getDevice(deviceId);
+      if (!device || !device.hostIds.includes(host.hostId)) {
+        throw new HttpError(404, "invalid_command", "设备不存在");
+      }
+      const now = this.now();
+      if (device.revokedAt) {
+        this.sendJson(res, 200, { ok: true, deviceId, revokedAt: device.revokedAt, alreadyRevoked: true });
+        return;
+      }
+      const message = "此设备已被移除，配对凭据已失效，请重新配对";
+      await this.persistent.revokeDevice(deviceId, now);
+      await this.state.deleteClientToken(device.tokenHash).catch(() => {});
+      this.closeClientConnsForDevice(deviceId, message, "device revoked", {
+        reason: "device_revoked",
+        deviceId,
+      });
+      await this.publishRelay({ kind: "device_revoked", origin: this.gatewayId, deviceId, message });
+      await this.audit({
+        ts: now,
+        actor: host.hostId,
+        actorType: "host",
+        hostId: host.hostId,
+        action: "device_revoke",
+        outcome: "ok",
+        detail: { deviceId },
+      });
+      this.sendJson(res, 200, { ok: true, deviceId, revokedAt: now });
       return;
     }
 
@@ -1292,27 +1586,51 @@ export class CloudGateway {
   private async handleClientHello(ws: WebSocket, message: Extract<ProtocolMessage, { type: "hello" }>): Promise<void> {
     const payload = message.payload;
     const auth = await this.authenticateClientToken(payload.token);
-    if (!auth) {
+    if (!auth.ok) {
+      if (auth.reason === "revoked") {
+        this.sendError(ws, {
+          code: "auth_expired",
+          message: "此设备已被移除，配对凭据已失效，请重新配对",
+          details: { reason: "device_revoked", ...(auth.device ? { deviceId: auth.device.deviceId } : {}) },
+        });
+        ws.close(4003, "device revoked");
+        return;
+      }
       this.sendError(ws, { code: "auth_expired", message: "客户端令牌无效或已过期" });
       ws.close(4003, "invalid client token");
       return;
     }
     const now = this.now();
+    let device = auth.device;
+    let info = auth.info;
+    if (device) {
+      const refreshed: PersistedDevice = {
+        ...device,
+        lastSeenAt: now,
+        expiresAt: now + this.config.clientTokenTtlMs,
+        updatedAt: now,
+      };
+      await this.persistent.saveDevice(refreshed).catch(() => {});
+      device = refreshed;
+      info = this.deviceToTokenInfo(refreshed);
+    }
     const conn: ClientConn = {
       ws,
       connectionId: `conn_${randomBytes(4).toString("hex")}`,
-      clientId: auth.info.clientId,
+      clientId: info.clientId,
+      deviceId: device?.deviceId ?? null,
       tokenHash: auth.tokenHash,
-      token: auth.info,
+      token: info,
       lastSeen: now,
+      ...(device ? { lastDeviceTouch: now } : {}),
       authed: true,
     };
     const prev = this.connections.get(ws);
     if (prev?.role === "pending") clearTimeout(prev.helloTimer);
     this.connections.set(ws, { role: "client", conn, lastSeen: now });
     this.clientConns.set(ws, conn);
-    await this.state.touchConn(auth.info.clientId, 30_000).catch(() => {});
-    const snapshot = await this.buildBootstrap(auth.info);
+    await this.state.touchConn(info.clientId, 30_000).catch(() => {});
+    const snapshot = await this.buildBootstrap(info);
     this.sendRaw(
       ws,
       makeMessage("hello.ok", {
@@ -1322,6 +1640,7 @@ export class CloudGateway {
         heartbeatJitterMs: HEARTBEAT_JITTER_MS,
         push: "none",
         ...(snapshot ? { snapshot } : {}),
+        ...(device ? { device: this.deviceView(device, true) } : {}),
       }),
     );
   }
@@ -1922,6 +2241,19 @@ export class CloudGateway {
         if (!hostId) return;
         const message = typeof msg.message === "string" && msg.message ? msg.message : "主机已被吊销";
         await this.notifyHostRevokedClients(hostId, message);
+        return;
+      }
+      case "device_revoked": {
+        const deviceId = typeof msg.deviceId === "string" ? msg.deviceId : "";
+        if (!deviceId) return;
+        const message =
+          typeof msg.message === "string" && msg.message
+            ? msg.message
+            : "此设备已被移除，配对凭据已失效，请重新配对";
+        this.closeClientConnsForDevice(deviceId, message, "device revoked", {
+          reason: "device_revoked",
+          deviceId,
+        });
         return;
       }
       default:

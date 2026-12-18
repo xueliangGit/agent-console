@@ -19,6 +19,7 @@ export interface GatewayConfig {
   sdkBundlePath: string;
   pairingTtlMs: number;
   clientTokenTtlMs: number;
+  deviceTtlMs: number;
   hostOnlineTtlMs: number;
   sessionSnapshotTtlMs: number;
   eventRingTtlMs: number;
@@ -45,6 +46,12 @@ function num(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
 }
 
 export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
+  const defaultDeviceTtlMs = 90 * 24 * 60 * 60 * 1000;
+  const deviceTtlMs = env.GATEWAY_DEVICE_TTL_MS
+    ? num(env, "GATEWAY_DEVICE_TTL_MS", defaultDeviceTtlMs)
+    : env.GATEWAY_CLIENT_TOKEN_TTL_MS
+      ? num(env, "GATEWAY_CLIENT_TOKEN_TTL_MS", defaultDeviceTtlMs)
+      : defaultDeviceTtlMs;
   const stateBackend = env.GATEWAY_STATE === "redis" ? "redis" : "memory";
   const dbRaw = env.GATEWAY_DB;
   const persistentBackend =
@@ -77,7 +84,8 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
       ? path.resolve(env.GATEWAY_SDK_BUNDLE)
       : path.join(repoRoot, "packages", "core-sdk", "dist", "browser", "core-sdk.js"),
     pairingTtlMs: num(env, "GATEWAY_PAIRING_TTL_MS", 5 * 60 * 1000),
-    clientTokenTtlMs: num(env, "GATEWAY_CLIENT_TOKEN_TTL_MS", 2 * 60 * 60 * 1000),
+    clientTokenTtlMs: deviceTtlMs,
+    deviceTtlMs,
     hostOnlineTtlMs: num(env, "GATEWAY_HOST_ONLINE_TTL_MS", 60_000),
     sessionSnapshotTtlMs: num(env, "GATEWAY_SESSION_TTL_MS", 5 * 60 * 1000),
     eventRingTtlMs: num(env, "GATEWAY_EVENT_RING_TTL_MS", 10 * 60 * 1000),

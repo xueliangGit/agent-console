@@ -22,8 +22,8 @@
              实时状态 │                 │ 持久化数据
                      ▼                 ▼
                  Redis（可选）   SQLite / PostgreSQL
-              配对码 / 令牌 /      hosts / sessions /
-              在线状态 / 快照 /    approvals / audit_logs
+              配对码 / 令牌 /      hosts / sessions / devices /
+              在线状态 / 快照 /    approvals / allow_rules / audit_logs
               事件环形缓冲 / relay
                      ▲
                      │ WSS + HTTPS（仅由 Host 主动发起出站连接）
@@ -152,6 +152,7 @@ pnpm host
 
 - 自动启动并守护本机 Host（默认 `127.0.0.1:8787`），界面显示运行状态、配对码与倒计时、日志与版本；可一键打开控制台、重启 Host、退出（退出时停止 Host 并释放锁）。
 - 在「运行设置」中切换本地/网关模式并填写网关地址与 `ENROLL_SECRET`（与云端网关 `GATEWAY_ENROLL_SECRET` 一致），保存后自动重启 Host 并连接云端。
+- 网关模式下界面展示「已连接设备」列表（设备名称、配对时间、最近活跃、在线状态），可确认后移除设备；移除会调用云端撤销接口，该设备的配对凭据立即失效并断开在线连接。
 - 支持托盘（打开控制台/显示配对码/检查更新/退出）、关闭最小化到托盘、开机自启与自动更新；未配置签名公钥或未签名的安装包会禁用自动更新，macOS Gatekeeper/Windows SmartScreen 需手动允许。
 - 数据默认保存在用户配置目录（Linux `~/.config/agent-console`、macOS `~/Library/Application Support/agent-console`、Windows `%APPDATA%/agent-console`），Host 数据在 `host-data/`，日志在 `logs/`。
 
@@ -203,7 +204,8 @@ pnpm host
 | `GATEWAY_TRUST_PROXY` | `0` | 位于可信反代后设为 `1`，从 `X-Forwarded-For` 取客户端 IP |
 | `GATEWAY_RELAY` / `GATEWAY_RELAY_CHANNEL` | `1` / `ac:relay` | 多网关实例跨实例命令转发（依赖共享 Redis 状态） |
 | `GATEWAY_PAIRING_TTL_MS` | `300000`（5 分钟） | 配对码有效期上限 |
-| `GATEWAY_CLIENT_TOKEN_TTL_MS` | `7200000`（2 小时） | 手机客户端令牌有效期 |
+| `GATEWAY_DEVICE_TTL_MS` | `7776000000`（90 天） | 长期设备凭据有效期（滑动续期：每次 WS `hello` 或 `POST /api/auth/refresh` 从当前时间重新计算）；持久化到 SQLite/PostgreSQL `devices` 表，默认 90 天，可撤销 |
+| `GATEWAY_CLIENT_TOKEN_TTL_MS` | 未设置（旧兼容项） | 旧版客户端令牌 TTL；未设置 `GATEWAY_DEVICE_TTL_MS` 时作为设备凭据 TTL 的回退值。升级时若 `.env` 仍保留旧的 `7200000`（2 小时），请删除该行或显式设置 `GATEWAY_DEVICE_TTL_MS`，否则设备凭据仍按 2 小时计算 |
 | `GATEWAY_HOST_ONLINE_TTL_MS` | `60000` | Host 在线判定 TTL |
 | `GATEWAY_SESSION_TTL_MS` | `300000`（5 分钟） | 会话快照状态 TTL |
 | `GATEWAY_EVENT_RING_MAX` / `_TTL_MS` | `200` / `600000` | 会话事件环形缓冲条数与 TTL（用于 delta resync） |
@@ -251,20 +253,21 @@ pnpm host
 
 ### 5.2 PostgreSQL（Compose 默认 / 生产推荐）
 
-- 网关启动时 `PgPersistentStore.init()` 会自动执行幂等的建表 schema（定义见 `packages/gateway/src/storage/schema.ts`）。
-- 也可手动执行仓库中的初始迁移：
+- 网关启动时 `PgPersistentStore.init()` 会自动执行幂等的建表 schema（定义见 `packages/gateway/src/storage/schema.ts`，包含 `devices` 表），无需手工迁移，也不会修改或清空现有 `hosts`/`sessions`/`approvals` 数据。
+- 也可手动执行仓库中的迁移（均为幂等 `CREATE ... IF NOT EXISTS`，可重复执行）：
 
   ```bash
   psql "$DATABASE_URL" -f packages/gateway/migrations/001_init.sql
+  psql "$DATABASE_URL" -f packages/gateway/migrations/002_devices.sql
   ```
 
-- 表结构：`hosts`、`sessions`、`approvals`、`allow_rules`、`audit_logs`（含索引）。`hosts` 保存 hostToken 哈希与 `revoked_at`，`allow_rules` 保存已批准放行规则（用于刷新/重连后 bootstrap/resync），`audit_logs` 记录注册、配对、限流、撤销令牌等事件。
-- 后续若新增迁移文件，按版本号顺序执行并在升级前备份；新建表/字段应保持向后兼容，便于回滚应用版本。
+- 表结构：`hosts`、`sessions`、`approvals`、`allow_rules`、`devices`、`audit_logs`（含索引）。`hosts` 保存 hostToken 哈希与 `revoked_at`，`allow_rules` 保存已批准放行规则（用于刷新/重连后 bootstrap/resync），`devices` 保存长期设备凭据：`device_id`、`client_id`、`client_name`、`token_hash`、`host_ids`、`paired_at`、`last_seen_at`、`expires_at`、`revoked_at`、`created_at`、`updated_at`，`audit_logs` 记录注册、配对、限流、刷新/撤销令牌与移除设备等事件。
+- 升级到设备凭据版本时：新 `devices` 表为纯新增表，向后兼容旧版本应用；现有主机注册与会话数据保持不变。升级前仍建议按 9.1 做一次 `pg_dump` 备份。
 
 ### 5.3 Redis（可选状态后端）
 
-- 无表结构/迁移；保存短期状态：配对码、客户端令牌、Host 在线状态、会话快照与事件环形缓冲、限流计数、跨网关 relay 频道。
-- Compose 已开启 AOF（`--appendonly yes`）并挂载卷；Redis 数据丢失不会丢失主机/会话持久化记录（在 PostgreSQL），但会导致客户端令牌失效（需重新配对）、在线状态短暂重建与事件环清空（客户端回退全量 bootstrap）。
+- 无表结构/迁移；保存短期状态：配对码、旧版客户端令牌（仅用于向持久化 `devices` 表迁移）、Host 在线状态、会话快照与事件环形缓冲、限流计数、跨网关 relay 频道。
+- Compose 已开启 AOF（`--appendonly yes`）并挂载卷；Redis 数据丢失不会丢失主机/会话持久化记录，也不会丢失已持久化的设备凭据（在 PostgreSQL `devices` 表中），但会导致尚未迁移到持久库的旧版令牌失效（需重新配对）、在线状态短暂重建与事件环清空（客户端回退全量 bootstrap）。
 
 ## 6. Host Agent 安装、配置、自启动与配对
 
@@ -390,17 +393,18 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
 
 1. Host 启动后生成 6 位数字配对码，写入 `<dataDir>/pairing.json`（有效期 5 分钟）。配对码不会自动轮换：`ensurePairingFile` 仅在文件缺失/损坏、hostId 变化或已过期时按需重新生成；配置云端网关后，Host 通过 HTTPS `PUT /api/host/pairing-code` 主动上报当前配对码，并每 10 秒及连接 hello 后刷新上报当前码。若码已过期，需等待 Host 下次生成新码（如重启 Host 或触发按需生成）后在日志/`pairing.json` 查看，再完成配对。
 2. 首次注册：Host 使用 `AGENT_CONSOLE_ENROLL_SECRET` 调 `POST /api/host/register` 换取 `hostToken`（mode `0600` 保存），随后用 `hostToken` 建立出站 WSS 连接到网关 `/ws`（hello role=host）。
-3. 手机/PWA 打开 `https://console.example.com/` → 选择「云端」→ 填写网关地址（默认当前 HTTPS Origin）与 6 位配对码、设备名称 → 配对。网关消费一次性配对码（5 分钟 TTL、每个 IP 每分钟最多 10 次尝试），签发 2 小时有效的客户端 Bearer 令牌。
-4. 配对成功后 PWA 自动连接 `/ws` 并拉取 bootstrap；`hello.ok` 后状态变为在线。配对码过期后不会自动轮换，需等待 Host 重新生成新码（重启 Host 或过期后再次生成）并从日志或 `pairing.json` 获取；客户端令牌过期/失效时用最新有效配对码重新配对即可。
+3. 手机/PWA 打开 `https://console.example.com/` → 选择「云端」→ 填写网关地址（默认当前 HTTPS Origin）与 6 位配对码、设备名称 → 配对。网关消费一次性配对码（5 分钟 TTL、每个 IP 每分钟最多 10 次尝试），签发长期设备凭据（默认 90 天，记录设备名称、配对时间 `pairedAt`、最近活跃 `lastSeenAt` 并持久化到 `devices` 表；`token` 仍为 Bearer 形式）。
+4. 配对成功后 PWA 自动连接 `/ws` 并拉取 bootstrap；`hello.ok` 会返回当前设备信息。凭据滑动续期：每次 WS `hello` 或 `POST /api/auth/refresh`（移动端页面回到前台时调用）都会把 `expiresAt` 顺延一个 TTL，同一设备重连自动恢复，无需重复配对；网关 memory 状态重启也不会丢失设备凭据。配对码过期后不会自动轮换，需等待 Host 重新生成新码（重启 Host 或过期后再次生成）并从日志或 `pairing.json` 获取；仅当设备被移除/撤销、凭据过期或网关数据被清空时才需重新配对。
 5. 若网关未设置 `GATEWAY_ENROLL_SECRET`（仅建议本地调试），Host 可不带密钥注册；生产必须同时设置两端的 enroll secret。
 
 ### 6.4 云端断开开关与安全边界
 
-- **PWA 端断开开关**：顶部连接状态胶囊 → 连接详情弹窗 → 「解除配对并退出」（本机模式为「断开连接」）。会断开 WebSocket、清除 IndexedDB 中加密保存的云端令牌并将模式重置为未配对；离线缓存仍保留在 IndexedDB（可在浏览器站点数据中清除）。该按钮只在本地清除凭据，不会调用服务端撤销，如需让服务端令牌立刻失效，可在持有令牌时调用 `POST /api/auth/revoke`（Bearer），否则令牌最多 2 小时后自然过期。
+- **PWA 端断开开关**：顶部连接状态胶囊 → 连接详情弹窗 → 「解除配对并退出」（本机模式为「断开连接」）。云端模式下会先调用 `POST /api/auth/revoke` 撤销服务端设备凭据（网关关闭该设备在线连接并广播 `device_revoked`），再断开 WebSocket、清除 IndexedDB 中加密保存的云端凭据并将模式重置为未配对；本机模式仅断开并清理本地凭据。离线缓存仍保留在 IndexedDB（可在浏览器站点数据中清除）。
+- **设备列表与移除**：桌面 APP「已连接设备」卡片（网关模式）通过本地网关 `GET /api/devices`（本地 token 鉴权，代理到云端 `GET /api/host/devices`）展示设备名称、配对时间、最近活跃与在线状态；点击移除会调用 `DELETE /api/devices/:deviceId` → 云端 `DELETE /api/host/devices/:deviceId`。移除后该设备 token 立即失效、在线 WS 关闭并收到 `device revoked`（4003）明确通知，其他网关实例通过 relay 收到 `device_revoked` 后同样断开并通知；移动端回到配对页提示「此设备已被移除，配对凭据已失效，请重新配对」。也可直接带 hostToken 调用云端接口（`GET /api/host/devices`、`DELETE /api/host/devices/:deviceId`）。
 - **Host 端停止出站**：停止服务（`systemctl --user stop agent-console-host` / `launchctl bootout ...` / 停止 WSL 内服务），或删除 `<dataDir>/cloud-credentials.json` 后重启以重新注册。若怀疑泄露，轮换 `GATEWAY_ENROLL_SECRET` 并重启网关+重新注册 Host；也可通过管理员接口吊销主机：先设置 `GATEWAY_ADMIN_TOKEN`，再调用 `POST /api/hosts/:hostId/revoke` 并带上 `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`（未配置时返回 403 `invalid_command`，缺少/错误凭证返回 401 `auth_expired`，主机不存在返回 404）。管理员接口运行时立即生效，无需重启网关：持久化 `hosts.revoked_at`、关闭该 Host 连接并发送 `host_revoked`（WS close 4003 reason `host revoked`）、通知宿主端停止重试并进入 `auth_error`；向持有该主机的客户端连接发送 `host_revoked`（错误 details 含 hostId），若令牌仅剩被吊销主机则立即关闭该连接（4003），并通过 relay 广播 `host_revoked` 使其他网关实例同样通知其本地客户端；`/api/me`、`/api/hosts`、bootstrap/resync 与命令路由过滤已吊销主机，新配对返回 403 `host_revoked`。若绕过 API 直接在数据库更新 `hosts.revoked_at`，也无需重启即可收敛：各网关在 Host 消息与心跳 tick 中检查 `revokedAt`，最迟一个心跳周期内断开该 Host 并广播/通知客户端；若主机已离线，则客户端在后续 API、命令或重连时按持久化状态过滤收敛。
 - **仅出站**：Host 不开放任何公网入站端口；手机也只主动发起 HTTPS/WSS 出站连接。云端与 Host 之间由 Host 主动连接建立通道，网关不需要回连 Host。
 - **密钥存储**：Host 端 `cloud-credentials.json`、`pairing.json` 权限 `0600`；PWA 端令牌通过 WebCrypto AES-GCM 256 加密后存入 IndexedDB，密钥为不可导出的 `CryptoKey`，`localStorage` 仅保存非敏感设置（模式、URL、设备名、clientId），不落明文 token。
-- **自动锁定**：PWA 进入后台 ≥ 5 分钟返回时自动锁定并清除云端凭据（需重新配对）；< 5 分钟返回会自动 reconnect/resync。该逻辑在支持 Page Visibility 的移动浏览器中生效。
+- **长期连接与凭据续期**：移动端 PWA 已取消后台 ≥ 5 分钟自动清除本地配对凭据的逻辑；设备凭据默认 90 天并在连接/前台刷新时滑动续期。回到前台或重新打开 PWA 时会自动 `refreshSession()` 并恢复连接/resync；只有手动「解除配对并退出」或桌面端移除设备才会清除本地凭据。
 - **审批安全**：高危命令（如 `rm -rf` 类）审批在 PWA 中进入全屏红色确认页（`role="dialog" aria-modal="true"`）展示命令原文，必须长按确认按钮 1.5 秒（环形进度走完）才发送批准，松手/移出/取消即中止；审批内容 revision 变化会强制重新核对；高危不支持「总是允许」。审批默认 8 分钟过期，批准/拒绝带 `expectedRevision` 防竞态。低/中风险审批获得「总是允许」后可在会话页或连接详情弹窗查看允许规则，并看到有效期倒计时/已撤销/已过期状态，对 active 规则可点击撤销。
 - **其他**：配对码一次性且短时有效；网关按 IP 限流配对与按客户端限流命令；生产必须启用 HTTPS，避免在不可信网络使用自签 HTTP 或把 Host 8787 暴露公网；不要让 Agent 账号凭据经过本系统，CLI 登录态保存在使用者本机。
 
@@ -414,7 +418,7 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
    - 安装要求 HTTPS 安全上下文与 Service Worker 正常注册；`manifest.webmanifest` 已声明 standalone、竖屏与 192/512 图标。
 4. 离线与更新：Service Worker 预缓存应用外壳（`/`、`/index.html`、`/styles.css`、`/app.js`、`/ui-logic.js`、`/credential-store.js`、manifest、图标）；不缓存 `/api/`、`/ws`、`/healthz`；`/sdk/core-sdk.js` 采用网络优先并回退缓存；导航请求网络优先回退 `index.html`。若更新后页面仍显示旧版，刷新或清除站点数据/重装 PWA。
 5. 本地模式注意：Host 默认静态目录是 debug-web，启用移动端页面需 `AGENT_CONSOLE_STATIC_DIR=<repo>/skins/mobile-web/public` 并先 `pnpm build`（生成 `/sdk/core-sdk.js`）。本地网关会校验本地 token（启动时使用 `AGENT_CONSOLE_LOCAL_TOKEN`，未设置则每次启动随机生成；无论固定或随机都会把当前 token 写入 `<dataDir>/local-token` mode 0600，固定值不自动轮换，随机值重启后变化）：HTML 页面注入同值 `<meta name="agent-console-local-token">`，`/api/probes`、`/api/bootstrap`、`/api/resync` 与 `/ws` 需 Bearer / `x-agent-console-token` / `?token=`，`/api/health` 与静态资源无需 token；同时校验 Host 头（仅 localhost/回环/绑定地址/`AGENT_CONSOLE_ALLOWED_ORIGINS` 主机名）与 Origin（同源或 allowed origins）。若通过 HTTPS 反向代理访问，必须把代理域名加入 `AGENT_CONSOLE_ALLOWED_ORIGINS`，否则请求 403；HTTP 非安全上下文下 PWA 不会注册 SW 且凭据仅内存保存；仅限本机/可信内网调试，勿暴露 8787 公网。
-6. 功能与安全边界：PWA 只展示网关返回的状态与能力，不包含任何 Agent CLI 登录流程；高危审批保护见 6.4；自动锁 5 分钟；断网时显示离线提示与手动重试按钮，不会在后台偷偷发送命令。
+6. 功能与安全边界：PWA 只展示网关返回的状态与能力，不包含任何 Agent CLI 登录流程；高危审批保护见 6.4；长期设备凭据默认 90 天并自动滑动续期，不再因后台 5 分钟自动清除；断网时显示离线提示与手动重试按钮，不会在后台偷偷发送命令。
 
 ## 8. 扩容到 2–3 台 4C8G 网关
 
@@ -474,19 +478,37 @@ macOS 可能要求终端/守护进程对项目目录具备完全磁盘访问权�
 
 通用原则：先备份数据库与 Host 数据目录；协议版本固定 v1，不兼容版本会返回 `protocol_mismatch` 而非静默降级，尽量保持网关、Host、PWA 同版本发布。
 
-Docker Compose：
+Docker Compose（保留现有 `postgres-data` / `redis-data` 卷，不执行 `down -v`）：
 
 ```bash
-git fetch --tags && git checkout <目标版本/提交>
+# 1. 备份（建议在升级前执行，见 9.1）
+mkdir -p backups
+docker compose exec -T postgres pg_dump -U agent_console agent_console | gzip > backups/agent-console-$(date +%F-%H%M).sql.gz
 cp .env .env.bak
-# 备份 PostgreSQL（见 9.1）
+
+# 2. 拉取新代码并检查 .env
+git fetch origin && git checkout <目标版本/提交>
+# 如 .env 中仍有旧的 GATEWAY_CLIENT_TOKEN_TTL_MS=7200000，请删除，或显式设置：
+#   GATEWAY_DEVICE_TTL_MS=7776000000   # 90 天；其余 env 保持不变（GATEWAY_ENROLL_SECRET、POSTGRES_PASSWORD、GATEWAY_DOMAIN 等）
+# 取消注释/确认持久化：Compose 已强制 GATEWAY_STATE=redis、GATEWAY_DB=postgres、GATEWAY_TRUST_PROXY=1。
+
+# 3. 重新构建网关镜像并只重建网关（保留卷）
 docker compose build gateway
 docker compose up -d --no-deps gateway caddy
+
+# 4. 启动时自动迁移：网关 init 会幂等创建 devices 表（不会改动既有 hosts/sessions 数据）
+#    如需手工确认/执行：docker compose exec -T postgres psql -U agent_console agent_console -f - < packages/gateway/migrations/002_devices.sql
 docker compose ps
-curl -fsS https://console.example.com/healthz
+docker compose logs --tail=100 gateway
+curl -fsS https://<你的域名>/healthz
+docker compose exec -T postgres psql -U agent_console agent_console -c "\d devices"
 ```
 
-- Host Agent 升级：停止服务 → `git pull && pnpm install --frozen-lockfile && pnpm build` → 启动并检查日志（`cloud-credentials.json` 会保留 hostToken；若网关轮换了数据/密钥需重新配对）。
+- **需要设置/调整的环境变量**：`GATEWAY_DEVICE_TTL_MS`（可选，默认 90 天；若旧 `.env` 保留了 `GATEWAY_CLIENT_TOKEN_TTL_MS=7200000` 会被当作回退值，必须删除或显式覆盖）；其余保持原有 `GATEWAY_ENROLL_SECRET`、`GATEWAY_DOMAIN`、`POSTGRES_PASSWORD` 等不变。`GATEWAY_DB=postgres`、`GATEWAY_STATE=redis` 由 Compose 自动覆盖。
+- **老 token 如何处理**：升级后无需停机清库。已有主机注册（`hosts`、`sessions` 等）完整保留，Host 继续使用本机 `cloud-credentials.json` 中的 hostToken，无需重新注册或重新配对。旧的客户端令牌若仍在 Redis 状态中（Compose 默认 `GATEWAY_STATE=redis`，卷保留即仍有效），升级后的网关在首次鉴权（WS `hello`、`/api/me`、`/api/auth/refresh`、bootstrap/resync）时会自动将其迁移为持久化 `devices` 记录并删除 Redis 中的旧令牌映射，随后即按长期设备凭据（默认 90 天、滑动续期）工作，手机端不需要重新配对。若移动端此前只在内存状态（`GATEWAY_STATE=memory` 且网关进程已重启）持有令牌、旧令牌已过期/被撤销、Redis 数据被清空且未迁移，或设备已被移除，则该令牌无法恢复，需要用最新 6 位配对码重新配对。
+- **是否需要重新配对**：正常保留 Postgres/Redis 卷升级时，**手机端不需要重新配对**，桌面端也无需重新连接；仅上述旧令牌已丢失/过期/被移除的情况需要重新配对。
+- **桌面 APP**：设备列表与移除功能位于桌面端代码中，需要在 Mac 上重新执行构建/打包（例如 `pnpm --filter @agent-console/desktop ...` 或按 `docs/desktop-app.md` 的本地构建步骤生成安装包）并覆盖安装正在使用的本地打包版本，然后重启桌面 APP；Host Agent 与移动端静态资源随新网关镜像/新构建更新。
+- Host Agent 升级：停止服务 → `git pull && pnpm install --frozen-lockfile && pnpm build` → 启动并检查日志（`cloud-credentials.json` 会保留 hostToken；若网关轮换了数据/密钥需重新配对）。Host 新增了 `/api/devices` 本地代理；旧 Host 即使不升级也不影响云端设备凭据与移动端长期连接，但桌面端设备列表需要新版 Host Agent。
 - PWA 静态资源由网关镜像内置，升级网关即更新；浏览器端 Service Worker 缓存版本为 `agent-console-shell-v1`，如涉及外壳文件变更需在后续版本中提升缓存名，升级后刷新/重装 PWA。
 - 回滚：
   - 应用回滚：切回上一个 Git 提交（或重新构建上一个镜像 tag）并重启网关/Host；
@@ -505,9 +527,9 @@ curl -fsS https://console.example.com/healthz
 | 手机页面空白或提示「未能加载 core-sdk」 | 确认已执行 `pnpm build`（生成 `packages/core-sdk/dist/browser/core-sdk.js`）或使用完整镜像；直接访问 `/sdk/core-sdk.js` 看是否 404 及提示文案；Host 本地模式检查 `AGENT_CONSOLE_SDK_BUNDLE`。 |
 | PWA 无法安装 / 离线不可用 | 必须 HTTPS 且证书受信任（自签不行）；Chrome/Safari 支持 Service Worker；检查 `/manifest.webmanifest` 与 `/sw.js` 可访问；清除旧站点数据或重装。 |
 | 手机端频繁掉线重连 | 反向代理 WS 读超时过短或中间设备断开长连接；调大 `proxy_read_timeout`、启用 TCP keepalive；心跳默认 20s，3 个周期无响应会主动重连；移动网络切换后返回页面会触发 resume 重同步。 |
-| 令牌过期/被强制重新配对 | 客户端令牌 TTL 默认 2 小时；带加密凭据自动恢复，失配或过期会回到连接页（提示配对失效），用最新配对码重连即可；如刚执行过撤销/断开开关属预期。 |
+| 令牌过期/设备被移除而重新配对 | 长期设备凭据默认 90 天并在 WS 连接/前台刷新时滑动续期，正常长期使用不会因 2 小时过期；设备凭据持久化在 SQLite/PostgreSQL，网关 memory 状态重启不会丢失。仅在设备被桌面端/接口移除、手动解除配对、凭据过期或网关持久库被清空时需用最新配对码重新配对；若刚执行过撤销/断开开关属预期。 |
 | 审批按钮点不动/提示冲突 | 审批可能已过期（默认 8 分钟）或被其他端更新（revision 变化/`approval_conflict`），页面会刷新最新审批内容；高危需连续长按 1.5s，提前松开不会发送。 |
-| 数据库迁移失败 | `psql "$DATABASE_URL" -f packages/gateway/migrations/001_init.sql` 查看具体报错；确认数据库用户有建表权限；检查磁盘空间。 |
+| 数据库迁移失败 | 确认已按顺序执行 `packages/gateway/migrations/001_init.sql` 与 `002_devices.sql`（或依赖启动时自动建表）；查看具体报错；确认数据库用户有建表权限；升级前已做备份时可先恢复再重试。 |
 | Host 报「宿主已有实例在运行」 | 确认持锁进程是否仍存活（`ps -p <pid>`）；若进程已退出，Host 启动时会自动接管陈旧锁并恢复并发新锁，无需手工删除；若锁文件损坏也会被替换。仅在确认无存活实例但仍无法启动时检查 `<dataDir>/host.lock.json` 内容与权限后手工清理。 |
 | Docker 构建时锁文件/依赖报错 | 在仓库根目录执行 `pnpm install` 更新 `pnpm-lock.yaml` 后再构建；确认 Docker 网络可访问 npm registry；Node 镜像需 22+。 |
 | Host 本地 PWA 打开正常但云端模式不行 | 检查 `AGENT_CONSOLE_GATEWAY_URL` 是否指向 HTTPS 域名而不是本机 8787；确认 Host 已打印 `已连接网关`；网关 `/healthz` 的 `hostsConnected` 应 ≥1。 |

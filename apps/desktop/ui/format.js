@@ -125,3 +125,28 @@ export function describeGatewaySummary(config) {
   }
   return "本地模式（仅本机 127.0.0.1 访问）";
 }
+
+export function formatDeviceTime(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "-";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function describeDevice(device) {
+  if (!device || !device.deviceId) {
+    return { name: "未知设备", statusLabel: "离线", tone: "offline", pairedAt: "-", lastSeenAt: "-" };
+  }
+  const name =
+    String(device.clientName || "").trim() || String(device.clientId || "").trim() || device.deviceId;
+  return {
+    name,
+    id: device.deviceId,
+    statusLabel: device.online ? "在线" : "离线",
+    tone: device.online ? "online" : "offline",
+    pairedAt: formatDeviceTime(device.pairedAt),
+    lastSeenAt: formatDeviceTime(device.lastSeenAt),
+  };
+}

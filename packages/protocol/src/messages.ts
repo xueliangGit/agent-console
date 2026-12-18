@@ -32,6 +32,18 @@ export const HelloPayloadSchema = z.object({
 });
 export type HelloPayload = z.infer<typeof HelloPayloadSchema>;
 
+export const DeviceInfoSchema = z.object({
+  deviceId: z.string().min(1),
+  clientId: z.string().optional(),
+  clientName: z.string().nullable().optional(),
+  pairedAt: z.number().int().nonnegative().optional(),
+  lastSeenAt: z.number().int().nonnegative().optional(),
+  expiresAt: z.number().int().nonnegative().optional(),
+  online: z.boolean().optional(),
+  hostIds: z.array(z.string()).optional(),
+});
+export type DeviceInfo = z.infer<typeof DeviceInfoSchema>;
+
 export const HelloOkPayloadSchema = z.object({
   protocolVersion: z.literal(PROTOCOL_VERSION),
   hostId: z.string().optional(),
@@ -42,6 +54,7 @@ export const HelloOkPayloadSchema = z.object({
   resume: z.boolean().optional(),
   replay: z.record(z.number().int().nonnegative()).optional(),
   snapshot: BootstrapSnapshotSchema.optional(),
+  device: DeviceInfoSchema.optional(),
 });
 export type HelloOkPayload = z.infer<typeof HelloOkPayloadSchema>;
 

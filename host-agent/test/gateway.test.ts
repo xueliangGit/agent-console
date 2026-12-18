@@ -45,6 +45,10 @@ async function startGateway(
     homeDir?: string;
     localSessionsScanner?: (options: LocalSessionScanOptions) => Promise<LocalSessionScanResult>;
     externalSessionOverlay?: () => LocalExternalSessionOverlay[];
+    remoteDevices?: {
+      listDevices: () => Promise<unknown[]>;
+      revokeDevice: (deviceId: string) => Promise<{ ok: boolean; deviceId?: string; revokedAt?: number }>;
+    };
   },
 ) {
   const adapter = new FakeAdapter();
@@ -66,6 +70,7 @@ async function startGateway(
     homeDir: opts?.homeDir,
     localSessionsScanner: opts?.localSessionsScanner,
     externalSessionOverlay: opts?.externalSessionOverlay,
+    remoteDevices: opts?.remoteDevices,
   });
   gateways.push(gateway);
   const info = await gateway.start();
@@ -635,6 +640,112 @@ describe("LocalGateway", () => {
     );
     expect(html).not.toContain(token);
     expect(html).not.toContain("<script>alert");
+  });
+
+  it("proxies device list and revocation with local token auth", async () => {
+    const devices = [
+      {
+        deviceId: "dev_1",
+        clientId: "cid-1",
+        clientName: "iPhone",
+        pairedAt: 100,
+        lastSeenAt: 200,
+        expiresAt: 300,
+        online: true,
+      },
+    ];
+    const revoked: string[] = [];
+    const { info } = await startGateway(5000, {
+      remoteDevices: {
+        listDevices: async () => devices,
+        revokeDevice: async (deviceId) => {
+          revoked.push(deviceId);
+          return { ok: true, deviceId, revokedAt: 123 };
+        },
+      },
+    });
+
+    const unauthorized = await fetch(`${info.url}/api/devices`);
+    expect(unauthorized.status).toBe(401);
+    const unauthorizedDelete = await fetch(`${info.url}/api/devices/dev_1`, { method: "DELETE" });
+    expect(unauthorizedDelete.status).toBe(401);
+
+    const list = await fetch(`${info.url}/api/devices`, {
+      headers: authHeaders(info.token),
+    });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toEqual({ devices });
+
+    const del = await fetch(`${info.url}/api/devices/dev_1`, {
+      method: "DELETE",
+      headers: authHeaders(info.token),
+    });
+    expect(del.status).toBe(200);
+    expect(await del.json()).toEqual({ ok: true, deviceId: "dev_1", revokedAt: 123 });
+    expect(revoked).toEqual(["dev_1"]);
+
+    const malformed = await fetch(`${info.url}/api/devices/`, {
+      method: "DELETE",
+      headers: authHeaders(info.token),
+    });
+    expect(malformed.status).toBe(400);
+
+    const preflight = await fetch(`${info.url}/api/devices/dev_1`, {
+      method: "OPTIONS",
+      headers: { origin: info.url },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-methods")).toContain("DELETE");
+  });
+
+  it("returns 503 for device APIs when cloud link is not configured and maps upstream errors", async () => {
+    const { info } = await startGateway();
+    const unconfigured = await fetch(`${info.url}/api/devices`, {
+      headers: authHeaders(info.token),
+    });
+    expect(unconfigured.status).toBe(503);
+    const unconfiguredDelete = await fetch(`${info.url}/api/devices/dev_1`, {
+      method: "DELETE",
+      headers: authHeaders(info.token),
+    });
+    expect(unconfiguredDelete.status).toBe(503);
+
+    const { core, dir: coreDir, db } = createCore();
+    dirs.push(coreDir);
+    cores.push(core);
+    const gateway = new LocalGateway({
+      core,
+      host: "127.0.0.1",
+      port: 0,
+      heartbeatIntervalMs: 5000,
+      heartbeatJitterMs: 0,
+      remoteDevices: {
+        listDevices: async () => {
+          const err = new Error("上游异常") as Error & { status?: number };
+          err.status = 502;
+          throw err;
+        },
+        revokeDevice: async () => {
+          const err = new Error("设备不存在") as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        },
+      },
+    });
+    gateways.push(gateway);
+    const failing = await gateway.start();
+    const listErr = await fetch(`${failing.url}/api/devices`, {
+      headers: authHeaders(failing.token),
+    });
+    expect(listErr.status).toBe(502);
+    expect(await listErr.json()).toEqual({ error: "上游异常" });
+    const delErr = await fetch(`${failing.url}/api/devices/dev_missing`, {
+      method: "DELETE",
+      headers: authHeaders(failing.token),
+    });
+    expect(delErr.status).toBe(404);
+    expect(await delErr.json()).toEqual({ error: "设备不存在" });
+    await db.close();
   });
 
   it("sends heartbeat pings and closes silent clients", async () => {

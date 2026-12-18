@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { AllowRule, Approval, Session } from "@agent-console/protocol";
 import { SQLITE_SCHEMA_SQL } from "./schema.js";
-import type { AuditRecord, HostRecordStatus, PersistedHost, PersistentStore } from "./types.js";
+import type { AuditRecord, HostRecordStatus, PersistedDevice, PersistedHost, PersistentStore } from "./types.js";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
@@ -217,6 +217,82 @@ export class SqlitePersistentStore implements PersistentStore {
           .all(...hostIds) as Row[])
       : (this.db.prepare("SELECT json FROM allow_rules ORDER BY created_at ASC").all() as Row[]);
     return rows.map((r) => parseJson<AllowRule>(r.json));
+  }
+
+  private rowToDevice(row: Row): PersistedDevice {
+    return {
+      deviceId: String(row.device_id),
+      clientId: String(row.client_id),
+      clientName: row.client_name == null ? null : String(row.client_name),
+      tokenHash: String(row.token_hash),
+      hostIds: parseJson<string[]>(row.host_ids),
+      pairedAt: Number(row.paired_at),
+      lastSeenAt: Number(row.last_seen_at),
+      expiresAt: Number(row.expires_at),
+      revokedAt: row.revoked_at == null ? null : Number(row.revoked_at),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  async saveDevice(device: PersistedDevice): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO devices(device_id, client_id, client_name, token_hash, host_ids, paired_at, last_seen_at, expires_at, revoked_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device_id) DO UPDATE SET
+           client_id = excluded.client_id, client_name = excluded.client_name, token_hash = excluded.token_hash,
+           host_ids = excluded.host_ids, paired_at = excluded.paired_at, last_seen_at = excluded.last_seen_at,
+           expires_at = excluded.expires_at, revoked_at = excluded.revoked_at, updated_at = excluded.updated_at`,
+      )
+      .run(
+        device.deviceId,
+        device.clientId,
+        device.clientName ?? null,
+        device.tokenHash,
+        JSON.stringify(device.hostIds),
+        device.pairedAt,
+        device.lastSeenAt,
+        device.expiresAt,
+        device.revokedAt ?? null,
+        device.createdAt,
+        device.updatedAt,
+      );
+  }
+
+  async getDevice(deviceId: string): Promise<PersistedDevice | null> {
+    const row = this.db.prepare("SELECT * FROM devices WHERE device_id = ?").get(deviceId) as Row | undefined;
+    return row ? this.rowToDevice(row) : null;
+  }
+
+  async findDeviceByTokenHash(tokenHash: string): Promise<PersistedDevice | null> {
+    const row = this.db.prepare("SELECT * FROM devices WHERE token_hash = ?").get(tokenHash) as Row | undefined;
+    return row ? this.rowToDevice(row) : null;
+  }
+
+  async listDevices(hostId?: string): Promise<PersistedDevice[]> {
+    const rows = this.db
+      .prepare("SELECT * FROM devices ORDER BY last_seen_at DESC, paired_at DESC")
+      .all() as Row[];
+    return rows
+      .map((r) => this.rowToDevice(r))
+      .filter((d) => !hostId || d.hostIds.includes(hostId));
+  }
+
+  async revokeDevice(deviceId: string, revokedAt: number): Promise<void> {
+    this.db
+      .prepare(
+        `UPDATE devices SET revoked_at = COALESCE(revoked_at, ?), updated_at = ? WHERE device_id = ?`,
+      )
+      .run(revokedAt, Date.now(), deviceId);
+  }
+
+  async touchDevice(deviceId: string, lastSeenAt: number, expiresAt?: number): Promise<void> {
+    this.db
+      .prepare(
+        `UPDATE devices SET last_seen_at = ?, expires_at = COALESCE(?, expires_at), updated_at = ? WHERE device_id = ?`,
+      )
+      .run(lastSeenAt, expiresAt ?? null, Date.now(), deviceId);
   }
 
   async appendAudit(record: AuditRecord): Promise<void> {

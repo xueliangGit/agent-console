@@ -20,6 +20,20 @@ export interface PersistedHost {
   updatedAt: number;
 }
 
+export interface PersistedDevice {
+  deviceId: string;
+  clientId: string;
+  clientName?: string | null;
+  tokenHash: string;
+  hostIds: string[];
+  pairedAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  revokedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface AuditRecord {
   ts: number;
   actor: string;
@@ -45,6 +59,12 @@ export interface PersistentStore {
   listApprovals(hostIds?: string[]): Promise<Approval[]>;
   saveAllowRule(rule: AllowRule, hostId?: string | null): Promise<void>;
   listAllowRules(hostIds?: string[]): Promise<AllowRule[]>;
+  saveDevice(device: PersistedDevice): Promise<void>;
+  getDevice(deviceId: string): Promise<PersistedDevice | null>;
+  findDeviceByTokenHash(tokenHash: string): Promise<PersistedDevice | null>;
+  listDevices(hostId?: string): Promise<PersistedDevice[]>;
+  revokeDevice(deviceId: string, revokedAt: number): Promise<void>;
+  touchDevice(deviceId: string, lastSeenAt: number, expiresAt?: number): Promise<void>;
   appendAudit(record: AuditRecord): Promise<void>;
   listAudit(limit?: number): Promise<AuditRecord[]>;
 }

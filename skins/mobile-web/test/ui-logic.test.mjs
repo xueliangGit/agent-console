@@ -19,6 +19,7 @@ import {
   createLongPressMachine,
   escapeHtml,
   formatCountdown,
+  formatDeviceTime,
   highRiskModalHtml,
   hostStatusLabel,
   isApprovalExpired,
@@ -469,6 +470,36 @@ test("mobile app restores token expiry, clears stale errors and wires rule revok
   assert.match(app, /addEventListener\(\s*"wheel"/);
   assert.match(app, /messageFollow\.following/);
   assert.doesNotMatch(app, /messagesEl\.innerHTML\s*=\s*[\s\S]{0,120}messages\.map/);
+});
+
+test("mobile app keeps credentials in background, shows current device and revokes on logout", () => {
+  const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  assert.doesNotMatch(app, /lockApp/);
+  assert.doesNotMatch(app, /hiddenAt/);
+  assert.doesNotMatch(app, /后台超过 5 分钟/);
+  assert.match(app, /revokeSession/);
+  assert.match(app, /deviceId/);
+  assert.match(app, /当前设备/);
+  assert.match(app, /formatDeviceTime\(device\.pairedAt\)/);
+  assert.match(app, /formatDeviceTime\(device\.lastSeenAt\)/);
+  assert.match(app, /refreshSession/);
+  const modalFn = app.slice(
+    app.indexOf("function connectionModalHtml"),
+    app.indexOf("function adapterChoices"),
+  );
+  assert.match(modalFn, /当前设备/);
+  assert.match(modalFn, /配对时间/);
+  assert.match(modalFn, /最近活跃/);
+  assert.match(modalFn, /解除配对并退出/);
+  assert.match(app, /creds\.deviceId/);
+  assert.match(app, /pair\.device\?\.pairedAt/);
+});
+
+test("formatDeviceTime formats device timestamps", () => {
+  const ts = new Date(2026, 0, 2, 3, 4, 5).getTime();
+  assert.equal(formatDeviceTime(ts), "2026-01-02 03:04");
+  assert.equal(formatDeviceTime(0), "-");
+  assert.equal(formatDeviceTime(null), "-");
 });
 
 test("long press machine requires full duration and cancels on release", () => {

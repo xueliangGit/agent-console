@@ -6,6 +6,9 @@ export interface ClientTokenInfo {
   hostIds: string[];
   createdAt: number;
   expiresAt: number;
+  deviceId?: string;
+  pairedAt?: number;
+  lastSeenAt?: number;
 }
 
 export interface SessionRingResult {
