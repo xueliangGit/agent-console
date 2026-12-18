@@ -24,38 +24,112 @@
 
   <div id="notice" class="notice hidden"></div>
 
-  <main class="overview-view" id="overview-view">
-    <div class="overview-toolbar">
-      <div class="overview-title-row">
-        <h1>中控台 / 总览</h1>
-        <button type="button" class="ghost" data-action="refresh-overview">刷新</button>
+  <main class="overview-view dashboard-view" id="overview-view">
+    <header class="dashboard-header">
+      <div class="dashboard-heading">
+        <div class="dashboard-kicker">AGENT CONSOLE · CONTROL CENTER</div>
+        <h1 class="dashboard-title">中控大屏</h1>
+        <p class="dashboard-subtitle muted">实时会话态势、审批队列、Host 与设备在线状态</p>
       </div>
-      <div id="overview-summary" class="overview-summary"></div>
-      <div class="overview-filters">
-        <label>状态
-          <select id="overview-status-filter" aria-label="按状态筛选">
-            <option value="all">全部状态</option>
-            <option value="waiting_approval">等待审批</option>
-            <option value="running">运行中</option>
-            <option value="idle">空闲</option>
-            <option value="failed">失败</option>
-            <option value="unknown">未知</option>
-            <option value="stale">残留</option>
-          </select>
-        </label>
-        <label>CLI
-          <select id="overview-cli-filter" aria-label="按 CLI 筛选">
-            <option value="all">全部 CLI</option>
-          </select>
-        </label>
-        <label class="overview-search-label">搜索
-          <input id="overview-search" type="search" placeholder="按标题或 cwd 搜索" autocomplete="off" />
-        </label>
+      <div class="dashboard-header-side">
+        <div class="dashboard-live-stats">
+          <div class="dashboard-live-stat">
+            <span>在线主机</span>
+            <strong id="dashboard-online-hosts">0 / 0</strong>
+          </div>
+          <div class="dashboard-live-stat">
+            <span>在线设备</span>
+            <strong id="dashboard-device-online">0 / 0</strong>
+          </div>
+          <div class="dashboard-live-stat dashboard-clock-stat">
+            <span>实时时钟</span>
+            <strong id="dashboard-clock">--:--:--</strong>
+            <small id="dashboard-date"></small>
+          </div>
+        </div>
+        <div class="dashboard-actions">
+          <button type="button" class="ghost" data-action="refresh-overview">刷新</button>
+          <button type="button" class="primary dashboard-fullscreen-btn" id="dashboard-fullscreen-toggle" data-action="toggle-fullscreen" aria-pressed="false">全屏</button>
+        </div>
       </div>
-      <div id="overview-scan-meta" class="muted local-summary"></div>
+    </header>
+
+    <section id="overview-summary" class="overview-summary"></section>
+
+    <div class="dashboard-grid">
+      <div class="dashboard-main">
+        <section class="dashboard-panel status-panel">
+          <div class="dashboard-panel-head">
+            <div><span class="panel-kicker">STATUS</span><h2>状态分布</h2></div>
+            <span class="muted panel-note">Host + 本机发现</span>
+          </div>
+          <div id="overview-status-chart" class="dashboard-chart"></div>
+        </section>
+
+        <section class="dashboard-panel approvals-panel">
+          <div class="dashboard-panel-head">
+            <div><span class="panel-kicker">APPROVALS</span><h2>待审批队列</h2></div>
+            <span class="muted panel-note">高优先级命令与 AskUserQuestion 在线处理</span>
+          </div>
+          <div id="overview-approval-queue" class="approval-queue"></div>
+        </section>
+
+        <section class="dashboard-panel stream-panel">
+          <div class="overview-toolbar">
+            <div class="overview-title-row">
+              <div><span class="panel-kicker">SESSIONS</span><h2>会话列表</h2></div>
+            </div>
+            <div class="overview-filters">
+              <label>状态
+                <select id="overview-status-filter" aria-label="按状态筛选">
+                  <option value="all">全部状态</option>
+                  <option value="waiting_approval">等待审批</option>
+                  <option value="running">运行中</option>
+                  <option value="idle">空闲</option>
+                  <option value="failed">失败</option>
+                  <option value="unknown">未知</option>
+                  <option value="stale">残留</option>
+                </select>
+              </label>
+              <label>CLI
+                <select id="overview-cli-filter" aria-label="按 CLI 筛选">
+                  <option value="all">全部 CLI</option>
+                </select>
+              </label>
+              <label class="overview-search-label">搜索
+                <input id="overview-search" type="search" placeholder="按标题或 cwd 搜索" autocomplete="off" />
+              </label>
+            </div>
+            <div id="overview-scan-meta" class="muted local-summary"></div>
+          </div>
+          <div id="overview-list" class="overview-list"></div>
+          <div id="overview-load-more" class="local-load-more-wrap"></div>
+        </section>
+      </div>
+
+      <aside class="dashboard-side">
+        <section class="dashboard-panel cli-panel">
+          <div class="dashboard-panel-head">
+            <div><span class="panel-kicker">CLI MIX</span><h2>CLI 分布</h2></div>
+          </div>
+          <div id="overview-cli-chart" class="dashboard-chart"></div>
+        </section>
+
+        <section class="dashboard-panel hosts-panel">
+          <div class="dashboard-panel-head">
+            <div><span class="panel-kicker">FLEET</span><h2>Host / 设备在线</h2></div>
+          </div>
+          <div id="overview-hosts" class="hosts-list"></div>
+        </section>
+
+        <section class="dashboard-panel activity-panel">
+          <div class="dashboard-panel-head">
+            <div><span class="panel-kicker">LIVE FEED</span><h2>实时会话流水</h2></div>
+          </div>
+          <div id="overview-activity" class="activity-panel-body"></div>
+        </section>
+      </aside>
     </div>
-    <div id="overview-list" class="overview-list"></div>
-    <div id="overview-load-more" class="local-load-more-wrap"></div>
   </main>
 
   <main class="layout hidden" id="session-view">

@@ -5,6 +5,7 @@ import {
   approvalCardHtml,
   approvalSummaryText,
   buildAskUserAnswers,
+  buildDashboardActivity,
   buildEndedInfo,
   buildOverviewEntries,
   createThrottler,
@@ -19,10 +20,16 @@ import {
   localSessionCardHtml,
   localSessionCounts,
   messageStateLabel,
+  overviewActivityHtml,
+  overviewApprovalQueueHtml,
+  overviewCliChartHtml,
   overviewCliOptionsHtml,
   overviewCommunicationHint,
   overviewCounts,
   overviewEntryCardHtml,
+  overviewHostsHtml,
+  overviewInfraStats,
+  overviewStatusChartHtml,
   overviewSummaryHtml,
   paginateOverviewEntries,
   parseAskUserQuestion,
@@ -36,6 +43,9 @@ const state = {
   connected: false,
   hostId: null,
   host: null,
+  hosts: [],
+  devices: [],
+  devicesError: "",
   sessions: new Map(),
   approvals: new Map(),
   adapters: [],
@@ -190,11 +200,15 @@ async function handleMessage(msg) {
       await refreshProbes();
       await refreshLocalSessions(true);
       await refreshOverviewLocal(true);
+      await refreshDevices();
       if (!state.localRefreshTimer) {
         state.localRefreshTimer = setInterval(() => {
           if (state.connected && document.visibilityState !== "hidden") {
             void refreshLocalSessions(false);
-            if (state.view === "overview") void refreshOverviewLocal(false);
+            if (state.view === "overview") {
+              void refreshOverviewLocal(false);
+              void refreshDevices();
+            }
           }
         }, 15000);
       }
@@ -251,6 +265,7 @@ async function handleMessage(msg) {
 function applySnapshot(snap) {
   state.hostId = snap.host.hostId;
   state.host = snap.host;
+  state.hosts = Array.isArray(snap.hosts) && snap.hosts.length ? snap.hosts : [snap.host];
   state.sessions = new Map();
   for (const s of snap.hosts.flatMap((h) => h.sessions ?? [])) {
     state.sessions.set(s.sessionId, s);
@@ -436,6 +451,24 @@ async function refreshBootstrap() {
   } catch {
     // ignore
   }
+}
+
+async function refreshDevices() {
+  try {
+    const res = await fetch("/api/devices", { headers: authHeaders() });
+    if (!res.ok) {
+      state.devices = [];
+      state.devicesError = res.status === 503 ? "未连接云网关，暂无远程设备" : `设备列表不可用（HTTP ${res.status}）`;
+    } else {
+      const data = await res.json();
+      state.devices = Array.isArray(data.devices) ? data.devices : [];
+      state.devicesError = "";
+    }
+  } catch {
+    state.devices = [];
+    state.devicesError = "设备列表获取失败";
+  }
+  if (state.view === "overview") renderOverview();
 }
 
 async function refreshProbes() {
@@ -848,9 +881,38 @@ function renderOverview() {
   const summaryEl = $("overview-summary");
   const listEl = $("overview-list");
   if (!summaryEl || !listEl) return;
+  const now = Date.now();
   const entries = overviewHostEntries();
   const counts = computeOverviewCounts(entries);
+  const hosts = state.hosts.length ? state.hosts : state.host ? [state.host] : [];
+  const infra = overviewInfraStats({ hosts, devices: state.devices, connected: state.connected });
+
+  const onlineHostsEl = $("dashboard-online-hosts");
+  if (onlineHostsEl) onlineHostsEl.textContent = `${infra.onlineHosts} / ${infra.totalHosts}`;
+  const onlineDevicesEl = $("dashboard-device-online");
+  if (onlineDevicesEl) onlineDevicesEl.textContent = `${infra.onlineDevices} / ${infra.totalDevices}`;
+
   summaryEl.innerHTML = overviewSummaryHtml(counts);
+  const statusChartEl = $("overview-status-chart");
+  if (statusChartEl) statusChartEl.innerHTML = overviewStatusChartHtml(counts);
+  const cliChartEl = $("overview-cli-chart");
+  if (cliChartEl) cliChartEl.innerHTML = overviewCliChartHtml(counts);
+  const queueEl = $("overview-approval-queue");
+  if (queueEl) queueEl.innerHTML = overviewApprovalQueueHtml(entries, now);
+  const hostsEl = $("overview-hosts");
+  if (hostsEl) {
+    hostsEl.innerHTML = overviewHostsHtml({
+      hosts,
+      devices: state.devices,
+      devicesError: state.devicesError,
+      now,
+    });
+  }
+  const activityEl = $("overview-activity");
+  if (activityEl) {
+    const activities = buildDashboardActivity({ entries, events: state.events, limit: 14 });
+    activityEl.innerHTML = overviewActivityHtml(activities, now);
+  }
 
   const cliSelect = $("overview-cli-filter");
   if (cliSelect) {
@@ -913,8 +975,9 @@ function renderOverview() {
     listEl.innerHTML = `<div class="empty">没有符合条件的会话</div>`;
     return;
   }
-  const now = Date.now();
-  listEl.innerHTML = page.items.map((entry) => overviewEntryCardHtml(entry, now)).join("");
+  listEl.innerHTML = page.items
+    .map((entry) => overviewEntryCardHtml(entry, now, { showApprovals: false }))
+    .join("");
 }
 
 async function loadMoreOverview() {
@@ -1302,6 +1365,52 @@ function renderDetail() {
   }
 }
 
+function updateDashboardClock() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const clockEl = $("dashboard-clock");
+  if (clockEl) {
+    clockEl.textContent = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  }
+  const dateEl = $("dashboard-date");
+  if (dateEl) {
+    dateEl.textContent = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} 周${"日一二三四五六"[now.getDay()]}`;
+  }
+}
+
+function currentFullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function updateFullscreenUi() {
+  const active = Boolean(currentFullscreenElement());
+  document.documentElement.classList.toggle("dashboard-fullscreen", active);
+  const btn = $("dashboard-fullscreen-toggle");
+  if (btn) {
+    btn.textContent = active ? "退出全屏" : "全屏";
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+}
+
+async function toggleFullscreen() {
+  if (currentFullscreenElement()) {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit) await exit.call(document);
+  } else {
+    const root = document.documentElement;
+    const request = root.requestFullscreen || root.webkitRequestFullscreen;
+    if (!request) {
+      showNotice("当前环境不支持浏览器全屏 API", true);
+      return;
+    }
+    await request.call(root);
+  }
+  updateFullscreenUi();
+}
+
+document.addEventListener("fullscreenchange", updateFullscreenUi);
+document.addEventListener("webkitfullscreenchange", updateFullscreenUi);
+
 document.addEventListener("click", async (ev) => {
   const target = ev.target.closest("[data-action]");
   if (!target) return;
@@ -1323,8 +1432,11 @@ document.addEventListener("click", async (ev) => {
         }
         break;
       case "refresh-overview":
-        await Promise.all([refreshBootstrap(), refreshOverviewLocal(true), refreshLocalSessions(false)]);
+        await Promise.all([refreshBootstrap(), refreshOverviewLocal(true), refreshLocalSessions(false), refreshDevices()]);
         showNotice("总览已刷新");
+        break;
+      case "toggle-fullscreen":
+        await toggleFullscreen();
         break;
       case "load-more-overview":
         await loadMoreOverview();
@@ -1511,7 +1623,16 @@ document.addEventListener("focusout", (ev) => {
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey) && ev.target?.id === "msg-input") {
     document.querySelector('[data-action="send-message"]')?.click();
+    return;
   }
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  const target = ev.target instanceof Element ? ev.target : null;
+  if (!target) return;
+  if (target.closest("button, input, textarea, select, a")) return;
+  const opener = target.closest('[data-action="open-overview"]');
+  if (!opener) return;
+  ev.preventDefault();
+  void openOverviewEntry(opener);
 });
 
 const LAST_PROJECT_KEY = "agent-console.debug-web.lastProjectPath";
@@ -1576,4 +1697,7 @@ $("new-session-form").addEventListener("submit", async (ev) => {
 $("new-agent").addEventListener("change", updateAdapterHint);
 
 initNewProjectInput();
+updateDashboardClock();
+updateFullscreenUi();
+window.setInterval(updateDashboardClock, 1000);
 connect();

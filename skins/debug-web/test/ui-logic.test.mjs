@@ -10,6 +10,7 @@ import {
   approvalResultLabel,
   approvalSummaryText,
   buildAskUserAnswers,
+  buildDashboardActivity,
   buildEndedInfo,
   buildOverviewEntries,
   canResumeSession,
@@ -24,17 +25,27 @@ import {
   localSessionCardHtml,
   localSessionCounts,
   localStatusLabel,
+  collectDashboardApprovals,
   messageStateLabel,
+  overviewActivityHtml,
+  overviewApprovalQueueHtml,
+  overviewCliChartHtml,
   overviewCliOptionsHtml,
+  overviewCliStats,
   overviewCommunicationHint,
   overviewCounts,
   overviewEntryCardHtml,
+  overviewHostsHtml,
+  overviewInfraStats,
+  overviewStatusChartHtml,
+  overviewStatusStats,
   overviewSummaryHtml,
   paginateOverviewEntries,
   parseAskUserQuestion,
   resolveAskAnswer,
   resumeBlockedReason,
   sendBlockedReason,
+  sortDashboardApprovals,
   sortOverviewEntries,
 } from "../public/ui-logic.js";
 
@@ -948,6 +959,218 @@ describe("debug-web overview aggregation", () => {
   });
 });
 
+describe("debug-web dashboard stats and ordering", () => {
+  const now = 2_000_000_000_000;
+
+  it("computes status and CLI distributions and renders CSS visualizations", () => {
+    const counts = {
+      total: 4,
+      waiting_approval: 1,
+      running: 1,
+      idle: 1,
+      failed: 1,
+      unknown: 0,
+      stale: 0,
+      byCli: { claude: 3, codex: 1 },
+    };
+    const status = overviewStatusStats(counts);
+    assert.equal(status.total, 4);
+    const waiting = status.items.find((item) => item.key === "waiting_approval");
+    assert.equal(waiting.count, 1);
+    assert.equal(waiting.share, 25);
+    const statusHtml = overviewStatusChartHtml(counts);
+    assert.match(statusHtml, /conic-gradient/);
+    assert.match(statusHtml, /data-status="waiting_approval"/);
+    assert.match(statusHtml, /25\.0%/);
+    assert.match(statusHtml, /会话总数/);
+
+    const cli = overviewCliStats(counts);
+    assert.equal(cli.length, 2);
+    assert.equal(cli[0].cli, "claude");
+    assert.equal(cli[0].count, 3);
+    assert.equal(cli[0].width, 100);
+    assert.equal(cli[0].share, 75);
+    const cliHtml = overviewCliChartHtml(counts);
+    assert.match(cliHtml, /data-cli="claude"/);
+    assert.match(cliHtml, /Claude Code/);
+    assert.match(cliHtml, /width:100\.0%/);
+    assert.match(overviewCliChartHtml({ byCli: {} }), /暂无 CLI 分布数据/);
+  });
+
+  it("sorts and dedupes the prominent approval queue including AskUserQuestion", () => {
+    const entries = [
+      {
+        key: "host:s1",
+        kind: "host",
+        sessionId: "s1",
+        hostSessionId: "s1",
+        title: "高优任务",
+        cli: "claude",
+        pendingApprovals: [
+          {
+            approvalId: "a_low",
+            sessionId: "s1",
+            tool: "Bash",
+            command: "ls",
+            risk: "low",
+            status: "pending",
+            revision: 1,
+            expiresAt: now + 9000,
+            createdAt: now - 1000,
+          },
+        ],
+      },
+      {
+        key: "local:ext",
+        kind: "external",
+        sessionId: "s_ext",
+        hostSessionId: "s_ext",
+        title: "外部问答",
+        cli: "codex",
+        pendingApprovals: [
+          {
+            approvalId: "a_ask",
+            sessionId: "s_ext",
+            tool: "AskUserQuestion",
+            command: "选择环境？",
+            risk: "high",
+            status: "pending",
+            revision: 2,
+            expiresAt: now + 12000,
+            createdAt: now - 500,
+            questions: [{ question: "环境？", options: [{ label: "测试" }], multiSelect: false }],
+          },
+          {
+            approvalId: "a_medium",
+            sessionId: "s_ext",
+            tool: "Write",
+            command: "write file",
+            risk: "medium",
+            status: "pending",
+            revision: 1,
+            expiresAt: now + 3000,
+            createdAt: now - 800,
+          },
+          {
+            approvalId: "a_low",
+            sessionId: "s_ext",
+            tool: "Bash",
+            command: "dup",
+            risk: "low",
+            status: "pending",
+            revision: 1,
+            expiresAt: now + 1000,
+            createdAt: now - 100,
+          },
+        ],
+      },
+    ];
+    const sorted = sortDashboardApprovals(entries[0].pendingApprovals.concat(entries[1].pendingApprovals));
+    assert.deepEqual(
+      sorted.map((item) => item.approvalId),
+      ["a_ask", "a_medium", "a_low"],
+    );
+    const queue = collectDashboardApprovals(entries);
+    assert.equal(queue.length, 3);
+    assert.equal(queue[0].approvalId, "a_ask");
+    assert.equal(queue[0].entryTitle, "外部问答");
+    const html = overviewApprovalQueueHtml(entries, now);
+    assert.match(html, /data-approval-queue-item="a_ask"/);
+    assert.match(html, /risk-high/);
+    assert.match(html, /data-action="submit-answers"/);
+    assert.match(html, /data-session-id="s_ext"/);
+    assert.match(html, /外部问答/);
+    assert.match(overviewApprovalQueueHtml([], now), /当前无待审批/);
+  });
+
+  it("aggregates host and device online status and renders both lists", () => {
+    const hosts = [
+      {
+        hostId: "h1",
+        name: "build-1",
+        status: "online",
+        os: "linux",
+        arch: "x64",
+        lastSeenAt: now - 1000,
+        sessions: [{ sessionId: "s1" }],
+      },
+      { hostId: "h2", name: "build-2", status: "offline", os: "darwin", arch: "arm64", sessions: [] },
+    ];
+    const devices = [
+      { deviceId: "d1", clientName: "Phone", online: true, lastSeenAt: now - 2000 },
+      { deviceId: "d2", clientId: "ipad", online: false, lastSeenAt: now - 60000 },
+    ];
+    const stats = overviewInfraStats({ hosts, devices, connected: true });
+    assert.equal(stats.totalHosts, 2);
+    assert.equal(stats.onlineHosts, 1);
+    assert.equal(stats.totalDevices, 2);
+    assert.equal(stats.onlineDevices, 1);
+    const html = overviewHostsHtml({ hosts, devices, now });
+    assert.match(html, /data-host-id="h1"/);
+    assert.match(html, /build-1/);
+    assert.match(html, /linux\/x64/);
+    assert.match(html, /1 \/ 2 在线/);
+    assert.match(html, /Phone/);
+    assert.match(html, /data-device-id="d2"/);
+    const emptyDevices = overviewHostsHtml({ hosts, devices: [], devicesError: "未连接云网关，暂无远程设备", now });
+    assert.match(emptyDevices, /未连接云网关/);
+  });
+
+  it("builds recent activity from cross-session events and falls back to session updates", () => {
+    const entries = [
+      {
+        key: "host:s1",
+        kind: "host",
+        sessionId: "s1",
+        hostSessionId: "s1",
+        title: "alpha",
+        cli: "claude",
+        status: "running",
+        updatedAt: now - 5000,
+      },
+      {
+        key: "local:l1",
+        kind: "local",
+        sessionId: "l1",
+        localId: "l1",
+        title: "beta",
+        cli: "codex",
+        status: "idle",
+        updatedAt: now - 100,
+      },
+    ];
+    const events = new Map([
+      [
+        "s1",
+        [
+          { seq: 2, sessionId: "s1", type: "approval.requested", ts: now - 1000, payload: { approval: { tool: "Bash" } } },
+          { seq: 1, sessionId: "s1", type: "session.status", ts: now - 3000, payload: { status: "running" } },
+        ],
+      ],
+      [
+        "s2",
+        [{ seq: 5, sessionId: "s2", type: "message.final", ts: now - 500, payload: { content: "done result" } }],
+      ],
+    ]);
+    const activity = buildDashboardActivity({ entries, events, limit: 2 });
+    assert.equal(activity.length, 2);
+    assert.equal(activity[0].sessionId, "s2");
+    assert.match(activity[0].text, /消息完成：done result/);
+    assert.equal(activity[1].sessionId, "s1");
+    assert.equal(activity[1].title, "alpha");
+    assert.match(activity[1].text, /请求审批：Bash/);
+    const html = overviewActivityHtml(activity, now);
+    assert.match(html, /data-action="open-overview"/);
+    assert.match(html, /data-overview-kind="host"/);
+    assert.match(html, /消息完成/);
+
+    const fallback = buildDashboardActivity({ entries, events: new Map(), limit: 5 });
+    assert.equal(fallback[0].sessionId, "l1");
+    assert.match(fallback[0].text, /状态：空闲/);
+    assert.match(overviewActivityHtml([], now), /暂无会话活动/);
+  });
+});
+
 describe("debug-web overview UI wiring", () => {
   const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
   const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
@@ -980,6 +1203,52 @@ describe("debug-web overview UI wiring", () => {
     assert.match(app, /buildAskUserAnswers/);
     assert.match(app, /parseAskUserQuestion/);
     assert.match(app, /findApprovalById/);
+  });
+
+  it("renders the full-screen dashboard shell with charts, hosts, approvals and live activity", () => {
+    assert.match(html, /class="dashboard-title">中控大屏/);
+    assert.match(html, /id="dashboard-online-hosts"/);
+    assert.match(html, /id="dashboard-device-online"/);
+    assert.match(html, /id="dashboard-clock"/);
+    assert.match(html, /id="dashboard-date"/);
+    assert.match(html, /id="dashboard-fullscreen-toggle"/);
+    assert.match(html, /data-action="toggle-fullscreen"/);
+    assert.match(html, /id="overview-status-chart"/);
+    assert.match(html, /id="overview-cli-chart"/);
+    assert.match(html, /id="overview-approval-queue"/);
+    assert.match(html, /id="overview-hosts"/);
+    assert.match(html, /id="overview-activity"/);
+    assert.match(html, /Host \/ 设备在线/);
+    assert.match(html, /待审批队列/);
+    assert.match(html, /实时会话流水/);
+    assert.match(app, /overviewStatusChartHtml/);
+    assert.match(app, /overviewCliChartHtml/);
+    assert.match(app, /overviewApprovalQueueHtml/);
+    assert.match(app, /overviewHostsHtml/);
+    assert.match(app, /overviewInfraStats/);
+    assert.match(app, /overviewActivityHtml/);
+    assert.match(app, /buildDashboardActivity/);
+    assert.match(app, /refreshDevices/);
+    assert.match(app, /\/api\/devices/);
+    assert.match(app, /updateDashboardClock/);
+    assert.match(app, /setInterval\(updateDashboardClock, 1000\)/);
+    assert.match(app, /requestFullscreen/);
+    assert.match(app, /exitFullscreen/);
+    assert.match(app, /fullscreenchange/);
+    assert.match(app, /toggle-fullscreen/);
+    assert.match(app, /showApprovals: false/);
+    assert.match(css, /\.dashboard-header/);
+    assert.match(css, /\.dashboard-grid/);
+    assert.match(css, /\.dashboard-panel/);
+    assert.match(css, /\.status-donut/);
+    assert.match(css, /\.status-legend/);
+    assert.match(css, /\.cli-bar-track/);
+    assert.match(css, /\.approval-queue-item/);
+    assert.match(css, /\.infra-row/);
+    assert.match(css, /\.activity-feed/);
+    assert.match(css, /html\.dashboard-fullscreen/);
+    assert.match(css, /min-width: 2000px/);
+    assert.match(css, /max-width: 900px/);
   });
 
   it("disables send UI with reason and cleans approval history JSON", () => {

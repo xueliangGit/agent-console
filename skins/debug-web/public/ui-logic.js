@@ -921,6 +921,410 @@ export function overviewSummaryHtml(counts) {
   return `<div class="overview-summary-cards">${cardsHtml}</div>${distribution}`;
 }
 
+const OVERVIEW_STATUS_CHART_META = [
+  { key: "waiting_approval", label: "等待审批", color: "#f5b83d" },
+  { key: "running", label: "运行中", color: "#4c9aff" },
+  { key: "idle", label: "空闲", color: "#3fb950" },
+  { key: "failed", label: "失败", color: "#f85149" },
+  { key: "unknown", label: "未知", color: "#8b98a5" },
+  { key: "stale", label: "残留", color: "#bc8cff" },
+];
+
+export function overviewStatusStats(counts) {
+  const c = counts && typeof counts === "object" ? counts : {};
+  const num = (key) => {
+    const n = Number(c[key]);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const items = OVERVIEW_STATUS_CHART_META.map((meta) => ({
+    ...meta,
+    count: num(meta.key),
+  }));
+  const total = items.reduce((sum, item) => sum + item.count, 0);
+  return {
+    total,
+    items: items.map((item) => ({
+      ...item,
+      share: total > 0 ? (item.count / total) * 100 : 0,
+    })),
+  };
+}
+
+export function overviewStatusChartHtml(counts) {
+  const esc = escapeHtml;
+  const stats = overviewStatusStats(counts);
+  if (stats.total <= 0) {
+    return `<div class="chart-empty muted">暂无会话状态数据</div>`;
+  }
+  let acc = 0;
+  const stops = [];
+  for (const item of stats.items) {
+    if (item.count <= 0) continue;
+    const start = acc;
+    acc += item.share;
+    stops.push(`${item.color} ${start.toFixed(2)}% ${acc.toFixed(2)}%`);
+  }
+  const gradient = `conic-gradient(${stops.join(", ")})`;
+  const legend = stats.items
+    .map(
+      (item) => `<div class="status-legend-row" data-status="${esc(item.key)}">
+        <span class="status-swatch" style="background:${item.color}"></span>
+        <span class="status-legend-label">${esc(item.label)}</span>
+        <span class="status-legend-value">${esc(item.count)}</span>
+        <span class="status-legend-share muted">${esc(item.share.toFixed(1))}%</span>
+        <span class="status-legend-track"><span class="status-legend-fill" style="width:${item.share.toFixed(1)}%;background:${item.color}"></span></span>
+      </div>`,
+    )
+    .join("");
+  return `<div class="status-chart" data-total="${esc(stats.total)}">
+    <div class="status-donut" style="background:${gradient}" role="img" aria-label="会话状态分布">
+      <div class="status-donut-center"><strong>${esc(stats.total)}</strong><span>会话总数</span></div>
+    </div>
+    <div class="status-legend">${legend}</div>
+  </div>`;
+}
+
+export function overviewCliStats(counts) {
+  const byCli = counts?.byCli && typeof counts.byCli === "object" ? counts.byCli : {};
+  const rows = Object.keys(byCli)
+    .map((cli) => ({
+      cli,
+      count: Number.isFinite(Number(byCli[cli])) && Number(byCli[cli]) > 0 ? Math.floor(Number(byCli[cli])) : 0,
+    }))
+    .filter((row) => row.count > 0);
+  const total = rows.reduce((sum, row) => sum + row.count, 0);
+  const max = rows.reduce((highest, row) => Math.max(highest, row.count), 0);
+  rows.sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count;
+    const ia = LOCAL_CLI_ORDER.indexOf(a.cli);
+    const ib = LOCAL_CLI_ORDER.indexOf(b.cli);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.cli.localeCompare(b.cli);
+  });
+  return rows.map((row) => {
+    const meta = localCliMeta(row.cli);
+    return {
+      ...row,
+      label: meta.name,
+      icon: meta.icon,
+      share: total > 0 ? (row.count / total) * 100 : 0,
+      width: max > 0 ? (row.count / max) * 100 : 0,
+    };
+  });
+}
+
+export function overviewCliChartHtml(counts) {
+  const esc = escapeHtml;
+  const rows = overviewCliStats(counts);
+  if (!rows.length) {
+    return `<div class="chart-empty muted">暂无 CLI 分布数据</div>`;
+  }
+  const bars = rows
+    .map(
+      (row) => `<div class="cli-bar-row" data-cli="${esc(row.cli)}">
+        <div class="cli-bar-head">
+          <span class="cli-bar-name"><span class="cli-icon cli-${esc(row.cli)}">${esc(row.icon)}</span>${esc(row.label)}</span>
+          <span class="cli-bar-value"><strong>${esc(row.count)}</strong><span class="muted"> · ${esc(row.share.toFixed(1))}%</span></span>
+        </div>
+        <div class="cli-bar-track"><span class="cli-bar-fill cli-bar-${esc(row.cli)}" style="width:${row.width.toFixed(1)}%"></span></div>
+      </div>`,
+    )
+    .join("");
+  return `<div class="cli-chart">${bars}</div>`;
+}
+
+export function overviewInfraStats({ hosts = [], devices = [], connected = false } = {}) {
+  const hostList = Array.isArray(hosts) ? hosts.filter(Boolean) : [];
+  const deviceList = Array.isArray(devices) ? devices.filter(Boolean) : [];
+  const onlineHosts = hostList.filter((host) => host.status === "online" || host.online === true).length;
+  const onlineDevices = deviceList.filter((device) => device.online === true).length;
+  return {
+    totalHosts: hostList.length,
+    onlineHosts,
+    totalDevices: deviceList.length,
+    onlineDevices,
+    connected: Boolean(connected),
+  };
+}
+
+export function overviewHostsHtml({ hosts = [], devices = [], devicesError = "", now = Date.now() } = {}) {
+  const esc = escapeHtml;
+  const hostList = Array.isArray(hosts) ? hosts.filter(Boolean) : [];
+  const deviceList = Array.isArray(devices) ? devices.filter(Boolean) : [];
+  const stats = overviewInfraStats({ hosts: hostList, devices: deviceList });
+  const hostRows = hostList.length
+    ? hostList
+        .map((host) => {
+          const online = host.status === "online" || host.online === true;
+          const sessionCount = Array.isArray(host.sessions) ? host.sessions.length : 0;
+          const seen = formatRelativeTime(host.lastSeenAt, now);
+          return `<div class="infra-row ${online ? "online" : "offline"}" data-host-id="${esc(host.hostId || "")}">
+            <span class="infra-dot ${online ? "online" : ""}"></span>
+            <div class="infra-main">
+              <div class="infra-name">${esc(host.name || host.hostId || "未命名主机")} <span class="badge ${online ? "status-running" : "status-failed"}">${online ? "在线" : "离线"}</span></div>
+              <div class="infra-meta muted">${esc(host.hostId || "")} · ${esc(host.os || "-")}/${esc(host.arch || "-")}${sessionCount ? ` · ${esc(sessionCount)} 会话` : ""}${seen ? ` · ${esc(seen)}` : ""}</div>
+            </div>
+          </div>`;
+        })
+        .join("")
+    : `<div class="muted infra-empty">尚无主机快照</div>`;
+  const deviceRows = deviceList.length
+    ? deviceList
+        .map((device) => {
+          const online = device.online === true;
+          const name = device.clientName || device.clientId || device.deviceId || "未命名设备";
+          const seen = formatRelativeTime(device.lastSeenAt, now);
+          return `<div class="infra-row ${online ? "online" : "offline"}" data-device-id="${esc(device.deviceId || "")}">
+            <span class="infra-dot ${online ? "online" : ""}"></span>
+            <div class="infra-main">
+              <div class="infra-name">${esc(name)} <span class="badge ${online ? "status-done" : "status-idle"}">${online ? "在线" : "离线"}</span></div>
+              <div class="infra-meta muted">${esc(device.deviceId || "")}${seen ? ` · ${esc(seen)}` : ""}</div>
+            </div>
+          </div>`;
+        })
+        .join("")
+    : `<div class="muted infra-empty">${esc(devicesError || "暂无已连接设备")}</div>`;
+  return `<div class="infra-groups">
+    <div class="infra-group">
+      <div class="infra-title"><span>Host</span><span class="badge">${esc(stats.onlineHosts)} / ${esc(stats.totalHosts)} 在线</span></div>
+      <div class="infra-list">${hostRows}</div>
+    </div>
+    <div class="infra-group">
+      <div class="infra-title"><span>设备</span><span class="badge">${esc(stats.onlineDevices)} / ${esc(stats.totalDevices)} 在线</span></div>
+      <div class="infra-list">${deviceRows}</div>
+    </div>
+  </div>`;
+}
+
+const DASHBOARD_RISK_RANK = { high: 0, medium: 1, low: 2 };
+
+export function sortDashboardApprovals(approvals) {
+  const list = Array.isArray(approvals) ? approvals.filter(Boolean) : [];
+  const seen = new Set();
+  const unique = [];
+  for (const approval of list) {
+    const id = approval?.approvalId;
+    if (id) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+    }
+    unique.push(approval);
+  }
+  return [...unique].sort((a, b) => {
+    const ra = DASHBOARD_RISK_RANK[a?.risk] ?? 3;
+    const rb = DASHBOARD_RISK_RANK[b?.risk] ?? 3;
+    if (ra !== rb) return ra - rb;
+    const ea = Number(a?.expiresAt) || 0;
+    const eb = Number(b?.expiresAt) || 0;
+    if (ea !== eb) {
+      if (ea === 0) return 1;
+      if (eb === 0) return -1;
+      return ea - eb;
+    }
+    const ca = Number(a?.createdAt) || 0;
+    const cb = Number(b?.createdAt) || 0;
+    if (ca !== cb) return ca - cb;
+    return String(a?.approvalId || "").localeCompare(String(b?.approvalId || ""));
+  });
+}
+
+export function collectDashboardApprovals(entries) {
+  const map = new Map();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry) continue;
+    for (const approval of Array.isArray(entry.pendingApprovals) ? entry.pendingApprovals : []) {
+      if (!approval?.approvalId) continue;
+      if (approval.status && approval.status !== "pending") continue;
+      if (map.has(approval.approvalId)) continue;
+      map.set(approval.approvalId, {
+        ...approval,
+        status: "pending",
+        sessionId: approval.sessionId || entry.hostSessionId || entry.sessionId || "",
+        entryTitle: entry.title || "",
+        entryCli: entry.cli || "unknown",
+        entryKind: entry.kind || "",
+        entryKey: entry.key || "",
+      });
+    }
+  }
+  return sortDashboardApprovals([...map.values()]);
+}
+
+export function overviewApprovalQueueHtml(entries, now = Date.now()) {
+  const esc = escapeHtml;
+  const approvals = collectDashboardApprovals(entries);
+  if (!approvals.length) {
+    return `<div class="queue-empty"><span class="queue-empty-icon">✓</span><div><strong>当前无待审批</strong><div class="muted">所有会话均无需人工确认</div></div></div>`;
+  }
+  const items = approvals
+    .map((approval) => {
+      const meta = localCliMeta(approval.entryCli);
+      const risk = approval.risk || "low";
+      const requested = formatRelativeTime(approval.createdAt, now);
+      return `<div class="approval-queue-item risk-${esc(risk)}" data-approval-queue-item="${esc(approval.approvalId)}">
+        <div class="approval-queue-context">
+          <span class="cli-icon cli-${esc(approval.entryCli)}">${esc(meta.icon)}</span>
+          <span class="approval-queue-title">${esc(approval.entryTitle || approval.sessionId || "未知会话")}</span>
+          <span class="badge risk-badge risk-${esc(risk)}">${esc(risk)}</span>
+          <span class="muted approval-queue-meta">${esc(meta.name)}${requested ? ` · ${esc(requested)}` : ""}</span>
+        </div>
+        ${approvalCardHtml(approval)}
+      </div>`;
+    })
+    .join("");
+  return `<div class="approval-queue-list">${items}</div>`;
+}
+
+function clipActivityText(value, max = 72) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function activityTextForEvent(event) {
+  const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
+  switch (event?.type) {
+    case "message.final": {
+      const preview = clipActivityText(payload.content);
+      return preview ? `消息完成：${preview}` : "消息完成";
+    }
+    case "message.delta":
+      return "正在输出消息";
+    case "tool.requested":
+      return `调用工具：${payload.tool || "未知工具"}`;
+    case "tool.result":
+      return `工具${payload.ok === false ? "失败" : "完成"}${payload.tool ? `：${payload.tool}` : ""}`;
+    case "diff.updated": {
+      const count = Array.isArray(payload.files) ? payload.files.length : 0;
+      return count > 0 ? `代码变更：${count} 个文件` : "代码变更已更新";
+    }
+    case "approval.requested": {
+      const approval = payload.approval && typeof payload.approval === "object" ? payload.approval : {};
+      return `请求审批：${approval.tool || payload.tool || "工具"}`;
+    }
+    case "approval.resolved": {
+      const map = { approved: "已批准", rejected: "已拒绝", expired: "已过期", superseded: "已替代" };
+      return `审批${map[payload.status] || "已处理"}`;
+    }
+    case "session.status":
+      return `状态：${overviewStatusLabel(normalizeOverviewStatus(payload.status))}`;
+    case "session.ended":
+      return payload.reason === "error" ? "会话异常结束" : "会话结束";
+    case "allow.list":
+      return "自动放行规则更新";
+    default:
+      return String(event?.type || "事件");
+  }
+}
+
+function flattenActivityEvents(events) {
+  if (!events) return [];
+  if (Array.isArray(events)) return events.filter(Boolean);
+  if (events instanceof Map) {
+    return [...events.values()].flatMap((list) => (Array.isArray(list) ? list : []));
+  }
+  if (typeof events === "object") {
+    return Object.values(events).flatMap((list) => (Array.isArray(list) ? list : []));
+  }
+  return [];
+}
+
+export function buildDashboardActivity({ entries = [], events = [], limit = 12 } = {}) {
+  const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 12;
+  const entryList = Array.isArray(entries) ? entries.filter(Boolean) : [];
+  const bySession = new Map();
+  for (const entry of entryList) {
+    for (const sid of [entry.sessionId, entry.hostSessionId]) {
+      if (sid && !bySession.has(String(sid))) bySession.set(String(sid), entry);
+    }
+  }
+  const items = [];
+  const seen = new Set();
+  for (const event of flattenActivityEvents(events)) {
+    if (!event || typeof event !== "object") continue;
+    const sessionId = String(event.sessionId || "");
+    if (!sessionId) continue;
+    const key = `${sessionId}:${event.seq ?? ""}:${event.type ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entry = bySession.get(sessionId);
+    items.push({
+      id: `event:${key}`,
+      ts: Number(event.ts) || 0,
+      sessionId,
+      hostSessionId: entry?.hostSessionId || (entry?.kind === "host" ? entry.sessionId : ""),
+      localId: entry?.localId || "",
+      kind: entry?.kind || "host",
+      title: entry?.title || sessionId,
+      cli: entry?.cli || "unknown",
+      status: entry?.status || "unknown",
+      text: activityTextForEvent(event),
+      eventType: event.type || "",
+      entryKey: entry?.key || "",
+    });
+  }
+  if (items.length > 0) {
+    items.sort((a, b) => {
+      if (b.ts !== a.ts) return b.ts - a.ts;
+      return String(b.id).localeCompare(String(a.id));
+    });
+    return items.slice(0, max);
+  }
+  const fallback = [...entryList].sort((a, b) => {
+    const diff = (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
+    if (diff !== 0) return diff;
+    return String(a?.key || "").localeCompare(String(b?.key || ""));
+  });
+  return fallback.slice(0, max).map((entry, index) => ({
+    id: `entry:${entry.key || index}`,
+    ts: Number(entry.updatedAt) || 0,
+    sessionId: entry.sessionId || entry.hostSessionId || "",
+    hostSessionId: entry.hostSessionId || "",
+    localId: entry.localId || "",
+    kind: entry.kind || "host",
+    title: entry.title || "未命名会话",
+    cli: entry.cli || "unknown",
+    status: entry.status || "unknown",
+    text: `状态：${overviewStatusLabel(entry.status)}${entry.progressText ? ` · ${entry.progressText}` : ""}`,
+    eventType: "snapshot",
+    entryKey: entry.key || "",
+  }));
+}
+
+export function overviewActivityHtml(activities, now = Date.now()) {
+  const esc = escapeHtml;
+  const list = Array.isArray(activities) ? activities : [];
+  if (!list.length) {
+    return `<div class="activity-empty muted">暂无会话活动</div>`;
+  }
+  return `<div class="activity-feed">${list
+    .map((item) => {
+      const meta = localCliMeta(item.cli);
+      const linkable = item.kind === "host" || item.kind === "external";
+      const attrs = linkable
+        ? `role="button" tabindex="0" data-action="open-overview" data-entry-id="${esc(item.entryKey || "")}" data-overview-kind="${esc(item.kind)}"${item.sessionId ? ` data-session-id="${esc(item.sessionId)}"` : ""}${item.localId ? ` data-local-id="${esc(item.localId)}"` : ""}${item.hostSessionId ? ` data-host-session-id="${esc(item.hostSessionId)}"` : ""}`
+        : "";
+      const relative = formatRelativeTime(item.ts, now);
+      return `<div class="activity-item ${linkable ? "clickable" : ""}" data-activity-type="${esc(item.eventType || "")}">
+        <span class="activity-dot status-${esc(item.status)}"></span>
+        <div class="activity-body" ${attrs}>
+          <div class="activity-head">
+            <span class="activity-title">${esc(item.title || item.sessionId || "会话")}</span>
+            <span class="activity-time muted">${esc(relative || "")}</span>
+          </div>
+          <div class="activity-text">${esc(item.text || "")}</div>
+          <div class="activity-meta muted">
+            <span class="cli-icon cli-${esc(item.cli)}">${esc(meta.icon)}</span>
+            <span>${esc(meta.name)}</span>${item.sessionId ? `<span> · ${esc(item.sessionId)}</span>` : ""}
+          </div>
+        </div>
+      </div>`;
+    })
+    .join("")}</div>`;
+}
+
 export function overviewCliOptionsHtml(counts, selected = "all") {
   const esc = escapeHtml;
   const current = selected && selected !== "all" ? String(selected) : "all";
@@ -991,8 +1395,9 @@ export function overviewCommunicationHint(entry) {
   };
 }
 
-export function overviewEntryCardHtml(entry, now = Date.now()) {
+export function overviewEntryCardHtml(entry, now = Date.now(), options = {}) {
   const esc = escapeHtml;
+  const showApprovals = options?.showApprovals !== false;
   const e = entry || {};
   const meta = localCliMeta(e.cli);
   const status = e.status || "unknown";
@@ -1045,7 +1450,15 @@ export function overviewEntryCardHtml(entry, now = Date.now()) {
       <div class="overview-comm-label">${esc(comm.label)}</div>
       <div class="overview-comm-detail muted">${esc(comm.detail)}</div>
     </div>
-    ${pending.length > 0 ? `<div class="overview-approvals"><div class="local-approval"><span class="alert-mark">!</span>待审批 ${esc(pending.length)} 项</div>${approvalsHtml}</div>` : pendingHint > 0 ? `<div class="overview-approvals"><div class="local-note">待审批数据尚未同步，连接恢复后可在此审批。</div></div>` : ""}
+    ${
+      pending.length > 0
+        ? showApprovals
+          ? `<div class="overview-approvals"><div class="local-approval"><span class="alert-mark">!</span>待审批 ${esc(pending.length)} 项</div>${approvalsHtml}</div>`
+          : `<div class="overview-approvals"><div class="local-approval"><span class="alert-mark">!</span>待审批 ${esc(pending.length)} 项 · 请在上方待审批队列处理</div></div>`
+        : pendingHint > 0
+          ? `<div class="overview-approvals"><div class="local-note">待审批数据尚未同步，连接恢复后可在此审批。</div></div>`
+          : ""
+    }
     <div class="overview-card-actions">
       <button type="button" class="ghost" ${attrs}>${esc(actionLabel)}</button>
     </div>
