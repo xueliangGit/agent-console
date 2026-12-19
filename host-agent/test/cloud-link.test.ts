@@ -3,6 +3,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeMessage, type Event } from "@agent-console/protocol";
 import type { HostCore } from "../src/core.js";
+import type { LocalSessionScanResult } from "../src/local-sessions/types.js";
 import { HostCloudLink, HostCloudRequestError } from "../src/uplink/cloud-link.js";
 import { cleanupDir, tempDir } from "./helpers.js";
 
@@ -245,6 +246,49 @@ describe("HostCloudLink device management", () => {
 });
 
 describe("HostCloudLink local sessions snapshots", () => {
+  function makeLocalSessionsReport(title: string, generatedAt: number): LocalSessionScanResult {
+    return {
+      generatedAt,
+      sessions: [
+        {
+          id: "claude:local-1",
+          cli: "claude",
+          sessionId: "local-1",
+          title,
+          projectPath: "/tmp/local",
+          status: "running",
+          statusSource: "file-mtime",
+          evidence: ["session-jsonl"],
+          approvalKnown: false,
+          needsApproval: false,
+          stale: false,
+          updatedAt: 990,
+          lastActivityAt: 990,
+          resumable: true,
+        },
+      ],
+      errors: [],
+      counts: { claude: 1, total: 1 },
+      statusCounts: {
+        total: 1,
+        running: 1,
+        waiting_approval: 0,
+        waiting_input: 0,
+        idle: 0,
+        unknown: 0,
+        stale: 0,
+        external: 0,
+      },
+      partial: false,
+      total: 1,
+      returned: 1,
+      offset: 0,
+      limit: 0,
+      truncated: false,
+      hasMore: false,
+    };
+  }
+
   it("refreshes localSessions on hello.ok and includes them in the host snapshot", async () => {
     const dir = tempDir();
     dirs.push(dir);
@@ -353,6 +397,98 @@ describe("HostCloudLink local sessions snapshots", () => {
         sessions: [{ id: "claude:local-1", cli: "claude" }],
       });
       expect(snapshot?.payload.host).toMatchObject({ hostId: "h_test" });
+    } finally {
+      await link.stop();
+    }
+  });
+
+  it("dedupes unchanged snapshots and only attaches localSessions when their content changes", async () => {
+    const dir = tempDir();
+    dirs.push(dir);
+    const sent: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const fakeWs = {
+      readyState: 1,
+      send(raw: string) {
+        sent.push(JSON.parse(raw));
+      },
+      removeAllListeners() {},
+      close() {},
+    };
+    const hostInfo = {
+      hostId: "h_test",
+      name: "Test Host",
+      os: "linux",
+      arch: "x64",
+      tags: [],
+      channel: "stable",
+      status: "online",
+      lastSeenAt: 1,
+      agentVersion: "0.1.0",
+      sessions: [],
+    };
+    const core = {
+      hostId: "h_test",
+      store: {
+        hostInfo: () => ({ ...hostInfo }),
+        listApprovals: () => [],
+        listAllowRules: () => [],
+        lastSeqMap: () => ({}),
+      },
+    } as unknown as HostCore;
+    let title = "Local session";
+    let generatedAt = 999;
+    const link = new HostCloudLink({
+      core,
+      gatewayUrl: "http://127.0.0.1:8787",
+      dataDir: dir,
+      agentVersion: "0.1.0",
+      channel: "stable",
+      localSessionsProvider: async () => makeLocalSessionsReport(title, generatedAt),
+      log: () => {},
+    });
+    const internals = link as unknown as {
+      ws: unknown;
+      handleMessage(message: unknown): Promise<void>;
+      refreshLocalSessions(): Promise<void>;
+      sendSnapshot(): void;
+    };
+    internals.ws = fakeWs;
+    const snapshots = () => sent.filter((m) => m.type === "snapshot");
+    try {
+      await internals.handleMessage(
+        makeMessage("hello.ok", {
+          protocolVersion: 1,
+          connectionId: "conn-1",
+          heartbeatIntervalMs: 60_000,
+          heartbeatJitterMs: 0,
+          push: "none",
+        }),
+      );
+      expect(snapshots()).toHaveLength(1);
+      expect(snapshots()[0].payload.localSessions).toMatchObject({
+        generatedAt: 999,
+        sessions: [{ title: "Local session" }],
+      });
+
+      generatedAt = 1000;
+      hostInfo.lastSeenAt = 12345;
+      await internals.refreshLocalSessions();
+      internals.sendSnapshot();
+      expect(snapshots()).toHaveLength(1);
+
+      hostInfo.name = "Renamed Host";
+      internals.sendSnapshot();
+      expect(snapshots()).toHaveLength(2);
+      expect(snapshots()[1].payload.host).toMatchObject({ name: "Renamed Host" });
+      expect(snapshots()[1].payload.localSessions).toBeUndefined();
+
+      title = "Updated session";
+      await internals.refreshLocalSessions();
+      internals.sendSnapshot();
+      expect(snapshots()).toHaveLength(3);
+      expect(snapshots()[2].payload.localSessions).toMatchObject({
+        sessions: [{ title: "Updated session" }],
+      });
     } finally {
       await link.stop();
     }

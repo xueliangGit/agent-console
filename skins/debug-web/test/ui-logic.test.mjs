@@ -232,6 +232,18 @@ describe("debug-web page defaults and failure UX wiring", () => {
     assert.match(more, /剩余 445/);
     assert.equal(localLoadMoreHtml(545, 545, false), "");
   });
+
+  it("pauses timers while hidden and dedupes concurrent local-sessions requests", () => {
+    assert.match(app, /function isPageVisible\(\)/);
+    assert.match(app, /document\.addEventListener\("visibilitychange"/);
+    assert.match(app, /LOCAL_REFRESH_INTERVAL_MS = 60_000/);
+    assert.match(app, /function stopClockTimer\(\)/);
+    assert.match(app, /window\.setInterval\(updateDashboardClock, 1000\)/);
+    assert.match(app, /localSessionsInflight = new Map\(\)/);
+    assert.match(app, /localSessionsInflight\.get\(key\)/);
+    assert.match(app, /state\.pendingRender = true/);
+    assert.doesNotMatch(app, /scheduleBootstrapSync/);
+  });
 });
 
 describe("debug-web local session rendering", () => {

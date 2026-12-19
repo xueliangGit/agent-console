@@ -12,7 +12,10 @@ use config::{
     backup_corrupt_config, host_config_changed, load_config, save_config as save_config_file,
     DesktopConfig,
 };
-use health::{fetch_devices, fetch_health, read_pairing_now, revoke_device as revoke_remote_device, DeviceInfo, PairingInfo};
+use health::{
+    fetch_devices, fetch_health, read_pairing_now, revoke_device as revoke_remote_device,
+    DeviceInfo, HealthInfo, PairingInfo, ProbeCache,
+};
 use logs::{append_log, tail_lines};
 use paths::UserPaths;
 use sidecar::{resolve_resource_root, HostLaunchSpec, SidecarManager};
@@ -41,9 +44,15 @@ pub struct AppState {
     pub cleaned: AtomicBool,
     pub tray_ready: AtomicBool,
     pub console_url: Mutex<Option<String>>,
+    pub health_cache: ProbeCache<HealthInfo>,
+    pub devices_cache: ProbeCache<Vec<DeviceInfo>>,
 }
 
 const AUTOSTART_WARNING: &str = "开机自启设置失败，请检查系统权限后重试（详见 desktop.log）";
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(1);
+const HEALTH_ERROR_CACHE_TTL: Duration = Duration::from_millis(500);
+const DEVICES_CACHE_TTL: Duration = Duration::from_secs(30);
+const DEVICES_ERROR_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,7 +117,13 @@ fn set_autostart_warning(state: &AppState, message: Option<String>) {
     }
 }
 
+fn clear_probe_caches(state: &AppState) {
+    state.health_cache.clear();
+    state.devices_cache.clear();
+}
+
 fn start_host(state: &AppState) {
+    clear_probe_caches(state);
     let config = config_or_default(state);
     match HostLaunchSpec::from_config(&config, &state.paths, &state.resource_root) {
         Ok(spec) => match state.sidecar.start(&spec) {
@@ -130,6 +145,7 @@ fn start_host(state: &AppState) {
 
 fn restart_host_internal(state: &AppState) {
     append_log(&state.paths.desktop_log, "重启 Host Agent");
+    clear_probe_caches(state);
     state.sidecar.stop();
     thread::sleep(Duration::from_millis(120));
     start_host(state);
@@ -149,7 +165,12 @@ fn build_state(state: &AppState) -> DesktopState {
     let mut protocol_version = None;
     let mut adapters = serde_json::Value::Null;
     if process_running {
-        match fetch_health(config.port) {
+        match state
+            .health_cache
+            .get_or_fetch(HEALTH_CACHE_TTL, HEALTH_ERROR_CACHE_TTL, || {
+                fetch_health(config.port)
+            })
+        {
             Ok(info) => {
                 healthy = true;
                 status = "running".to_string();
@@ -170,7 +191,12 @@ fn build_state(state: &AppState) -> DesktopState {
     let mut devices = Vec::new();
     let mut devices_error = None;
     if healthy && config.mode == "gateway" {
-        match fetch_devices(config.port, &state.paths.host_data_dir) {
+        match state
+            .devices_cache
+            .get_or_fetch(DEVICES_CACHE_TTL, DEVICES_ERROR_CACHE_TTL, || {
+                fetch_devices(config.port, &state.paths.host_data_dir)
+            })
+        {
             Ok(list) => devices = list,
             Err(err) => devices_error = Some(err),
         }
@@ -254,6 +280,7 @@ fn reveal_window(app: &AppHandle, window: &tauri::WebviewWindow) {
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    let _ = window.emit("window-shown", ());
     let _ = app;
 }
 
@@ -324,6 +351,7 @@ pub(crate) fn show_settings_window(app: &AppHandle) {
 
 fn hide_window_to_tray(app: &AppHandle, label: &str) {
     if let Some(window) = app.get_webview_window(label) {
+        let _ = window.emit("window-hidden", ());
         let _ = window.hide();
     }
 }
@@ -508,6 +536,11 @@ fn get_desktop_state(state: State<'_, Arc<AppState>>) -> DesktopState {
 }
 
 #[tauri::command]
+fn get_window_visible(window: tauri::WebviewWindow) -> bool {
+    window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+}
+
+#[tauri::command]
 fn save_config(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -518,6 +551,7 @@ fn save_config(
     if let Ok(mut guard) = state.config.lock() {
         *guard = saved.clone();
     }
+    clear_probe_caches(state.inner());
     append_log(
         &state.paths.desktop_log,
         &format!(
@@ -557,6 +591,7 @@ fn revoke_device(
         return Err("仅网关模式可管理已连接设备".to_string());
     }
     revoke_remote_device(config.port, &state.paths.host_data_dir, &device_id)?;
+    state.devices_cache.clear();
     append_log(
         &state.paths.desktop_log,
         &format!("已移除已连接设备 deviceId={}", device_id.trim()),
@@ -657,6 +692,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_desktop_state,
+            get_window_visible,
             save_config,
             restart_host,
             revoke_device,
@@ -736,6 +772,8 @@ pub fn run() {
                 cleaned: AtomicBool::new(false),
                 tray_ready: AtomicBool::new(false),
                 console_url: Mutex::new(None),
+                health_cache: ProbeCache::new(),
+                devices_cache: ProbeCache::new(),
             });
             app.manage(state.clone());
             start_host(&state);

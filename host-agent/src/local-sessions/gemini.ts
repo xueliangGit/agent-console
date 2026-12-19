@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import type { ScanContext } from "./context.js";
+import { cachedFileValue } from "./file-cache.js";
 import { RECENT_ACTIVITY_MS } from "./claude.js";
 import type { LocalSession, LocalSessionProgress } from "./types.js";
 import {
@@ -72,7 +73,11 @@ function resolveProjectsMap(value: unknown): Map<string, string> {
 
 async function resolveGeminiProjects(ctx: ScanContext): Promise<Map<string, string>> {
   const root = path.join(ctx.homeDir, ".gemini");
-  const map = resolveProjectsMap(await safeReadJson(path.join(root, "projects.json")));
+  const projectsFile = path.join(root, "projects.json");
+  const cachedMap = await cachedFileValue("gemini-projects", projectsFile, async () =>
+    resolveProjectsMap(await safeReadJson(projectsFile)),
+  );
+  const map = new Map(cachedMap);
   let projectDirs: string[] = [];
   try {
     projectDirs = (await readdir(path.join(root, "tmp"), { withFileTypes: true }))
@@ -83,9 +88,11 @@ async function resolveGeminiProjects(ctx: ScanContext): Promise<Map<string, stri
   }
   for (const name of projectDirs) {
     if (map.has(name)) continue;
-    const projectRoot = await safeReadText(
-      path.join(root, "history", name, ".project_root"),
-      4096,
+    const projectRootFile = path.join(root, "history", name, ".project_root");
+    const projectRoot = await cachedFileValue(
+      "gemini-project-root",
+      projectRootFile,
+      () => safeReadText(projectRootFile, 4096),
     );
     const trimmed = projectRoot?.trim();
     if (trimmed) map.set(name, trimmed);
@@ -189,20 +196,34 @@ export async function scanGeminiSessions(ctx: ScanContext): Promise<LocalSession
   for (const item of sessionFiles) {
     if (sessions.length >= ctx.maxPerCli) break;
     try {
-      const head = await readHeadJsonl(item.path, 80, 96 * 1024);
-      const tail = await readTailJsonl(item.path, 30, 128 * 1024);
-      const header = head.find((record) => typeof record.sessionId === "string") ?? head[0];
+      const summary = await cachedFileValue(
+        "gemini-transcript",
+        item.path,
+        async () => {
+          const head = await readHeadJsonl(item.path, 80, 96 * 1024);
+          const tail = await readTailJsonl(item.path, 30, 128 * 1024);
+          const header = head.find((record) => typeof record.sessionId === "string") ?? head[0];
+          const reportedSessionId =
+            header && typeof header.sessionId === "string" && header.sessionId.trim()
+              ? header.sessionId.trim()
+              : undefined;
+          return {
+            reportedSessionId,
+            firstUser: firstUserText(head),
+            counts: await countJsonl(item.path, classifyGeminiRecord, 4 * 1024 * 1024),
+            lastTs: lastTimestampGemini(tail),
+            createdAt: normalizeTimestamp(header?.startTime ?? header?.timestamp),
+            headerUpdated: normalizeTimestamp(header?.lastUpdated),
+          };
+        },
+        item.stat,
+      );
       const fallbackId = path.basename(item.path).replace(/^session-/, "").replace(/\.jsonl$/, "");
-      const sessionId =
-        (header && typeof header.sessionId === "string" && header.sessionId.trim()) || fallbackId;
+      const sessionId = summary.reportedSessionId || fallbackId;
       if (!sessionId || seen.has(sessionId)) continue;
       seen.add(sessionId);
-      const firstUser = firstUserText(head);
-      const title = sanitizeTitle(firstUser) || undefined;
-      const counts = await countJsonl(item.path, classifyGeminiRecord, 4 * 1024 * 1024);
-      const lastTs = lastTimestampGemini(tail);
-      const createdAt = normalizeTimestamp(header?.startTime ?? header?.timestamp);
-      const headerUpdated = normalizeTimestamp(header?.lastUpdated);
+      const title = sanitizeTitle(summary.firstUser) || undefined;
+      const { counts, lastTs, createdAt, headerUpdated } = summary;
       const updatedAt = maxTimestamp(item.stat.mtimeMs, lastTs, headerUpdated);
       const recent = isFresh(updatedAt, ctx.now, RECENT_ACTIVITY_MS);
       const progress: LocalSessionProgress = {};

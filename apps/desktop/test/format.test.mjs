@@ -207,6 +207,7 @@ test("界面包含必需功能入口与命令绑定", () => {
   }
   for (const command of [
     "get_desktop_state",
+    "get_window_visible",
     "save_config",
     "restart_host",
     "revoke_device",
@@ -229,6 +230,19 @@ test("内嵌控制台为默认入口并提供浏览器降级入口", () => {
   assert.match(html, /id="btn-open-console-browser"[^>]*>在浏览器中打开/);
   assert.match(js, /el\("btn-open-console"\)[\s\S]*?invoke\("open_console"\)/);
   assert.match(js, /el\("btn-open-console-browser"\)[\s\S]*?invoke\("open_console_external"\)/);
+});
+
+test("设置页在窗口隐藏时暂停轮询并降低可见时刷新频率", () => {
+  const js = readFileSync(path.join(appDir, "ui", "app.js"), "utf8");
+  assert.match(js, /invoke\("get_window_visible"\)/);
+  assert.match(js, /listen\("window-hidden"/);
+  assert.match(js, /listen\("window-shown"/);
+  assert.match(js, /document\.addEventListener\("visibilitychange", syncActivity\)/);
+  assert.match(js, /function isActive\(\)/);
+  assert.match(js, /POLL_INTERVAL_MS = 5000/);
+  assert.match(js, /PAIRING_TICK_MS = 1000/);
+  assert.match(js, /LOG_REFRESH_INTERVAL_MS = 5000/);
+  assert.match(js, /function stopActivityTimers\(\)/);
 });
 
 test("Tauri 配置包含桌面应用必需项与更新配置", () => {

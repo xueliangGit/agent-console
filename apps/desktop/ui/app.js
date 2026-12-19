@@ -14,11 +14,25 @@ const listen = window.__TAURI__.event.listen;
 
 const el = (id) => document.getElementById(id);
 
+const POLL_INTERVAL_MS = 5000;
+const PAIRING_TICK_MS = 1000;
+const LOG_REFRESH_INTERVAL_MS = 5000;
+
 let state = null;
 let formDirty = false;
 let pollTimer = null;
 let toastTimer = null;
+let pairingTimer = null;
+let logTimer = null;
 let logName = "host";
+let windowVisible = true;
+let activeCycle = false;
+let pollInFlight = false;
+let logInFlight = false;
+
+function isActive() {
+  return windowVisible && document.visibilityState !== "hidden";
+}
 
 function showToast(message, tone = "") {
   const toast = el("toast");
@@ -246,27 +260,89 @@ function renderState() {
   applyConfigForm(state.config, false);
 }
 
-async function refreshLog() {
+async function refreshLog(force = false) {
+  if (!force && !isActive()) return;
+  if (logInFlight) return;
+  logInFlight = true;
   try {
     const text = await invoke("read_log", { log: logName, lines: 200 });
+    if (!isActive() && !force) return;
     el("log-view").textContent = text || "（暂无日志）";
     el("log-view").scrollTop = el("log-view").scrollHeight;
   } catch (err) {
+    if (!isActive() && !force) return;
     el("log-view").textContent = `读取日志失败：${err}`;
+  } finally {
+    logInFlight = false;
   }
 }
 
 async function pollState() {
+  if (pollInFlight || !isActive()) return;
+  pollInFlight = true;
   try {
     state = await invoke("get_desktop_state");
+    if (!isActive()) return;
     showError("");
     renderState();
   } catch (err) {
+    if (!isActive()) return;
     showError(`读取桌面状态失败：${err}`);
   } finally {
-    if (pollTimer) clearTimeout(pollTimer);
-    pollTimer = setTimeout(pollState, 1500);
+    pollInFlight = false;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (isActive()) {
+      pollTimer = setTimeout(pollState, POLL_INTERVAL_MS);
+    }
   }
+}
+
+function stopActivityTimers() {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (pairingTimer) {
+    clearInterval(pairingTimer);
+    pairingTimer = null;
+  }
+  if (logTimer) {
+    clearInterval(logTimer);
+    logTimer = null;
+  }
+}
+
+function startActivityTimers() {
+  if (!pairingTimer) {
+    pairingTimer = setInterval(() => {
+      if (isActive()) renderPairing();
+    }, PAIRING_TICK_MS);
+  }
+  if (!logTimer) {
+    logTimer = setInterval(() => {
+      if (isActive()) refreshLog();
+    }, LOG_REFRESH_INTERVAL_MS);
+  }
+  if (!pollTimer && !pollInFlight) {
+    pollState();
+  }
+}
+
+function syncActivity() {
+  if (!isActive()) {
+    activeCycle = false;
+    stopActivityTimers();
+    return;
+  }
+  if (!activeCycle) {
+    activeCycle = true;
+    renderPairing();
+    refreshLog();
+  }
+  startActivityTimers();
 }
 
 async function copyText(text) {
@@ -386,9 +462,9 @@ function bindEvents() {
   });
   el("log-select").addEventListener("change", () => {
     logName = el("log-select").value;
-    refreshLog();
+    refreshLog(true);
   });
-  el("btn-refresh-log").addEventListener("click", refreshLog);
+  el("btn-refresh-log").addEventListener("click", () => refreshLog(true));
   listen("tray-unavailable", () => {
     showToast("未检测到系统托盘，窗口已最小化到任务栏");
   }).catch(() => {});
@@ -399,12 +475,25 @@ function bindEvents() {
     card.classList.add("flash");
     card.scrollIntoView({ behavior: "smooth", block: "center" });
   }).catch(() => {});
+  listen("window-hidden", () => {
+    windowVisible = false;
+    syncActivity();
+  }).catch(() => {});
+  listen("window-shown", () => {
+    windowVisible = true;
+    syncActivity();
+  }).catch(() => {});
+  document.addEventListener("visibilitychange", syncActivity);
 }
 
-bindEvents();
-pollState();
-refreshLog();
-setInterval(renderPairing, 500);
-setInterval(() => {
-  if (document.visibilityState === "visible") refreshLog();
-}, 4000);
+async function boot() {
+  bindEvents();
+  try {
+    windowVisible = Boolean(await invoke("get_window_visible"));
+  } catch {
+    windowVisible = document.visibilityState !== "hidden";
+  }
+  syncActivity();
+}
+
+boot();

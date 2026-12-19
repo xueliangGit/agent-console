@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { ScanContext } from "./context.js";
+import { cachedFileValue } from "./file-cache.js";
 import { RECENT_ACTIVITY_MS } from "./claude.js";
 import type { LocalSession, LocalSessionProgress } from "./types.js";
 import {
@@ -58,21 +59,31 @@ interface DshProjcache {
   updatedAt?: number;
 }
 
-async function readProjcache(file: string): Promise<DshProjcache | null> {
-  const raw = await safeReadJson(file);
-  if (!raw || typeof raw !== "object") return null;
-  const record = raw as Record<string, unknown>;
-  const identity =
-    record.identity && typeof record.identity === "object"
-      ? (record.identity as Record<string, unknown>)
-      : undefined;
-  const title = findTitleDeep(record.rows) ?? findTitleDeep(record.metadata) ?? findTitleDeep(record);
-  return {
-    title,
-    cwd: typeof identity?.cwd === "string" ? identity.cwd : undefined,
-    createdAt: normalizeTimestamp(identity?.createdAt),
-    updatedAt: normalizeTimestamp(record.updatedAt ?? record.updated_at),
-  };
+async function readProjcache(
+  file: string,
+  stat?: Awaited<ReturnType<typeof safeStat>>,
+): Promise<DshProjcache | null> {
+  return cachedFileValue(
+    "dsh-projcache",
+    file,
+    async () => {
+      const raw = await safeReadJson(file);
+      if (!raw || typeof raw !== "object") return null;
+      const record = raw as Record<string, unknown>;
+      const identity =
+        record.identity && typeof record.identity === "object"
+          ? (record.identity as Record<string, unknown>)
+          : undefined;
+      const title = findTitleDeep(record.rows) ?? findTitleDeep(record.metadata) ?? findTitleDeep(record);
+      return {
+        title,
+        cwd: typeof identity?.cwd === "string" ? identity.cwd : undefined,
+        createdAt: normalizeTimestamp(identity?.createdAt),
+        updatedAt: normalizeTimestamp(record.updatedAt ?? record.updated_at),
+      };
+    },
+    stat,
+  );
 }
 
 function eventText(record: Record<string, unknown>): string {
@@ -251,16 +262,24 @@ export async function scanDshSessions(ctx: ScanContext): Promise<LocalSession[]>
     const fallbackId = dirName || baseName;
     if (!fallbackId) continue;
     try {
-      const { text } = await readZstdHeadText(item.path, 512 * 1024);
-      const summary = summarizeHead(text);
+      const summary = await cachedFileValue(
+        "dsh-summary",
+        item.path,
+        async () => {
+          const { text } = await readZstdHeadText(item.path, 512 * 1024);
+          return summarizeHead(text);
+        },
+        item.stat,
+      );
       const header = summary.header;
       const sessionId =
         (typeof header?.id === "string" && header.id.trim()) || fallbackId;
       if (seen.has(sessionId)) continue;
       seen.add(sessionId);
       const cachePath = path.join(cacheRoot, `${sessionId}.json`);
-      const cache = (await safeStat(cachePath)) ? await readProjcache(cachePath) : null;
-      const cacheStat = cache ? await safeStat(cachePath) : null;
+      const cacheFileStat = await safeStat(cachePath);
+      const cache = cacheFileStat ? await readProjcache(cachePath, cacheFileStat) : null;
+      const cacheStat = cache ? cacheFileStat : null;
       const cwd =
         (typeof header?.cwd === "string" && header.cwd.trim()) || cache?.cwd || undefined;
       const createdAt =

@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { ScanContext } from "./context.js";
+import { cachedFileValue } from "./file-cache.js";
 import { RECENT_ACTIVITY_MS } from "./claude.js";
 import type { LocalSession, LocalSessionProgress, ProcessEntry } from "./types.js";
 import {
@@ -229,26 +230,44 @@ export async function scanQodercliSessions(ctx: ScanContext): Promise<LocalSessi
     if (!sessionId) continue;
     try {
       const dir = path.dirname(item.path);
-      const head = await readHeadJsonl(item.path, 60, 96 * 1024);
-      const tail = await readTailJsonl(item.path, 25, 128 * 1024);
-      let cwd: string | undefined;
-      let recordSessionId = sessionId;
-      for (const record of head) {
-        if (!cwd) {
-          const fromWorkspace = workspacePath(
-            record["workspace-directories"] ?? record.workspaceDirectories ?? record.workspace,
-          );
-          if (fromWorkspace) cwd = fromWorkspace;
-        }
-        if (!cwd && typeof record.cwd === "string" && record.cwd.trim()) cwd = record.cwd.trim();
-        if (!cwd && typeof (record.message as any)?.cwd === "string") cwd = String((record.message as any).cwd);
-        if (typeof record.sessionId === "string" && record.sessionId.trim()) recordSessionId = record.sessionId.trim();
-        if (!cwd && typeof (record.message as any)?.sessionId === "string") {
-          recordSessionId = String((record.message as any).sessionId);
-        }
-      }
+      const summary = await cachedFileValue(
+        "qodercli-transcript",
+        item.path,
+        async () => {
+          const head = await readHeadJsonl(item.path, 60, 96 * 1024);
+          const tail = await readTailJsonl(item.path, 25, 128 * 1024);
+          let cwd: string | undefined;
+          let recordSessionId = sessionId;
+          for (const record of head) {
+            if (!cwd) {
+              const fromWorkspace = workspacePath(
+                record["workspace-directories"] ?? record.workspaceDirectories ?? record.workspace,
+              );
+              if (fromWorkspace) cwd = fromWorkspace;
+            }
+            if (!cwd && typeof record.cwd === "string" && record.cwd.trim()) cwd = record.cwd.trim();
+            if (!cwd && typeof (record.message as any)?.cwd === "string") cwd = String((record.message as any).cwd);
+            if (typeof record.sessionId === "string" && record.sessionId.trim()) recordSessionId = record.sessionId.trim();
+            if (!cwd && typeof (record.message as any)?.sessionId === "string") {
+              recordSessionId = String((record.message as any).sessionId);
+            }
+          }
+          return {
+            cwd,
+            recordSessionId,
+            firstUser: firstUserText(head),
+            counts: await countJsonl(item.path, classifyQoderRecord, 4 * 1024 * 1024),
+            lastTs: lastTimestamp(tail),
+            headTimestamp: normalizeTimestamp(head[0]?.timestamp),
+          };
+        },
+        item.stat,
+      );
+      const { cwd, recordSessionId, counts, lastTs } = summary;
       const statePath = await findStateFile(dir, sessionId) ?? (await findStateFile(dir, recordSessionId));
-      const stateRaw = statePath ? await safeReadJson(statePath) : null;
+      const stateRaw = statePath
+        ? await cachedFileValue("qodercli-state", statePath, () => safeReadJson(statePath))
+        : null;
       const state =
         stateRaw && typeof stateRaw === "object" ? (stateRaw as Record<string, unknown>) : undefined;
       const stateUpdatedAt =
@@ -256,9 +275,7 @@ export async function scanQodercliSessions(ctx: ScanContext): Promise<LocalSessi
       const stateCreatedAt =
         normalizeTimestamp(state?.createdAt) ?? normalizeTimestamp(state?.created_at);
       const stateItems = Array.isArray(state?.items) ? state.items : undefined;
-      const title = sanitizeTitle(firstUserText(head)) || undefined;
-      const counts = await countJsonl(item.path, classifyQoderRecord, 4 * 1024 * 1024);
-      const lastTs = lastTimestamp(tail);
+      const title = sanitizeTitle(summary.firstUser) || undefined;
       const effectiveTs = maxTimestamp(item.stat.mtimeMs, lastTs, stateUpdatedAt);
       const statePid = firstPositiveInt(
         state?.pid,
@@ -330,7 +347,7 @@ export async function scanQodercliSessions(ctx: ScanContext): Promise<LocalSessi
           approvalKnown: false,
           needsApproval: false,
           updatedAt: effectiveTs,
-          createdAt: stateCreatedAt ?? normalizeTimestamp(head[0]?.timestamp),
+          createdAt: stateCreatedAt ?? summary.headTimestamp,
           sourcePath: item.path,
           progress,
           now: ctx.now,

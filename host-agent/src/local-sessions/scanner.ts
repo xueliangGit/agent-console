@@ -3,6 +3,7 @@ import { scanAgySessions } from "./agy.js";
 import { scanCbcSessions } from "./cbc.js";
 import { scanClaudeSessions } from "./claude.js";
 import type { ScanContext } from "./context.js";
+import { clearLocalFileCache } from "./file-cache.js";
 import { scanCodexSessions } from "./codex.js";
 import { scanDshSessions } from "./dsh.js";
 import { scanGeminiSessions } from "./gemini.js";
@@ -23,7 +24,7 @@ import { isProcessAlive, listProcesses } from "./util.js";
 
 const DEFAULT_MAX_PER_CLI = 1000;
 const MAX_PER_CLI_LIMIT = 5000;
-const CACHE_TTL_MS = 2000;
+const CACHE_TTL_MS = 60_000;
 
 const SCANNERS: Record<LocalCliId, (ctx: ScanContext) => Promise<LocalSession[]>> = {
   claude: scanClaudeSessions,
@@ -50,9 +51,12 @@ interface CacheEntry {
 }
 
 const cache = new Map<string, CacheEntry>();
+const inflightScans = new Map<string, Promise<LocalSessionScanResult>>();
 
 export function clearLocalSessionCache(): void {
   cache.clear();
+  inflightScans.clear();
+  clearLocalFileCache();
 }
 
 function normalizeCliFilter(clis: string[] | undefined): LocalCliId[] {
@@ -154,36 +158,10 @@ function paginateResult(
   };
 }
 
-export async function scanLocalSessions(options: LocalSessionScanOptions = {}): Promise<LocalSessionScanResult> {
-  const homeDir = options.homeDir ?? os.homedir();
-  const now = options.now ?? Date.now();
-  const maxPerCli = Math.max(
-    1,
-    Math.min(MAX_PER_CLI_LIMIT, Math.floor(options.maxPerCli ?? DEFAULT_MAX_PER_CLI)),
-  );
-  const clis = normalizeCliFilter(options.clis);
-  const useCache =
-    !options.refresh &&
-    options.now === undefined &&
-    options.pidAlive === undefined &&
-    options.listProcesses === undefined;
-  const cacheKey = `${homeDir}|${clis.join(",")}|${maxPerCli}`;
-
-  if (useCache) {
-    const cached = cache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return paginateResult(cached.result, options.offset, options.limit);
-    }
-  }
-
-  const ctx: ScanContext = {
-    homeDir,
-    now,
-    pidAlive: options.pidAlive ?? isProcessAlive,
-    listProcesses: options.listProcesses ?? listProcesses,
-    maxPerCli,
-  };
-
+async function performFullScan(
+  ctx: ScanContext,
+  clis: LocalCliId[],
+): Promise<LocalSessionScanResult> {
   const errors: LocalSessionScanError[] = [];
   const results = await Promise.all(
     clis.map(async (cli) => {
@@ -203,7 +181,7 @@ export async function scanLocalSessions(options: LocalSessionScanOptions = {}): 
 
   const deduped = new Map<string, LocalSession>();
   for (const { found } of results) {
-    const sorted = [...found].sort(sortSessions).slice(0, maxPerCli);
+    const sorted = [...found].sort(sortSessions).slice(0, ctx.maxPerCli);
     for (const session of sorted) {
       if (!isLocalCliId(session.cli)) continue;
       const existing = deduped.get(session.id);
@@ -213,16 +191,60 @@ export async function scanLocalSessions(options: LocalSessionScanOptions = {}): 
     }
   }
 
-  const full = buildFullResult(now, [...deduped.values()].sort(sortSessions), clis, errors);
-  const result = paginateResult(full, options.offset, options.limit);
+  return buildFullResult(ctx.now, [...deduped.values()].sort(sortSessions), clis, errors);
+}
+
+export async function scanLocalSessions(options: LocalSessionScanOptions = {}): Promise<LocalSessionScanResult> {
+  const homeDir = options.homeDir ?? os.homedir();
+  const now = options.now ?? Date.now();
+  const maxPerCli = Math.max(
+    1,
+    Math.min(MAX_PER_CLI_LIMIT, Math.floor(options.maxPerCli ?? DEFAULT_MAX_PER_CLI)),
+  );
+  const clis = normalizeCliFilter(options.clis);
+  const canShare =
+    options.now === undefined &&
+    options.pidAlive === undefined &&
+    options.listProcesses === undefined;
+  const useCache = !options.refresh && canShare;
+  const cacheKey = `${homeDir}|${clis.join(",")}|${maxPerCli}`;
 
   if (useCache) {
-    cache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, result: full });
-    if (cache.size > 8) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
+    const cached = cache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return paginateResult(cached.result, options.offset, options.limit);
     }
   }
 
-  return result;
+  const ctx: ScanContext = {
+    homeDir,
+    now,
+    pidAlive: options.pidAlive ?? isProcessAlive,
+    listProcesses: options.listProcesses ?? listProcesses,
+    maxPerCli,
+  };
+
+  if (!canShare) {
+    const full = await performFullScan(ctx, clis);
+    return paginateResult(full, options.offset, options.limit);
+  }
+
+  let pending = inflightScans.get(cacheKey);
+  if (!pending) {
+    pending = performFullScan(ctx, clis)
+      .then((full) => {
+        cache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, result: full });
+        if (cache.size > 8) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        return full;
+      })
+      .finally(() => {
+        if (inflightScans.get(cacheKey) === pending) inflightScans.delete(cacheKey);
+      });
+    inflightScans.set(cacheKey, pending);
+  }
+  const full = await pending;
+  return paginateResult(full, options.offset, options.limit);
 }

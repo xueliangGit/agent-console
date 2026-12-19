@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import type { ScanContext } from "./context.js";
+import { cachedFileValue } from "./file-cache.js";
 import { RECENT_ACTIVITY_MS } from "./claude.js";
 import type { LocalSession, LocalSessionProgress } from "./types.js";
 import {
@@ -35,31 +36,33 @@ interface CbcActiveInfo {
 }
 
 async function loadHistoryTitles(historyPath: string): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
-  const text = await safeReadText(historyPath, 2 * 1024 * 1024);
-  if (!text) return map;
-  for (const record of parseJsonlText(text)) {
-    const sessionId =
-      typeof record.sessionId === "string"
-        ? record.sessionId
-        : typeof record.session_id === "string"
-          ? record.session_id
-          : typeof record.id === "string"
-            ? record.id
-            : undefined;
-    if (!sessionId) continue;
-    const display = sanitizeTitle(
-      cleanCbcUserText(
-        typeof record.display === "string"
-          ? record.display
-          : typeof record.title === "string"
-            ? record.title
-            : "",
-      ),
-    );
-    if (display) map.set(sessionId, display);
-  }
-  return map;
+  return cachedFileValue("cbc-history", historyPath, async () => {
+    const map = new Map<string, string>();
+    const text = await safeReadText(historyPath, 2 * 1024 * 1024);
+    if (!text) return map;
+    for (const record of parseJsonlText(text)) {
+      const sessionId =
+        typeof record.sessionId === "string"
+          ? record.sessionId
+          : typeof record.session_id === "string"
+            ? record.session_id
+            : typeof record.id === "string"
+              ? record.id
+              : undefined;
+      if (!sessionId) continue;
+      const display = sanitizeTitle(
+        cleanCbcUserText(
+          typeof record.display === "string"
+            ? record.display
+            : typeof record.title === "string"
+              ? record.title
+              : "",
+        ),
+      );
+      if (display) map.set(sessionId, display);
+    }
+    return map;
+  });
 }
 
 function cleanCbcUserText(raw: string): string {
@@ -122,7 +125,8 @@ export async function scanCbcSessions(ctx: ScanContext): Promise<LocalSession[]>
   }
   for (const name of sessionFiles) {
     const full = path.join(sessionsRoot, name);
-    const parsed = await safeReadJson(full);
+    const st = await safeStat(full);
+    const parsed = await cachedFileValue("cbc-active", full, () => safeReadJson(full), st);
     if (!parsed || typeof parsed !== "object") continue;
     const record = parsed as Record<string, unknown>;
     const sessionId =
@@ -132,7 +136,6 @@ export async function scanCbcSessions(ctx: ScanContext): Promise<LocalSession[]>
           ? record.session_id
           : undefined;
     if (!sessionId) continue;
-    const st = await safeStat(full);
     const pid = typeof record.pid === "number" ? record.pid : Number(record.pid) || undefined;
     const lastHeartbeat =
       normalizeTimestamp(record.lastHeartbeat) ??
@@ -177,26 +180,39 @@ export async function scanCbcSessions(ctx: ScanContext): Promise<LocalSession[]>
     if (!sessionId) continue;
     seen.add(sessionId);
     try {
-      const head = await readHeadJsonl(item.path, 60, 96 * 1024);
-      const tail = await readTailJsonl(item.path, 25, 128 * 1024);
+      const summary = await cachedFileValue(
+        "cbc-transcript",
+        item.path,
+        async () => {
+          const head = await readHeadJsonl(item.path, 60, 96 * 1024);
+          const tail = await readTailJsonl(item.path, 25, 128 * 1024);
+          let headCwd: string | undefined;
+          for (const record of head) {
+            const candidate =
+              typeof record.cwd === "string"
+                ? record.cwd
+                : typeof (record.message as any)?.cwd === "string"
+                  ? String((record.message as any).cwd)
+                  : undefined;
+            if (candidate && candidate.trim()) {
+              headCwd = candidate.trim();
+              break;
+            }
+          }
+          return {
+            headCwd,
+            firstUser: firstUserText(head),
+            counts: await countJsonl(item.path, classifyCbcRecord, 4 * 1024 * 1024),
+            lastTs: lastTimestamp(tail),
+          };
+        },
+        item.stat,
+      );
       const active = activeMap.get(sessionId);
-      let cwd = active?.cwd;
-      for (const record of head) {
-        const candidate =
-          typeof record.cwd === "string"
-            ? record.cwd
-            : typeof (record.message as any)?.cwd === "string"
-              ? String((record.message as any).cwd)
-              : undefined;
-        if (candidate && candidate.trim()) {
-          cwd = candidate.trim();
-          break;
-        }
-      }
-      const firstUser = firstUserText(head);
-      const title = historyTitles.get(sessionId) || sanitizeTitle(firstUser) || undefined;
-      const counts = await countJsonl(item.path, classifyCbcRecord, 4 * 1024 * 1024);
-      const lastTs = lastTimestamp(tail);
+      const cwd = summary.headCwd || active?.cwd;
+      const title =
+        historyTitles.get(sessionId) || sanitizeTitle(summary.firstUser) || undefined;
+      const { counts, lastTs } = summary;
       const updatedAt = maxTimestamp(item.stat.mtimeMs, lastTs, active?.lastHeartbeat);
       const progress: LocalSessionProgress = {};
       if (!counts.truncated) {

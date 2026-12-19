@@ -1,7 +1,8 @@
 import path from "node:path";
 import type { ScanContext } from "./context.js";
+import { cachedFileValue, cachedKeyValue, sqliteFileSignature } from "./file-cache.js";
 import type { LocalSession, LocalSessionProgress } from "./types.js";
-import { sqliteAll, sqliteTableExists, withReadOnlySqlite } from "./sqlite.js";
+import { sqliteAll, sqliteTableExists, withReadOnlySqlite, type SqliteRow } from "./sqlite.js";
 import {
   makeLocalSession,
   normalizeTimestamp,
@@ -67,22 +68,25 @@ function mapAgyStatus(raw: unknown): {
 }
 
 async function loadAgyHistory(root: string): Promise<Map<string, { title?: string; workspace?: string }>> {
-  const map = new Map<string, { title?: string; workspace?: string }>();
-  const text = await safeReadText(path.join(root, "history.jsonl"), 2 * 1024 * 1024);
-  if (!text) return map;
-  for (const record of parseJsonlText(text)) {
-    const id =
-      typeof record.conversationId === "string"
-        ? record.conversationId
-        : typeof record.conversation_id === "string"
-          ? record.conversation_id
-          : undefined;
-    if (!id) continue;
-    const title = sanitizeTitle(typeof record.display === "string" ? record.display : "");
-    const workspace = typeof record.workspace === "string" ? record.workspace : undefined;
-    if (title || workspace) map.set(id, { title: title || undefined, workspace });
-  }
-  return map;
+  const historyPath = path.join(root, "history.jsonl");
+  return cachedFileValue("agy-history", historyPath, async () => {
+    const map = new Map<string, { title?: string; workspace?: string }>();
+    const text = await safeReadText(historyPath, 2 * 1024 * 1024);
+    if (!text) return map;
+    for (const record of parseJsonlText(text)) {
+      const id =
+        typeof record.conversationId === "string"
+          ? record.conversationId
+          : typeof record.conversation_id === "string"
+            ? record.conversation_id
+            : undefined;
+      if (!id) continue;
+      const title = sanitizeTitle(typeof record.display === "string" ? record.display : "");
+      const workspace = typeof record.workspace === "string" ? record.workspace : undefined;
+      if (title || workspace) map.set(id, { title: title || undefined, workspace });
+    }
+    return map;
+  });
 }
 
 export async function scanAgySessions(ctx: ScanContext): Promise<LocalSession[]> {
@@ -99,10 +103,15 @@ export async function scanAgySessions(ctx: ScanContext): Promise<LocalSession[]>
     const dbStat = await safeStat(dbPath);
     if (dbStat) {
       try {
-        const rows = withReadOnlySqlite(dbPath, (db) => {
-          if (!sqliteTableExists(db, "conversation_summaries")) return [];
-          return sqliteAll(db, "SELECT * FROM conversation_summaries ORDER BY last_modified_time DESC");
-        });
+        const signature = await sqliteFileSignature(dbPath);
+        const rows = signature
+          ? await cachedKeyValue("agy-sqlite", dbPath, signature, async () =>
+              withReadOnlySqlite(dbPath, (db) => {
+                if (!sqliteTableExists(db, "conversation_summaries")) return [] as SqliteRow[];
+                return sqliteAll(db, "SELECT * FROM conversation_summaries ORDER BY last_modified_time DESC");
+              }),
+            )
+          : [];
         for (const row of rows) {
           const conversationId =
             typeof row.conversation_id === "string"

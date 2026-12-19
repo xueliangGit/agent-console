@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import type { ScanContext } from "./context.js";
+import { cachedFileValue } from "./file-cache.js";
 import type { LocalSession, LocalSessionProgress, LocalSessionStatus } from "./types.js";
 import {
   countJsonl,
@@ -39,31 +40,33 @@ interface ClaudeActiveInfo {
 }
 
 async function loadHistoryTitles(historyPath: string): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
-  const text = await safeReadText(historyPath, 2 * 1024 * 1024);
-  if (!text) return map;
-  for (const record of parseJsonlText(text)) {
-    const sessionId =
-      typeof record.sessionId === "string"
-        ? record.sessionId
-        : typeof record.session_id === "string"
-          ? record.session_id
-          : typeof record.id === "string"
-            ? record.id
-            : undefined;
-    if (!sessionId) continue;
-    const display = sanitizeTitle(
-      typeof record.display === "string"
-        ? record.display
-        : typeof record.title === "string"
-          ? record.title
-          : typeof record.prompt === "string"
-            ? record.prompt
-            : "",
-    );
-    if (display) map.set(sessionId, display);
-  }
-  return map;
+  return cachedFileValue("claude-history", historyPath, async () => {
+    const map = new Map<string, string>();
+    const text = await safeReadText(historyPath, 2 * 1024 * 1024);
+    if (!text) return map;
+    for (const record of parseJsonlText(text)) {
+      const sessionId =
+        typeof record.sessionId === "string"
+          ? record.sessionId
+          : typeof record.session_id === "string"
+            ? record.session_id
+            : typeof record.id === "string"
+              ? record.id
+              : undefined;
+      if (!sessionId) continue;
+      const display = sanitizeTitle(
+        typeof record.display === "string"
+          ? record.display
+          : typeof record.title === "string"
+            ? record.title
+            : typeof record.prompt === "string"
+              ? record.prompt
+              : "",
+      );
+      if (display) map.set(sessionId, display);
+    }
+    return map;
+  });
 }
 
 function firstUserText(records: Record<string, unknown>[]): string {
@@ -200,12 +203,12 @@ export async function scanClaudeSessions(ctx: ScanContext): Promise<LocalSession
   }
   for (const name of sessionFiles) {
     const full = path.join(sessionsRoot, name);
-    const parsed = await safeReadJson(full);
+    const st = await safeStat(full);
+    const parsed = await cachedFileValue("claude-active", full, () => safeReadJson(full), st);
     if (!parsed || typeof parsed !== "object") continue;
     const record = parsed as Record<string, unknown>;
     const sessionId = typeof record.sessionId === "string" ? record.sessionId : undefined;
     if (!sessionId) continue;
-    const st = await safeStat(full);
     const pid = typeof record.pid === "number" ? record.pid : Number(record.pid) || undefined;
     const updatedAt =
       normalizeTimestamp(record.updatedAt) ?? normalizeTimestamp(record.updated_at) ?? st?.mtimeMs ?? ctx.now;
@@ -262,34 +265,45 @@ export async function scanClaudeSessions(ctx: ScanContext): Promise<LocalSession
     if (!sessionId) continue;
     seen.add(sessionId);
     try {
-      const head = await readHeadJsonl(item.path, 60, 96 * 1024);
-      const tail = await readTailJsonl(item.path, 25, 128 * 1024);
-      const active = activeMap.get(sessionId);
-      let cwd = active?.cwd;
-      for (const record of head) {
-        if (typeof record.cwd === "string" && record.cwd.trim()) {
-          cwd = record.cwd.trim();
-          break;
-        }
-      }
-      if (!cwd) {
-        for (const record of head) {
-          const workspace = record.workspace ?? record.projectPath;
-          if (typeof workspace === "string" && workspace.trim()) {
-            cwd = workspace.trim();
-            break;
+      const summary = await cachedFileValue(
+        "claude-transcript",
+        item.path,
+        async () => {
+          const head = await readHeadJsonl(item.path, 60, 96 * 1024);
+          const tail = await readTailJsonl(item.path, 25, 128 * 1024);
+          let headCwd: string | undefined;
+          let headWorkspace: string | undefined;
+          for (const record of head) {
+            if (!headCwd && typeof record.cwd === "string" && record.cwd.trim()) {
+              headCwd = record.cwd.trim();
+            }
+            if (!headWorkspace) {
+              const workspace = record.workspace ?? record.projectPath;
+              if (typeof workspace === "string" && workspace.trim()) {
+                headWorkspace = workspace.trim();
+              }
+            }
           }
-        }
-      }
-      const firstUser = firstUserText(head);
+          return {
+            headCwd,
+            headWorkspace,
+            firstUser: firstUserText(head),
+            counts: await countJsonl(item.path, classifyClaudeRecord, 4 * 1024 * 1024),
+            tokens: lastUsageTokens(tail),
+            lastTs: lastTimestamp(tail),
+            createdAt: normalizeTimestamp(head[0]?.timestamp),
+          };
+        },
+        item.stat,
+      );
+      const active = activeMap.get(sessionId);
+      const cwd = summary.headCwd || active?.cwd || summary.headWorkspace;
       const title =
         (active?.name && sanitizeTitle(active.name)) ||
         historyTitles.get(sessionId) ||
-        sanitizeTitle(firstUser) ||
+        sanitizeTitle(summary.firstUser) ||
         undefined;
-      const counts = await countJsonl(item.path, classifyClaudeRecord, 4 * 1024 * 1024);
-      const tokens = lastUsageTokens(tail);
-      const lastTs = lastTimestamp(tail);
+      const { counts, tokens, lastTs } = summary;
       const updatedAt = maxTimestamp(item.stat.mtimeMs, lastTs, active?.updatedAt);
 
       const progress: LocalSessionProgress = {};
@@ -350,7 +364,7 @@ export async function scanClaudeSessions(ctx: ScanContext): Promise<LocalSession
           approvalHint,
           stale,
           updatedAt,
-          createdAt: active?.startedAt ?? normalizeTimestamp(head[0]?.timestamp),
+          createdAt: active?.startedAt ?? summary.createdAt,
           sourcePath: item.path,
           progress,
           now: ctx.now,

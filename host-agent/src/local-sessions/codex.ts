@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { ScanContext } from "./context.js";
+import { cachedFileValue, cachedKeyValue, sqliteFileSignature } from "./file-cache.js";
 import { RECENT_ACTIVITY_MS } from "./claude.js";
 import type { LocalSession, LocalSessionProgress } from "./types.js";
 import { sqliteAll, sqliteTableExists, withReadOnlySqlite } from "./sqlite.js";
@@ -10,7 +11,6 @@ import {
   makeLocalSession,
   maxTimestamp,
   normalizeTimestamp,
-  pathExists,
   parseJsonlText,
   readHeadJsonl,
   readTailJsonl,
@@ -26,19 +26,21 @@ interface CodexIndexEntry {
 }
 
 async function loadSessionIndex(file: string): Promise<Map<string, CodexIndexEntry>> {
-  const map = new Map<string, CodexIndexEntry>();
-  const text = await safeReadText(file, 2 * 1024 * 1024);
-  if (!text) return map;
-  for (const record of parseJsonlText(text)) {
-    const id = typeof record.id === "string" ? record.id : undefined;
-    if (!id) continue;
-    const threadName = sanitizeTitle(record.thread_name);
-    const updatedAt = normalizeTimestamp(record.updated_at);
-    if (threadName || updatedAt) {
-      map.set(id, { threadName: threadName || undefined, updatedAt });
+  return cachedFileValue("codex-index", file, async () => {
+    const map = new Map<string, CodexIndexEntry>();
+    const text = await safeReadText(file, 2 * 1024 * 1024);
+    if (!text) return map;
+    for (const record of parseJsonlText(text)) {
+      const id = typeof record.id === "string" ? record.id : undefined;
+      if (!id) continue;
+      const threadName = sanitizeTitle(record.thread_name);
+      const updatedAt = normalizeTimestamp(record.updated_at);
+      if (threadName || updatedAt) {
+        map.set(id, { threadName: threadName || undefined, updatedAt });
+      }
     }
-  }
-  return map;
+    return map;
+  });
 }
 
 function classifyCodexRecord(record: Record<string, unknown>): string | string[] | undefined {
@@ -99,39 +101,49 @@ interface RolloutSummary {
   progress: LocalSessionProgress;
 }
 
-async function summarizeRollout(file: string): Promise<RolloutSummary> {
-  const head = await readHeadJsonl(file, 80, 96 * 1024);
-  const tail = await readTailJsonl(file, 30, 128 * 1024);
-  let sessionId: string | undefined;
-  let cwd: string | undefined;
-  let createdAt: number | undefined;
-  const meta = head.find((record) => record.type === "session_meta");
-  const metaPayload = (meta?.payload ?? meta ?? {}) as Record<string, unknown>;
-  if (typeof metaPayload.session_id === "string") sessionId = metaPayload.session_id;
-  else if (typeof metaPayload.id === "string") sessionId = metaPayload.id;
-  if (typeof metaPayload.cwd === "string" && metaPayload.cwd.trim()) cwd = metaPayload.cwd.trim();
-  createdAt = normalizeTimestamp(metaPayload.timestamp ?? meta?.timestamp);
-  const titleCandidate = firstUserMessageFromRollout(head);
-  const counts = await countJsonl(file, classifyCodexRecord, 4 * 1024 * 1024);
-  const progress: LocalSessionProgress = {};
-  if (!counts.truncated) {
-    const user = counts.counts.user ?? 0;
-    const assistant = counts.counts.assistant ?? 0;
-    if (user + assistant > 0) {
-      progress.userMessageCount = user;
-      progress.assistantMessageCount = assistant;
-      progress.messageCount = user + assistant;
-    }
-    if ((counts.counts.tool ?? 0) > 0) progress.toolCallCount = counts.counts.tool;
-  }
-  return {
-    sessionId,
-    cwd,
-    titleCandidate: titleCandidate ? sanitizeTitle(titleCandidate) : undefined,
-    createdAt,
-    lastTs: lastTimestampCodex(tail),
-    progress,
-  };
+async function summarizeRollout(
+  file: string,
+  stat?: Awaited<ReturnType<typeof safeStat>>,
+): Promise<RolloutSummary> {
+  return cachedFileValue(
+    "codex-rollout",
+    file,
+    async () => {
+      const head = await readHeadJsonl(file, 80, 96 * 1024);
+      const tail = await readTailJsonl(file, 30, 128 * 1024);
+      let sessionId: string | undefined;
+      let cwd: string | undefined;
+      let createdAt: number | undefined;
+      const meta = head.find((record) => record.type === "session_meta");
+      const metaPayload = (meta?.payload ?? meta ?? {}) as Record<string, unknown>;
+      if (typeof metaPayload.session_id === "string") sessionId = metaPayload.session_id;
+      else if (typeof metaPayload.id === "string") sessionId = metaPayload.id;
+      if (typeof metaPayload.cwd === "string" && metaPayload.cwd.trim()) cwd = metaPayload.cwd.trim();
+      createdAt = normalizeTimestamp(metaPayload.timestamp ?? meta?.timestamp);
+      const titleCandidate = firstUserMessageFromRollout(head);
+      const counts = await countJsonl(file, classifyCodexRecord, 4 * 1024 * 1024);
+      const progress: LocalSessionProgress = {};
+      if (!counts.truncated) {
+        const user = counts.counts.user ?? 0;
+        const assistant = counts.counts.assistant ?? 0;
+        if (user + assistant > 0) {
+          progress.userMessageCount = user;
+          progress.assistantMessageCount = assistant;
+          progress.messageCount = user + assistant;
+        }
+        if ((counts.counts.tool ?? 0) > 0) progress.toolCallCount = counts.counts.tool;
+      }
+      return {
+        sessionId,
+        cwd,
+        titleCandidate: titleCandidate ? sanitizeTitle(titleCandidate) : undefined,
+        createdAt,
+        lastTs: lastTimestampCodex(tail),
+        progress,
+      };
+    },
+    stat,
+  );
 }
 
 function pickSessionTitle(...candidates: unknown[]): string | undefined {
@@ -148,10 +160,18 @@ async function scanFromSqlite(
   index: Map<string, CodexIndexEntry>,
 ): Promise<LocalSession[]> {
   const sessions: LocalSession[] = [];
-  const rows = withReadOnlySqlite(dbPath, (db) => {
-    if (!sqliteTableExists(db, "threads")) return [];
-    return sqliteAll(db, `SELECT * FROM threads ORDER BY updated_at DESC LIMIT ${ctx.maxPerCli}`);
-  });
+  const signature = await sqliteFileSignature(dbPath);
+  if (!signature) return [];
+  const rows = await cachedKeyValue(
+    "codex-sqlite",
+    `${dbPath}|${ctx.maxPerCli}`,
+    signature,
+    async () =>
+      withReadOnlySqlite(dbPath, (db) => {
+        if (!sqliteTableExists(db, "threads")) return [];
+        return sqliteAll(db, `SELECT * FROM threads ORDER BY updated_at DESC LIMIT ${ctx.maxPerCli}`);
+      }),
+  );
   for (const row of rows) {
     const sessionId = typeof row.id === "string" ? row.id.trim() : "";
     if (!sessionId) continue;
@@ -159,13 +179,12 @@ async function scanFromSqlite(
       typeof row.rollout_path === "string" && row.rollout_path.trim()
         ? row.rollout_path.trim()
         : undefined;
-    const rolloutExists = rolloutPath ? await pathExists(rolloutPath) : false;
+    const rolloutStat = rolloutPath ? await safeStat(rolloutPath) : null;
+    const rolloutExists = Boolean(rolloutStat);
     let rollout: RolloutSummary | undefined;
-    let rolloutStat: Awaited<ReturnType<typeof safeStat>> = null;
-    if (rolloutExists && rolloutPath) {
-      rolloutStat = await safeStat(rolloutPath);
+    if (rolloutExists && rolloutPath && rolloutStat) {
       try {
-        rollout = await summarizeRollout(rolloutPath);
+        rollout = await summarizeRollout(rolloutPath, rolloutStat);
       } catch {
         rollout = undefined;
       }
@@ -246,7 +265,7 @@ async function scanFromRolloutFiles(ctx: ScanContext, index: Map<string, CodexIn
         .replace(/^rollout-/, "")
         .replace(/\.jsonl$/, "");
       const uuidMatch = nameMatch.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
-      const rollout = await summarizeRollout(item.path);
+      const rollout = await summarizeRollout(item.path, item.stat);
       const sessionId = rollout.sessionId || uuidMatch?.[1];
       if (!sessionId) continue;
       const indexEntry = index.get(sessionId);

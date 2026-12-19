@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { WebSocket } from "ws";
@@ -88,6 +89,9 @@ export class HostCloudLink {
   private pairingTimer?: NodeJS.Timeout;
   private localSessionsTimer?: NodeJS.Timeout;
   private localSessions: LocalSessionsReport | null = null;
+  private localSessionsHash = "";
+  private lastSentLocalSessionsHash = "";
+  private lastSnapshotSignature = "";
   private localSessionsRefreshing = false;
   private lastGatewaySeen = 0;
   private lastUploadedPairingKey = "";
@@ -140,8 +144,9 @@ export class HostCloudLink {
     }, 10_000);
     this.pairingTimer.unref?.();
     if (this.options.localSessionsProvider) {
-      const intervalMs = Math.max(1000, this.options.localSessionsIntervalMs ?? 15_000);
+      const intervalMs = Math.max(1000, this.options.localSessionsIntervalMs ?? 60_000);
       this.localSessionsTimer = setInterval(() => {
+        if (!this.isConnected) return;
         void this.refreshLocalSessions().then(() => {
           if (this.isConnected) this.scheduleSnapshot();
         });
@@ -162,6 +167,9 @@ export class HostCloudLink {
     this.pairingTimer = undefined;
     this.localSessionsTimer = undefined;
     this.localSessions = null;
+    this.localSessionsHash = "";
+    this.lastSentLocalSessionsHash = "";
+    this.lastSnapshotSignature = "";
     this.unsubscribeStore?.();
     this.unsubscribeStore = undefined;
     this.outbox.clear();
@@ -459,7 +467,7 @@ export class HostCloudLink {
     this.snapshotTimer = setTimeout(() => {
       this.snapshotTimer = undefined;
       this.sendSnapshot();
-    }, this.options.snapshotThrottleMs ?? 150);
+    }, this.options.snapshotThrottleMs ?? 500);
     this.snapshotTimer.unref?.();
   }
 
@@ -470,7 +478,11 @@ export class HostCloudLink {
     try {
       const result = await provider();
       if (!result) return;
-      this.localSessions = LocalSessionsReportSchema.parse(result);
+      const report = LocalSessionsReportSchema.parse(result);
+      this.localSessions = report;
+      this.localSessionsHash = createHash("sha256")
+        .update(JSON.stringify({ ...report, generatedAt: 0 }))
+        .digest("hex");
     } catch (err) {
       this.log(`刷新本机会话失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -483,12 +495,29 @@ export class HostCloudLink {
     const host = this.options.core.store.hostInfo();
     const approvals = this.options.core.store.listApprovals();
     const allowRules = this.options.core.store.listAllowRules();
+    const includeLocalSessions =
+      Boolean(this.localSessions) && this.lastSentLocalSessionsHash !== this.localSessionsHash;
+    const signature = createHash("sha256")
+      .update(
+        JSON.stringify({
+          host: { ...host, lastSeenAt: 0 },
+          approvals,
+          allowRules,
+          localSessionsHash: includeLocalSessions
+            ? this.localSessionsHash
+            : this.lastSentLocalSessionsHash,
+        }),
+      )
+      .digest("hex");
+    if (signature === this.lastSnapshotSignature) return;
+    this.lastSnapshotSignature = signature;
+    if (includeLocalSessions) this.lastSentLocalSessionsHash = this.localSessionsHash;
     this.send(
       makeMessage("snapshot", {
         host,
         approvals,
         allowRules,
-        ...(this.localSessions ? { localSessions: this.localSessions } : {}),
+        ...(includeLocalSessions && this.localSessions ? { localSessions: this.localSessions } : {}),
       }),
     );
   }
@@ -639,6 +668,8 @@ export class HostCloudLink {
         this.log(`已连接网关 connectionId=${message.payload.connectionId}`);
         if (message.payload.replay) this.replayEvents(message.payload.replay);
         this.flushUpload();
+        this.lastSnapshotSignature = "";
+        this.lastSentLocalSessionsHash = "";
         if (this.options.localSessionsProvider) {
           await this.refreshLocalSessions();
         }

@@ -73,6 +73,9 @@ const state = {
   localSessionsHasMore: false,
   localSessionsCounts: null,
   localRefreshTimer: null,
+  clockTimer: null,
+  pendingRender: false,
+  pendingLocalRefresh: false,
   view: "overview",
   overviewStatusFilter: "all",
   overviewCliFilter: "all",
@@ -92,6 +95,7 @@ const state = {
 };
 
 const LOCAL_SESSIONS_PAGE_SIZE = 100;
+const LOCAL_REFRESH_INTERVAL_MS = 60_000;
 
 const $ = (id) => document.getElementById(id);
 
@@ -129,12 +133,82 @@ function wsUrl() {
   return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
+function isPageVisible() {
+  return document.visibilityState !== "hidden";
+}
+
+function stopHeartbeat() {
+  if (state.heartbeatTimer) clearInterval(state.heartbeatTimer);
+  state.heartbeatTimer = null;
+}
+
+function startHeartbeat() {
+  stopHeartbeat();
+  if (!state.connected || !isPageVisible()) return;
+  state.heartbeatTimer = setInterval(() => {
+    if (!state.connected || !isPageVisible()) return;
+    if (state.ws?.readyState === WebSocket.OPEN) {
+      sendEnvelope("ping", { ts: Date.now() });
+    }
+  }, 15000);
+}
+
+function stopLocalRefreshTimer() {
+  if (state.localRefreshTimer) clearInterval(state.localRefreshTimer);
+  state.localRefreshTimer = null;
+}
+
+function startLocalRefreshTimer() {
+  if (state.localRefreshTimer || !isPageVisible()) return;
+  state.localRefreshTimer = setInterval(() => {
+    if (!state.connected || !isPageVisible()) return;
+    if (state.view === "overview") {
+      void refreshOverviewLocal(false);
+      void refreshDevices();
+    } else {
+      void refreshLocalSessions(false);
+    }
+  }, LOCAL_REFRESH_INTERVAL_MS);
+}
+
+function stopClockTimer() {
+  if (state.clockTimer) clearInterval(state.clockTimer);
+  state.clockTimer = null;
+}
+
+function startClockTimer() {
+  if (state.clockTimer || !isPageVisible()) return;
+  updateDashboardClock();
+  state.clockTimer = window.setInterval(updateDashboardClock, 1000);
+}
+
+let reconnectTimer = null;
+let pendingReconnect = false;
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  if (!isPageVisible()) {
+    pendingReconnect = true;
+    return;
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (!isPageVisible()) {
+      pendingReconnect = true;
+      return;
+    }
+    connect();
+  }, state.reconnectDelay);
+  state.reconnectDelay = Math.min(5000, state.reconnectDelay * 1.5);
+}
+
 function connect() {
   const ws = new WebSocket(wsUrl());
   state.ws = ws;
   ws.onopen = () => {
     state.connected = true;
     state.reconnectDelay = 500;
+    pendingReconnect = false;
     updateConnDot();
     ws.send(
       JSON.stringify({
@@ -158,11 +232,10 @@ function connect() {
   ws.onclose = () => {
     state.connected = false;
     updateConnDot();
-    clearInterval(state.heartbeatTimer);
+    stopHeartbeat();
     for (const { reject } of state.pending.values()) reject(new Error("连接已断开"));
     state.pending.clear();
-    setTimeout(connect, state.reconnectDelay);
-    state.reconnectDelay = Math.min(5000, state.reconnectDelay * 1.5);
+    scheduleReconnect();
   };
   ws.onerror = () => {};
 }
@@ -191,27 +264,12 @@ async function handleMessage(msg) {
     case "hello.ok": {
       const snap = msg.payload.snapshot;
       if (snap) applySnapshot(snap);
-      state.heartbeatTimer = setInterval(() => {
-        if (state.ws?.readyState === WebSocket.OPEN) {
-          sendEnvelope("ping", { ts: Date.now() });
-        }
-      }, 15000);
+      startHeartbeat();
       await hydrateHistory();
       await refreshProbes();
-      await refreshLocalSessions(true);
-      await refreshOverviewLocal(true);
+      await Promise.all([refreshLocalSessions(false), refreshOverviewLocal(false)]);
       await refreshDevices();
-      if (!state.localRefreshTimer) {
-        state.localRefreshTimer = setInterval(() => {
-          if (state.connected && document.visibilityState !== "hidden") {
-            void refreshLocalSessions(false);
-            if (state.view === "overview") {
-              void refreshOverviewLocal(false);
-              void refreshDevices();
-            }
-          }
-        }, 15000);
-      }
+      startLocalRefreshTimer();
       render();
       break;
     }
@@ -423,22 +481,19 @@ function applyEvent(e) {
   if (session) session.lastSeq = Math.max(session.lastSeq ?? 0, e.seq);
 }
 
-let bootstrapSyncTimer = null;
-
-function scheduleBootstrapSync() {
-  if (bootstrapSyncTimer) return;
-  bootstrapSyncTimer = setTimeout(() => {
-    bootstrapSyncTimer = null;
-    void refreshBootstrap();
-  }, 250);
-}
-
 const renderThrottler = createThrottler(() => {
+  if (!isPageVisible()) {
+    state.pendingRender = true;
+    return;
+  }
   render();
-  scheduleBootstrapSync();
 }, 50);
 
 function scheduleRefresh(immediate = false) {
+  if (!isPageVisible()) {
+    state.pendingRender = true;
+    return;
+  }
   renderThrottler.schedule(immediate);
 }
 
@@ -531,9 +586,17 @@ function localSessionsParams(filter, limit, offset, forceRefresh) {
 let localSessionsRefreshTimer = null;
 
 function scheduleLocalSessionsRefresh() {
+  if (!isPageVisible()) {
+    state.pendingLocalRefresh = true;
+    return;
+  }
   if (localSessionsRefreshTimer) return;
   localSessionsRefreshTimer = setTimeout(() => {
     localSessionsRefreshTimer = null;
+    if (!isPageVisible()) {
+      state.pendingLocalRefresh = true;
+      return;
+    }
     void refreshLocalSessions(false);
     void refreshOverviewLocal(false);
   }, 150);
@@ -549,13 +612,24 @@ function currentFilterTotal(data, filter, sessions) {
   return incoming && typeof incoming.total === "number" ? incoming.total : sessions.length;
 }
 
-async function fetchLocalSessions(params) {
-  const res = await fetch(`/api/local-sessions?${params.toString()}`, { headers: authHeaders() });
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.error || `HTTP ${res.status}`);
-  }
-  return res.json();
+const localSessionsInflight = new Map();
+
+function fetchLocalSessions(params) {
+  const key = params.toString();
+  const existing = localSessionsInflight.get(key);
+  if (existing) return existing;
+  const promise = (async () => {
+    const res = await fetch(`/api/local-sessions?${key}`, { headers: authHeaders() });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
+    return res.json();
+  })().finally(() => {
+    if (localSessionsInflight.get(key) === promise) localSessionsInflight.delete(key);
+  });
+  localSessionsInflight.set(key, promise);
+  return promise;
 }
 
 async function refreshLocalSessions(forceRefresh = false) {
@@ -745,6 +819,10 @@ function selectLocalCliFilter(nextFilter) {
 }
 
 function renderLocalSessions() {
+  if (!isPageVisible()) {
+    state.pendingRender = true;
+    return;
+  }
   const listEl = $("local-session-list");
   const filterEl = $("local-cli-filter");
   const summaryEl = $("local-sessions-summary");
@@ -878,6 +956,10 @@ function computeOverviewCounts(entries) {
 }
 
 function renderOverview() {
+  if (!isPageVisible()) {
+    state.pendingRender = true;
+    return;
+  }
   const summaryEl = $("overview-summary");
   const listEl = $("overview-list");
   if (!summaryEl || !listEl) return;
@@ -1105,6 +1187,11 @@ async function openOverviewEntry(target) {
 }
 
 function render() {
+  if (!isPageVisible()) {
+    state.pendingRender = true;
+    return;
+  }
+  state.pendingRender = false;
   applyViewVisibility();
   renderSessionList();
   renderAdapters();
@@ -1114,6 +1201,10 @@ function render() {
 }
 
 function renderAdapters() {
+  if (!isPageVisible()) {
+    state.pendingRender = true;
+    return;
+  }
   const el = $("adapters");
   if (!state.adapters.length) {
     el.innerHTML = `<span class="muted">尚未探测</span>`;
@@ -1411,6 +1502,48 @@ async function toggleFullscreen() {
 document.addEventListener("fullscreenchange", updateFullscreenUi);
 document.addEventListener("webkitfullscreenchange", updateFullscreenUi);
 
+document.addEventListener("visibilitychange", () => {
+  if (isPageVisible()) {
+    startClockTimer();
+    if (state.pendingRender) render();
+    if (state.connected) {
+      startHeartbeat();
+      startLocalRefreshTimer();
+      if (state.pendingLocalRefresh) {
+        state.pendingLocalRefresh = false;
+        void refreshLocalSessions(false);
+        void refreshOverviewLocal(false);
+      } else {
+        const loadedAt =
+          state.view === "overview" ? state.overviewLocalLoadedAt : state.localSessionsLoadedAt;
+        if (!loadedAt || Date.now() - loadedAt >= LOCAL_REFRESH_INTERVAL_MS) {
+          if (state.view === "overview") {
+            void refreshOverviewLocal(false);
+            void refreshDevices();
+          } else {
+            void refreshLocalSessions(false);
+          }
+        }
+      }
+    }
+    if (pendingReconnect && !state.connected) {
+      pendingReconnect = false;
+      scheduleReconnect();
+    }
+  } else {
+    stopClockTimer();
+    stopHeartbeat();
+    stopLocalRefreshTimer();
+    renderThrottler.cancel();
+    if (localSessionsRefreshTimer) {
+      clearTimeout(localSessionsRefreshTimer);
+      localSessionsRefreshTimer = null;
+      state.pendingLocalRefresh = true;
+    }
+    state.pendingRender = true;
+  }
+});
+
 document.addEventListener("click", async (ev) => {
   const target = ev.target.closest("[data-action]");
   if (!target) return;
@@ -1432,7 +1565,7 @@ document.addEventListener("click", async (ev) => {
         }
         break;
       case "refresh-overview":
-        await Promise.all([refreshBootstrap(), refreshOverviewLocal(true), refreshLocalSessions(false), refreshDevices()]);
+        await Promise.all([refreshBootstrap(), refreshOverviewLocal(true), refreshDevices()]);
         showNotice("总览已刷新");
         break;
       case "toggle-fullscreen":
@@ -1699,5 +1832,5 @@ $("new-agent").addEventListener("change", updateAdapterHint);
 initNewProjectInput();
 updateDashboardClock();
 updateFullscreenUi();
-window.setInterval(updateDashboardClock, 1000);
+startClockTimer();
 connect();

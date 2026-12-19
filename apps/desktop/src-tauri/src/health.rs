@@ -4,7 +4,60 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+struct CachedProbe<T> {
+    value: Result<T, String>,
+    expires_at: Instant,
+}
+
+pub struct ProbeCache<T> {
+    entry: Mutex<Option<CachedProbe<T>>>,
+}
+
+impl<T: Clone> ProbeCache<T> {
+    pub fn new() -> Self {
+        Self {
+            entry: Mutex::new(None),
+        }
+    }
+
+    pub fn get_or_fetch<F>(&self, ok_ttl: Duration, err_ttl: Duration, fetch: F) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        let now = Instant::now();
+        if let Ok(guard) = self.entry.lock() {
+            if let Some(entry) = guard.as_ref() {
+                if entry.expires_at > now {
+                    return entry.value.clone();
+                }
+            }
+        }
+        let value = fetch();
+        let ttl = if value.is_ok() { ok_ttl } else { err_ttl };
+        if let Ok(mut guard) = self.entry.lock() {
+            *guard = Some(CachedProbe {
+                value: value.clone(),
+                expires_at: Instant::now() + ttl,
+            });
+        }
+        value
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entry.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl<T: Clone> Default for ProbeCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -400,5 +453,52 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         assert!(fetch_health(port).is_err());
+    }
+
+    #[test]
+    fn probe_cache_reuses_values_until_cleared() {
+        let cache: ProbeCache<u32> = ProbeCache::new();
+        let mut calls = 0;
+        let first = cache
+            .get_or_fetch(Duration::from_secs(30), Duration::from_secs(5), || {
+                calls += 1;
+                Ok(7)
+            })
+            .unwrap();
+        let second = cache
+            .get_or_fetch(Duration::from_secs(30), Duration::from_secs(5), || {
+                calls += 1;
+                Ok(9)
+            })
+            .unwrap();
+        assert_eq!(first, 7);
+        assert_eq!(second, 7);
+        assert_eq!(calls, 1);
+        cache.clear();
+        let third = cache
+            .get_or_fetch(Duration::from_secs(30), Duration::from_secs(5), || {
+                calls += 1;
+                Ok(9)
+            })
+            .unwrap();
+        assert_eq!(third, 9);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn probe_cache_caches_errors_separately() {
+        let cache: ProbeCache<u32> = ProbeCache::new();
+        let mut calls = 0;
+        let first = cache.get_or_fetch(Duration::from_secs(30), Duration::from_secs(5), || {
+            calls += 1;
+            Err("offline".to_string())
+        });
+        let second = cache.get_or_fetch(Duration::from_secs(30), Duration::from_secs(5), || {
+            calls += 1;
+            Ok(1)
+        });
+        assert_eq!(first, Err("offline".to_string()));
+        assert_eq!(second, Err("offline".to_string()));
+        assert_eq!(calls, 1);
     }
 }

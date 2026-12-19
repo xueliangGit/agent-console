@@ -24,7 +24,7 @@ afterEach(() => {
 function makeHome(): { home: string; now: number } {
   const home = tempDir("agent-console-home-");
   dirs.push(home);
-  return { home, now: Date.UTC(2026, 11, 17, 12, 0, 0) };
+  return { home, now: Date.now() };
 }
 
 function writeFile(file: string, content: string | Buffer): void {
